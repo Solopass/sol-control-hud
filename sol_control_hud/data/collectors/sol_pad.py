@@ -152,7 +152,7 @@ POPOS_IP = str(_POPOS.get("ip") or POPOS_HOST)
 POPOS_MAC = str(_POPOS.get("mac") or "")
 POPOS_BROADCAST = str(_POPOS.get("broadcast") or "255.255.255.255")
 POPOS_DROPBEAR_PORT = int(_POPOS.get("dropbear_port") or 2222)
-POPOS_LUKS_FILE = Path(__file__).resolve().parents[2] / "data" / "popos_luks.txt"
+POPOS_LUKS_FILE = Path(__file__).resolve().parents[3] / "data" / "popos_luks.txt"
 MOONLIGHT_EXE = Path(r"C:\Users\cohen\AppData\Local\Programs\Moonlight\Moonlight.exe")
 _popos_cache: dict = {"at": 0.0, "data": {}}
 
@@ -162,8 +162,8 @@ def _fetch_popos_telemetry() -> dict:
     cmd = (
         "awk '{print $1}' /proc/loadavg; "
         "awk '/MemAvailable/{printf \"%.1f\\n\", $2/1048576}' /proc/meminfo; "
-        "nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader 2>/dev/null || echo ''; "
-        "docker ps -q 2>/dev/null | wc -l"
+        "timeout 1.2s nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader 2>/dev/null || echo ''; "
+        "timeout 1.2s docker ps -q 2>/dev/null | wc -l"
     )
     try:
         r = subprocess.run(
@@ -217,6 +217,7 @@ def unlock_popos_luks(host: str = POPOS_IP, port: int = POPOS_DROPBEAR_PORT) -> 
     key = Path.home() / ".ssh" / "id_ed25519"
     cmd = [
         "ssh",
+        "-T",
         "-p",
         str(port),
         "-i",
@@ -234,14 +235,13 @@ def unlock_popos_luks(host: str = POPOS_IP, port: int = POPOS_DROPBEAR_PORT) -> 
     try:
         r = subprocess.run(
             cmd,
-            input=f"{pw}\n",
+            input=pw.encode("utf-8"),
             capture_output=True,
-            text=True,
             timeout=8.0,
             creationflags=0x08000000,
         )
         if r.returncode != 0:
-            msg = (r.stderr or r.stdout or "unlock failed").strip()
+            msg = (r.stderr or r.stdout or b"unlock failed").decode("utf-8", errors="replace").strip()
             return {"ok": False, "why": f"Pop!_OS LUKS unlock failed: {msg}"}
         return {"ok": True, "why": "unlocked Pop!_OS disk encryption — booting"}
     except Exception as exc:

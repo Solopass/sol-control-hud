@@ -108,7 +108,7 @@ def test_popos_status_wake_and_sleep(monkeypatch, tmp_path):
     )
     ul = sol_pad.unlock_popos_luks()
     assert ul["ok"] is True
-    assert unlock_inputs[0][1] == "testpass\n"
+    assert unlock_inputs[0][1] == b"testpass"
     assert str(sol_pad.POPOS_DROPBEAR_PORT) in unlock_inputs[0][0]
 
     monkeypatch.setattr(sol_pad, "_tcp_up", lambda host, port=22, timeout=0.25: True)
