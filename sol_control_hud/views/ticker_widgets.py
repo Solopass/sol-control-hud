@@ -191,11 +191,12 @@ class SegmentLabel(tk.Canvas):
         self._marquee_spans = []
         self.delete("all")
 
-        x0 = float(start_x if start_x is not None else (self.winfo_width() if self.winfo_width() > 1 else (self.max_px or 300)))
+        canvas_w = float(self.winfo_width() if self.winfo_width() > 1 else (self.max_px or 300))
+        x0 = float(start_x if start_x is not None else min(16.0, canvas_w * 0.1))
         x = x0
         y = max(self.winfo_height(), int(self.cget("height"))) // 2
         key = font_key(self._font)
-        sep = "     ·     "
+        sep = "  ·  "
         sep_w = measure(self._font, sep, key)
 
         for idx, (tag, tag_col, segs) in enumerate(items):
@@ -216,12 +217,12 @@ class SegmentLabel(tk.Canvas):
         return self._marquee_width
 
     def step_marquee(self, dx: float = 2.0) -> bool:
-        """Advance the marquee left by `dx` pixels. Returns True when the last item has exited left."""
+        """Advance the marquee left by `dx` pixels. Returns True when the last item reaches the left side."""
         if not self._marquee_mode:
             return False
         self.move("all", -dx, 0)
         self._marquee_x -= dx
-        return (self._marquee_x + self._marquee_width) <= 0.0
+        return (self._marquee_x + self._marquee_width) <= 20.0
 
     def marquee_tag_at(self, canvas_x: float) -> str | None:
         """Return the slide tag at `canvas_x` on the marquee strip, if any."""

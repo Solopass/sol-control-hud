@@ -72,8 +72,6 @@ def attention(s: "Snapshot") -> list[tuple[str, str, str]]:
         out.append((AMBER, f"AI slowed ({s.ai_tps:.0f} tok/s): card {s.vram_used_gb:.1f} GB" + (f" · {s.vram_hog}" if s.vram_hog else ""), "AI"))
     elif s.vram_card_full and s.ai_mode == "desk" and s.ai_state in ("loaded", "sleeping"):
         out.append((AMBER, f"card nearly full ({s.vram_used_gb:.1f} GB): the AI may slow" + (f" · {s.vram_hog}" if s.vram_hog else ""), "AI"))
-    if s.vram_tight and not s.vram_evicted and s.ai_mode != "away":
-        out.append((AMBER, "VRAM tight: the model may spill", "HW"))
     return out
 
 

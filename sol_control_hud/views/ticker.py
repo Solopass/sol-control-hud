@@ -1219,8 +1219,10 @@ class TickerApp(TickerLayoutMixin, TickerRenderMixin):
                 and not getattr(self, "_is_peeking", False) and self.slides):
             if not self.single_text._marquee_mode:
                 self._render_single_slide(rebuild_marquee=True)
-            elif self.single_text.step_marquee(dx=1.5):
-                self._render_single_slide(rebuild_marquee=True)
+            else:
+                dx = max(0.6, min(5.0, 9.0 / max(1.0, float(self.interval))))
+                if self.single_text.step_marquee(dx=dx):
+                    self._render_single_slide(rebuild_marquee=True)
         self.root.after(30, self._marquee_tick)
 
     def _auto_rotate_slide(self) -> None:
