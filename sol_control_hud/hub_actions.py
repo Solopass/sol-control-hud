@@ -199,11 +199,14 @@ def do_action(self, action: str, target: str = "", body: dict | None = None) -> 
             self.collectors["sol_pad"].value = None
         _hub.log(f"sol_pad: {action} -> {res.get('why')}")
         return res
-    if action in ("server_wake", "server_sleep", "server_reboot", "server_poweroff", "server_ssh", "server_container", "server_cmd"):
+    if action in ("server_refresh", "server_wake", "server_sleep", "server_reboot", "server_poweroff", "server_ssh", "server_container", "server_cmd"):
         from .data.collectors import linux_servers
         b = body or {}
         sid = str(b.get("server") or target or "")
-        if action == "server_wake":
+        if action == "server_refresh":
+            linux_servers.invalidate_cache(sid)
+            res = {"ok": True, "why": "refreshed Linux servers"}
+        elif action == "server_wake":
             res = linux_servers.wake_server(sid)
         elif action in ("server_sleep", "server_reboot", "server_poweroff"):
             res = linux_servers.power_server(sid, action.removeprefix("server_"))

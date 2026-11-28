@@ -1463,12 +1463,13 @@ main.grid.masonry > .card { margin-bottom:16px; }
 #c-servers .srv-item { border:1px solid var(--border); border-radius:8px; padding:8px 10px; background:rgba(255,255,255,.02); }
 #c-servers .srv-head { display:flex; justify-content:space-between; align-items:flex-start; gap:8px; flex-wrap:wrap; }
 #c-servers .srv-hacts { display:flex; gap:4px; flex-wrap:wrap; align-items:center; }
-#c-servers .srv-weblink { text-decoration:none; display:inline-flex; align-items:center; }
+#c-servers .srv-weblink { color:var(--text); text-decoration:none; display:inline-flex; align-items:center; border:1px solid var(--line); border-radius:9px; padding:2px 9px; font-size:11px; }
+#c-servers .srv-weblink:hover { border-color:var(--cyan); }
 #c-servers .srv-clist { display:flex; flex-direction:column; gap:4px; margin-top:7px; padding-top:6px; border-top:1px dashed var(--border); }
 #c-servers .srv-citem { display:grid; grid-template-columns:8px minmax(110px,auto) 1fr auto; align-items:center; gap:6px 8px; font-size:12px; }
 #c-servers .srv-dot { width:7px; height:7px; border-radius:50%; display:inline-block; }
-#c-servers .srv-link { color:var(--cyan); text-decoration:none; font-weight:600; }
-#c-servers .srv-link:hover { text-decoration:underline; }
+#c-servers .srv-link { color:var(--text); text-decoration:underline; text-decoration-color:var(--dim); text-underline-offset:2px; font-weight:600; }
+#c-servers .srv-link:hover { color:var(--cyan); text-decoration-color:var(--cyan); }
 #c-servers .srv-cname { font-weight:600; }
 #c-servers .srv-cacts { display:flex; gap:3px; }
 #c-servers .srv-cmds { display:flex; gap:4px; flex-wrap:wrap; margin-top:7px; }
