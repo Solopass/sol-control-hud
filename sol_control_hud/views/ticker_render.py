@@ -184,9 +184,10 @@ class TickerRenderMixin:
                     segs = sl.get("segments") or [(sl["text"], None)]
                     items.append((sl["tag"], col, [(txt, self._tc(c)) for txt, c in segs]))
                     tips.append(f"{sl['tag']}: {sl['text']}")
-                canvas_w = float(self.single_text.winfo_width() if self.single_text.winfo_width() > 1 else 300)
-                start_x = (canvas_w * 0.55) if (rebuild_marquee and self.single_text._marquee_mode) else 16.0
-                self.single_text.set_marquee(items, sep_color=t["text_dim"], start_x=start_x)
+                if rebuild_marquee and self.single_text._marquee_mode:
+                    self.single_text.advance_marquee(items, sep_color=t["text_dim"])
+                else:
+                    self.single_text.set_marquee(items, sep_color=t["text_dim"], start_x=16.0)
                 self.single_tooltip.set_text("\n".join(tips))
             self._update_vram_meter()
             return

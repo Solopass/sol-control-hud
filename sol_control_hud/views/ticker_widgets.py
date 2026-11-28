@@ -178,9 +178,32 @@ class SegmentLabel(tk.Canvas):
             self.create_text(x, y, anchor="w", text=text, fill=color or self._fg, font=self._font)
             x += w
 
+    def _draw_marquee_cycle(self, items: list[tuple[str, str, list[tuple[str, str | None]]]],
+                            sep_color: str, x0: float, tag_name: str) -> tuple[float, list[tuple[str, float, float]]]:
+        """Draw one full cycle of slides plus a trailing separator under `tag_name`."""
+        x = x0
+        y = max(self.winfo_height(), int(self.cget("height"))) // 2
+        key = font_key(self._font)
+        sep = "  ·  "
+        sep_w = measure(self._font, sep, key)
+        spans: list[tuple[str, float, float]] = []
+
+        for tag, tag_col, segs in items:
+            span_start = x - x0
+            badge = f"[{tag}] "
+            self.create_text(x, y, anchor="w", text=badge, fill=tag_col or self._fg, font=self._font, tags=(tag_name,))
+            x += measure(self._font, badge, key)
+            for text, color in segs:
+                self.create_text(x, y, anchor="w", text=text, fill=color or self._fg, font=self._font, tags=(tag_name,))
+                x += measure(self._font, text, key)
+            spans.append((tag, span_start, x - x0))
+            self.create_text(x, y, anchor="w", text=sep, fill=sep_color, font=self._font, tags=(tag_name,))
+            x += sep_w
+        return max(1.0, x - x0), spans
+
     def set_marquee(self, items: list[tuple[str, str, list[tuple[str, str | None]]]], sep_color: str,
                     start_x: float | None = None) -> float:
-        """Lay out all visible slides horizontally in a single strip for right-to-left scrolling."""
+        """Lay out two back-to-back cycles for seamless right-to-left scrolling with zero gap."""
         if self._anim_timer is not None:
             try:
                 self.after_cancel(self._anim_timer)
@@ -193,43 +216,47 @@ class SegmentLabel(tk.Canvas):
 
         canvas_w = float(self.winfo_width() if self.winfo_width() > 1 else (self.max_px or 300))
         x0 = float(start_x if start_x is not None else min(16.0, canvas_w * 0.1))
-        x = x0
-        y = max(self.winfo_height(), int(self.cget("height"))) // 2
-        key = font_key(self._font)
-        sep = "  ·  "
-        sep_w = measure(self._font, sep, key)
-
-        for idx, (tag, tag_col, segs) in enumerate(items):
-            if idx > 0:
-                self.create_text(x, y, anchor="w", text=sep, fill=sep_color, font=self._font)
-                x += sep_w
-            span_start = x - x0
-            badge = f"[{tag}] "
-            self.create_text(x, y, anchor="w", text=badge, fill=tag_col or self._fg, font=self._font)
-            x += measure(self._font, badge, key)
-            for text, color in segs:
-                self.create_text(x, y, anchor="w", text=text, fill=color or self._fg, font=self._font)
-                x += measure(self._font, text, key)
-            self._marquee_spans.append((tag, span_start, x - x0))
-
+        w0, spans0 = self._draw_marquee_cycle(items, sep_color, x0, "copy0")
+        w1, spans1 = self._draw_marquee_cycle(items, sep_color, x0 + w0, "copy1")
         self._marquee_x = x0
-        self._marquee_width = max(0.0, x - x0)
-        return self._marquee_width
+        self._marquee_width = w0
+        self._marquee_cycles = [(w0, spans0), (w1, spans1)]
+        self._marquee_spans = spans0
+        return w0
 
-    def step_marquee(self, dx: float = 2.0) -> bool:
-        """Advance the marquee left by `dx` pixels. Returns True when the last item reaches the left side."""
+    def advance_marquee(self, items: list[tuple[str, str, list[tuple[str, str | None]]]], sep_color: str) -> None:
+        """Drop the exited first cycle, promote the visible second cycle, and append fresh data behind it."""
+        if not self._marquee_mode or len(getattr(self, "_marquee_cycles", [])) < 2:
+            self.set_marquee(items, sep_color)
+            return
+        old_w, _ = self._marquee_cycles[0]
+        self.delete("copy0")
+        self.addtag_withtag("copy0", "copy1")
+        self.dtag("copy1", "copy1")
+        self._marquee_x += old_w
+        cur_w, cur_spans = self._marquee_cycles[1]
+        next_w, next_spans = self._draw_marquee_cycle(items, sep_color, self._marquee_x + cur_w, "copy1")
+        self._marquee_width = cur_w
+        self._marquee_cycles = [(cur_w, cur_spans), (next_w, next_spans)]
+        self._marquee_spans = cur_spans
+
+    def step_marquee(self, dx: float = 1.0) -> bool:
+        """Advance the marquee left by `dx` pixels. Returns True when the first cycle has exited left."""
         if not self._marquee_mode:
             return False
         self.move("all", -dx, 0)
         self._marquee_x -= dx
-        return (self._marquee_x + self._marquee_width) <= 20.0
+        return (self._marquee_x + self._marquee_width) <= 0.0
 
     def marquee_tag_at(self, canvas_x: float) -> str | None:
-        """Return the slide tag at `canvas_x` on the marquee strip, if any."""
-        rel = canvas_x - self._marquee_x
-        for tag, start, end in self._marquee_spans:
-            if start <= rel <= end:
-                return tag
+        """Return the slide tag at `canvas_x` on either active marquee cycle, if any."""
+        x_off = self._marquee_x
+        for cyc_w, spans in getattr(self, "_marquee_cycles", [(self._marquee_width, self._marquee_spans)]):
+            rel = canvas_x - x_off
+            for tag, start, end in spans:
+                if start <= rel <= end:
+                    return tag
+            x_off += cyc_w
         return None
 
 

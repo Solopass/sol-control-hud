@@ -1353,27 +1353,34 @@ def test_marquee_mode_scrolls_and_updates_only_at_end():
         ]
 
         set_calls = []
+        adv_calls = []
         real_set_marquee = app.single_text.set_marquee
+        real_adv_marquee = app.single_text.advance_marquee
         def spy_marquee(items, sep_color, start_x=None):
             set_calls.append([t for t, _, _ in items])
-            return real_set_marquee(items, sep_color, start_x=start_x or 100.0)
+            return real_set_marquee(items, sep_color, start_x=start_x or 16.0)
+        def spy_adv(items, sep_color):
+            adv_calls.append([t for t, _, _ in items])
+            return real_adv_marquee(items, sep_color)
         app.single_text.set_marquee = spy_marquee
+        app.single_text.advance_marquee = spy_adv
 
-        # Initial render builds marquee strip
+        # Initial render builds double-buffered marquee strip
         app._render_single_slide()
         assert len(set_calls) == 1
         assert set_calls[0] == ["HW", "AI", "USAGE"]
 
-        # Mid-scroll data refresh must NOT rebuild the strip
+        # Mid-scroll data refresh must NOT rebuild or advance the strip
         app.slides[0] = {"tag": "HW", "text": "GPU 99%", "color": "#f87171", "level": "info"}
         app._render()
         assert len(set_calls) == 1
+        assert len(adv_calls) == 0
 
-        # Step until the last item exits left -> strip rebuilds with updated slides
+        # Step until the first cycle exits left -> seamlessly advances with updated slides
         while not app.single_text.step_marquee(dx=40.0):
             pass
         app._render_single_slide(rebuild_marquee=True)
-        assert len(set_calls) == 2
+        assert len(adv_calls) == 1
         assert app.single_text.marquee_tag_at(app.single_text._marquee_x + 5) == "HW"
     finally:
         root.destroy()

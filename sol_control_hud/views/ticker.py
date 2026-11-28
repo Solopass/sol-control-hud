@@ -1211,19 +1211,19 @@ class TickerApp(TickerLayoutMixin, TickerRenderMixin):
             self._render_single_slide(rebuild_marquee=True)
 
     def _marquee_tick(self) -> None:
-        """Scrolls the marquee strip left; refreshes all slides only after the last visible slide exits."""
+        """Scrolls 1px per tick for jitter-free motion; appends fresh slides seamlessly as each cycle exits."""
         if self._park("marquee"):
             return
+        delay_ms = 20
         if (self.settings.get("marquee_mode", False) and not self.paused
                 and not self._is_hidden_for_fullscreen and self.mode == "single"
                 and not getattr(self, "_is_peeking", False) and self.slides):
+            delay_ms = max(10, min(40, round(float(self.interval) * 2.6)))
             if not self.single_text._marquee_mode:
                 self._render_single_slide(rebuild_marquee=True)
-            else:
-                dx = max(0.6, min(5.0, 9.0 / max(1.0, float(self.interval))))
-                if self.single_text.step_marquee(dx=dx):
-                    self._render_single_slide(rebuild_marquee=True)
-        self.root.after(30, self._marquee_tick)
+            elif self.single_text.step_marquee(dx=1.0):
+                self._render_single_slide(rebuild_marquee=True)
+        self.root.after(delay_ms, self._marquee_tick)
 
     def _auto_rotate_slide(self) -> None:
         """Cycles the rotation order (ticker_data.rotation): what needs you first and again between every other slide,
