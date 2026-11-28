@@ -102,6 +102,7 @@ function render(p) {
   renderDisks(s);
   renderSecurity(p);
   renderNetwork(p);
+  renderLinuxServers(p);
   renderSolPad(p);
   renderDeckServices(p);
   renderAiInbox(p);

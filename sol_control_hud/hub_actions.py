@@ -199,6 +199,25 @@ def do_action(self, action: str, target: str = "", body: dict | None = None) -> 
             self.collectors["sol_pad"].value = None
         _hub.log(f"sol_pad: {action} -> {res.get('why')}")
         return res
+    if action in ("server_wake", "server_sleep", "server_reboot", "server_poweroff", "server_ssh", "server_container", "server_cmd"):
+        from .data.collectors import linux_servers
+        b = body or {}
+        sid = str(b.get("server") or target or "")
+        if action == "server_wake":
+            res = linux_servers.wake_server(sid)
+        elif action in ("server_sleep", "server_reboot", "server_poweroff"):
+            res = linux_servers.power_server(sid, action.removeprefix("server_"))
+        elif action == "server_ssh":
+            res = linux_servers.open_ssh_terminal(sid)
+        elif action == "server_container":
+            res = linux_servers.control_container(sid, str(b.get("container") or ""), str(b.get("op") or ""))
+        else:
+            res = linux_servers.run_quick_command(sid, str(b.get("cmd") or ""))
+        if hasattr(self, "collectors") and "linux_servers" in self.collectors:
+            self.collectors["linux_servers"].at = 0
+            self.collectors["linux_servers"].value = None
+        _hub.log(f"linux_servers: {action} server={sid} -> {res.get('why')}")
+        return res
     if action in ("ask", "ask_remove", "chain"):
         from . import control
         b = body or {}

@@ -283,6 +283,10 @@ const CHIPS = {
     const usb = lcard('padUsb')?.textContent?.trim() || '';
     return `<b>${esc(pill)}</b>${usb ? ` · <span class="dim">${esc(usb)}</span>` : ''}`;
   },
+  'c-servers': (_s, p) => {
+    const ls = p?.linux_servers || {};
+    return `<b>${ls.online_count ?? 0}/${ls.total ?? 0}</b> online`;
+  },
   'c-overnight': () => {
     const st = lcard('overnightStatusPill')?.textContent?.trim() || 'idle';
     return `<b>${esc(st)}</b>`;
@@ -364,7 +368,7 @@ const CARD_CATS = {
   hw: ['c-gpu', 'c-vram', 'c-system', 'c-disks'],
   ai: ['c-ai-inbox', 'c-ai', 'c-ai-thinking', 'c-chains', 'c-overnight', 'c-ask', 'c-awayq', 'c-ai-usage'],
   dev: ['c-projects', 'c-ports', 'c-work', 'c-notes', 'c-media', 'c-solang', 'c-review'],
-  sys: ['c-security', 'c-deck', 'c-net', 'c-pad', 'c-svc', 'c-stab', 'c-health', 'c-week', 'c-activity'],
+  sys: ['c-security', 'c-deck', 'c-net', 'c-servers', 'c-pad', 'c-svc', 'c-stab', 'c-health', 'c-week', 'c-activity'],
 };
 let activeQuickCat = 'all';
 let compactAllActive = false;

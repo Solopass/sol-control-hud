@@ -496,6 +496,7 @@ class Hub:
                 "ai_inbox": c["ai_inbox"].get() if "ai_inbox" in c else {},
                 "network": c["network"].get() if "network" in c else {},
                 "sol_pad": c["sol_pad"].get() if "sol_pad" in c else {},
+                "linux_servers": c["linux_servers"].get() if "linux_servers" in c else {},
                 "layout": {"active": self._layouts["active"], "rev": self._layouts["rev"]}}
 
     @staticmethod

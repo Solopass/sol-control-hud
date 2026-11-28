@@ -1457,3 +1457,22 @@ main.grid.masonry > .card { margin-bottom:16px; }
 .inbox-h { margin:6px 0 2px; cursor:default; }
 .inbox-list { margin:2px 0 4px 16px; padding:0; }
 .inbox-list li { margin:1px 0; }
+
+/* Linux Servers card (collectors/linux_servers.py) */
+#c-servers .srv-list { display:flex; flex-direction:column; gap:10px; }
+#c-servers .srv-item { border:1px solid var(--border); border-radius:8px; padding:8px 10px; background:rgba(255,255,255,.02); }
+#c-servers .srv-head { display:flex; justify-content:space-between; align-items:flex-start; gap:8px; flex-wrap:wrap; }
+#c-servers .srv-hacts { display:flex; gap:4px; flex-wrap:wrap; align-items:center; }
+#c-servers .srv-weblink { text-decoration:none; display:inline-flex; align-items:center; }
+#c-servers .srv-clist { display:flex; flex-direction:column; gap:4px; margin-top:7px; padding-top:6px; border-top:1px dashed var(--border); }
+#c-servers .srv-citem { display:grid; grid-template-columns:8px minmax(110px,auto) 1fr auto; align-items:center; gap:6px 8px; font-size:12px; }
+#c-servers .srv-dot { width:7px; height:7px; border-radius:50%; display:inline-block; }
+#c-servers .srv-link { color:var(--cyan); text-decoration:none; font-weight:600; }
+#c-servers .srv-link:hover { text-decoration:underline; }
+#c-servers .srv-cname { font-weight:600; }
+#c-servers .srv-cacts { display:flex; gap:3px; }
+#c-servers .srv-cmds { display:flex; gap:4px; flex-wrap:wrap; margin-top:7px; }
+#c-servers .srv-out { margin-top:8px; border:1px solid var(--border); border-radius:6px; padding:6px 8px; background:rgba(0,0,0,.25); }
+#c-servers .srv-out-hdr { display:flex; justify-content:space-between; align-items:center; margin-bottom:4px; }
+#c-servers .srv-pre { margin:0; font-size:11px; max-height:160px; overflow:auto; white-space:pre-wrap; word-break:break-word; }
+#c-servers .srv-pre.err { color:var(--red); }
