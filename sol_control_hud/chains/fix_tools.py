@@ -941,7 +941,7 @@ def scrub_orphans(max_age_h: float = 12, now: float | None = None) -> list[str]:
 
 def request_abort() -> None:
     WORKTREES.mkdir(parents=True, exist_ok=True)
-    (WORKTREES / ABORT_FLAG).write_text(str(time.time()))
+    (WORKTREES / ABORT_FLAG).write_text(str(time.time()), encoding="utf-8")
 
 
 def clear_abort() -> None:

@@ -50,6 +50,7 @@ WIDGETS: dict[str, tuple[str, dict[str, list[int]], str]] = {
     "c-stab": ("Stability & backups", {"XS": [1, 1], "M": [1, 1]}, "M"),
     "c-svc": ("Services", {"XS": [1, 1], "M": [1, 1]}, "M"),
     "c-deck": ("Deck services", {"XS": [1, 1], "M": [1, 1], "L": [2, 1]}, "M"),
+    "c-pad": ("SOL-Pad · iPad 2", {"XS": [1, 1], "M": [1, 1], "L": [2, 1]}, "M"),
     "c-net": ("Network · Pi-hole", {"XS": [1, 1], "M": [1, 1], "L": [2, 1]}, "L"),
     "c-servers": ("Linux Servers", {"XS": [1, 1], "M": [1, 1], "L": [2, 1], "XL": [3, 1]}, "L"),
     "c-health": ("HUD health", {"XS": [1, 1], "M": [1, 1], "L": [2, 1]}, "M"),

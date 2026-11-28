@@ -152,7 +152,8 @@ POPOS_IP = str(_POPOS.get("ip") or POPOS_HOST)
 POPOS_MAC = str(_POPOS.get("mac") or "")
 POPOS_BROADCAST = str(_POPOS.get("broadcast") or "255.255.255.255")
 POPOS_DROPBEAR_PORT = int(_POPOS.get("dropbear_port") or 2222)
-POPOS_LUKS_FILE = Path(__file__).resolve().parents[3] / "data" / "popos_luks.txt"
+from ...paths import DATA_DIR
+POPOS_LUKS_FILE = DATA_DIR / "popos_luks.txt"
 MOONLIGHT_EXE = Path(r"C:\Users\cohen\AppData\Local\Programs\Moonlight\Moonlight.exe")
 _popos_cache: dict = {"at": 0.0, "data": {}}
 

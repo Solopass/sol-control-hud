@@ -39,6 +39,7 @@ async function loadNotes() {
       return;
     }
     const notes = res.notes || [];
+    if (!notesQuery || !allNotesCache.length) allNotesCache = notes;
     $('notesVaultCount').textContent = `${notes.length} recent in ${selectedVault}`;
     const staleCount = res.stale_count || 0;
     const btnCondense = $('notesCondenseBtn');

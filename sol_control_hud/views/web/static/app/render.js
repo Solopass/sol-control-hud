@@ -166,15 +166,14 @@ function renderQuickbarBadges(p) {
 
   // Map category to state
   const cats = {
-    hardware: { active: (s.gpu_load > 30 || s.cpu_percent > 40), alert: (s.vram_spill_impact === 'slow' || s.gpu_temp > 85) },
+    hw: { active: (s.gpu_load > 30 || s.cpu_percent > 40), alert: (s.vram_spill_impact === 'slow' || s.gpu_temp > 85) },
     ai: { active: Boolean(s.ai_generating || s.ai_mode === 'away'), alert: Boolean(s.ai_mode === 'off' && s.ai_reason) },
-    system: { active: Boolean(s.ram_percent > 80), alert: Boolean((s.unexpected_reboots || 0) > 0 || hasAlert('SYS')) },
-    workspace: { active: Boolean((s.git_dirty_repos || []).length > 0), alert: false },
-    network: { active: false, alert: Boolean(s.net_alert) },
+    dev: { active: Boolean((s.git_dirty_repos || []).length > 0), alert: false },
+    sys: { active: Boolean(s.ram_percent > 80), alert: Boolean((s.unexpected_reboots || 0) > 0 || hasAlert('SYS') || s.net_alert) },
   };
 
-  document.querySelectorAll('#qbCats .qb-cat-pill').forEach((pill) => {
-    const cat = pill.dataset.cat;
+  document.querySelectorAll('#qbCats .qb-pill').forEach((pill) => {
+    const cat = pill.dataset.qcat;
     const st = cats[cat];
     if (!st) return;
     let badge = pill.querySelector('.qb-cat-badge');

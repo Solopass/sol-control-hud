@@ -91,8 +91,9 @@ function initQuickSearch() {
       const idx = parts.findIndex(x => x.toLowerCase().includes('vault') || x === 'OBVLT');
       const vault = idx !== -1 ? parts[idx] : 'OBVLT';
       const rel = idx !== -1 ? parts.slice(idx + 1).join('/') : p;
-      await post('/api/open-note', { vault, file: rel });
-      toast(`Opened in Obsidian: ${parts.pop()}`);
+      const r = await post('/api/action', { action: 'open_note', vault, file: rel });
+      if (r?.ok) toast(`Opened in Obsidian: ${parts.pop()}`);
+      else toast(r?.why || 'Could not open note', 'err');
     } else {
       toast(`Path: ${p}`);
     }
