@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import time
+from .collectors.ai_usage import fmt_tokens, primary_ai_usage
 from .snapshot_model import (
     AMBER, CYAN, DISK_TREND_GB, GIT_OLD_DAYS, GREEN, HOTSPOT_ALERT_C, MUTED, RED, SEP, SERVICE_ORDER, SPILL_WORD,
     Snapshot, TEMP_RISE_C, TEXT, VRAM_RISE_GB, joined, plain,
@@ -250,6 +251,9 @@ def format_slides(s: Snapshot) -> list[dict]:
         "detail": svc_detail,
     })
 
+    # Slide 3b: AI Usage (Claude / Antigravity - whichever is primarily used today)
+    slides.append(_usage_slide(s))
+
     # Slide 4: Disks (if available)
     if s.disks:
         segs, lines = [], []
@@ -449,6 +453,86 @@ def review_slide(r: dict) -> dict:
         detail = r.get("text") or ""
     return {"tag": "REVIEW", "text": plain(segs), "segments": segs, "color": CYAN if (busy or is_gemini) else MUTED,
             "detail": detail + "\nClick to open the Exam card", "level": "alert" if r.get("running") else "info"}
+
+
+def _usage_slide(s: Snapshot) -> dict:
+    """Ticker slide for the AI provider (Antigravity or Claude) primarily used today."""
+    p = primary_ai_usage(s.ai_usage)
+    if p is None:
+        why = (s.ai_usage or {}).get("why") or "AI Usage Tracker not loaded yet"
+        return {
+            "tag": "USAGE",
+            "text": "AI usage tracker unavailable",
+            "segments": [("AI usage tracker unavailable", MUTED)],
+            "color": MUTED,
+            "level": "quiet",
+            "detail": why,
+        }
+    if p["provider"] == "none":
+        wk = p.get("weekly") or {}
+        return {
+            "tag": "USAGE",
+            "text": "No AI usage recorded today",
+            "segments": [("No AI usage recorded today", MUTED)],
+            "color": MUTED,
+            "level": "quiet",
+            "detail": (
+                f"This week: {wk.get('claude_turns', 0)} Claude replies · "
+                f"{wk.get('antigravity_turns', 0)} Antigravity calls"
+            ),
+        }
+    if p["provider"] == "antigravity":
+        if p["is_estimated"]:
+            tok_str = f"~{fmt_tokens(p['estimated_tokens'])} tok"
+            calls_str = f"{p['turns']} steps"
+        else:
+            tok_str = f"{fmt_tokens(p['output_tokens'])} out"
+            calls_str = f"{p['turns']} calls"
+        segs = [("Antigravity", CYAN), SEP, (tok_str, TEXT), SEP, (calls_str, TEXT)]
+        wk = p.get("weekly") or {}
+        detail = (
+            f"Today Antigravity: {fmt_tokens(p['output_tokens'])} out · "
+            f"{fmt_tokens(p['input_tokens'])} fresh in · {fmt_tokens(p['cache_read_tokens'])} cache · "
+            f"{p['turns']} calls\nWeek: {wk.get('antigravity_turns', 0)} calls · Click to open dashboard"
+        )
+        return {
+            "tag": "USAGE",
+            "text": plain(segs),
+            "segments": segs,
+            "color": CYAN,
+            "level": "info",
+            "detail": detail,
+        }
+
+    # Claude is primary
+    pace_high = bool(p.get("pace_high"))
+    head_col = AMBER if pace_high else CYAN
+    tok_str = f"{fmt_tokens(p['output_tokens'])} out"
+    calls_str = f"{p['turns']} replies"
+    segs: list[tuple[str, str]] = [("Claude", head_col), SEP, (tok_str, TEXT), SEP, (calls_str, TEXT)]
+    m_left = int(p.get("window_minutes_left") or 0)
+    win_detail = "No 5-h window open"
+    if m_left > 0:
+        h, m = divmod(m_left, 60)
+        share = p.get("window_share_of_p90")
+        pct = f"{round(share * 100)}% " if isinstance(share, (int, float)) else ""
+        win_str = f"5h {pct}({h}h{m:02d}m)"
+        segs += [SEP, (win_str, AMBER if pace_high else MUTED)]
+        win_detail = f"5-h window: {pct}{h}h{m:02d}m left"
+    wk = p.get("weekly") or {}
+    detail = (
+        f"Today Claude: {fmt_tokens(p['output_tokens'])} out · "
+        f"{fmt_tokens(p['fresh_input_tokens'])} fresh in · {fmt_tokens(p['cache_read_tokens'])} cache · "
+        f"{p['turns']} replies\n{win_detail} · Week: {wk.get('claude_turns', 0)} replies · Click to open dashboard"
+    )
+    return {
+        "tag": "USAGE",
+        "text": plain(segs),
+        "segments": segs,
+        "color": head_col,
+        "level": "info",
+        "detail": detail,
+    }
 
 
 def _part_color(tag: str, part: str, s: Snapshot) -> str:

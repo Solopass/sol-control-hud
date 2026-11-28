@@ -22,6 +22,7 @@ from ..away import screen as away_screen
 from . import gitcache
 from .collectors import engines, gpu, system, vram
 from .collectors.adl import get_gpu_sensors
+from .collectors.ai_usage import get_ai_usage
 from .collectors.media import get_media_info, start_media_collector, stop_media_collector
 from .collectors.network import last_status as network_last_status, start_network_monitor
 from ..chains.gpulock import is_held
@@ -538,6 +539,8 @@ class TickerCollector:
         self._last_apps = 0.0
         self._apps: dict = {"apps": [], "media": []}
         self._last_speed = 0.0
+        self._last_ai_usage = 0.0
+        self._ai_usage: dict | None = None
         self._spill_mark = NO_SPILL
         self.health_alert: str | None = None
         from .collectors.cpu import Utility
@@ -608,6 +611,7 @@ class TickerCollector:
         self._last_system = 0.0
         self._last_git = 0.0
         self._last_apps = 0.0
+        self._last_ai_usage = 0.0
 
     def collect_once(self) -> Snapshot:
         t_gather_start = time.perf_counter()
@@ -799,6 +803,14 @@ class TickerCollector:
         net_alert = (net.get("pihole") or {}).get("alert") or ""
         net_new_device = (net.get("lan") or {}).get("alert") or ""
 
+        # 11c. AI Usage (Claude / Antigravity summary JSON, refreshed every 15s)
+        if now - self._last_ai_usage >= 15.0:
+            self._last_ai_usage = now
+            try:
+                self._ai_usage = get_ai_usage()
+            except Exception:
+                _swallowed("snapshot.TickerCollector.collect_once")
+
         # 12. Self-Resource Overhead
         if self.monitor_self:
             if now - self._last_self_check >= 4.0 or self._last_self_check == 0.0:
@@ -870,6 +882,7 @@ class TickerCollector:
             gpu_locked=gpu_locked,
             ai_generating=ai_generating,
             ai_ctx_size=ai_ctx_size,
+            ai_usage=self._ai_usage,
             **away,
             hud_task=hud_task,
             hud_task_desc=hud_task_desc,

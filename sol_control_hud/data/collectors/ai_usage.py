@@ -81,3 +81,82 @@ def get_ai_usage() -> dict:
         # pace vs your own peaks, a year of days, projects vs commits, costliest sessions (tracker 2026-11-24)
         "insights": data.get("insights") or {},
     }
+
+
+def fmt_tokens(n: int | float) -> str:
+    """Compact token count (e.g. 63.7k, 3.4M) matching the dashboard's AI Usage card."""
+    if not n:
+        return "0"
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}k"
+    return str(int(n))
+
+
+def primary_ai_usage(usage: dict | None, now: datetime.datetime | None = None) -> dict | None:
+    """Pick the AI provider primarily used today ('antigravity', 'claude', or 'none') for the ticker."""
+    if not usage or not usage.get("available"):
+        return None
+    today = usage.get("today") or {}
+    claude = today.get("claude") or {}
+    ag = today.get("antigravity") or {}
+
+    c_turns = int(claude.get("turns") or 0)
+    c_out = int(claude.get("output_tokens") or 0)
+    c_fresh = int(claude.get("input_tokens") or 0) + int(claude.get("cache_write_tokens") or 0)
+    c_cache = int(claude.get("cache_read_tokens") or 0)
+
+    ag_turns = int(ag.get("turns") or 0)
+    ag_out = int(ag.get("output_tokens") or 0)
+    ag_in = int(ag.get("input_tokens") or 0)
+    ag_est = int(ag.get("estimated_tokens") or 0)
+    ag_is_est = bool(ag.get("is_estimated", False))
+    ag_cache = int(ag.get("cache_read_tokens") or 0)
+
+    if c_turns == 0 and ag_turns == 0 and c_out == 0 and ag_out == 0 and ag_est == 0:
+        return {"provider": "none", "weekly": usage.get("weekly") or {}}
+
+    ag_score = (ag_turns, ag_out or ag_est)
+    c_score = (c_turns, c_out)
+    if ag_score > c_score:
+        return {
+            "provider": "antigravity",
+            "turns": ag_turns,
+            "output_tokens": ag_out,
+            "input_tokens": ag_in,
+            "estimated_tokens": ag_est,
+            "is_estimated": ag_is_est,
+            "cache_read_tokens": ag_cache,
+            "weekly": usage.get("weekly") or {},
+        }
+
+    # Compute remaining minutes in Claude's active 5-hour window from its end timestamp
+    win = (usage.get("windows") or {}).get("current")
+    minutes_left = 0
+    if isinstance(win, dict) and win.get("end"):
+        try:
+            end_dt = datetime.datetime.fromisoformat(str(win["end"]))
+            ref = now if now is not None else datetime.datetime.now(end_dt.tzinfo)
+            if ref.tzinfo is None and end_dt.tzinfo is not None:
+                ref = ref.replace(tzinfo=end_dt.tzinfo)
+            minutes_left = max(0, int((end_dt - ref).total_seconds() // 60))
+        except ValueError:
+            minutes_left = 0
+
+    pace = (usage.get("insights") or {}).get("pace") or {}
+    win_pace = pace.get("window") or {}
+    wk_pace = pace.get("week") or {}
+    pace_high = (win_pace.get("level") == "high") or (wk_pace.get("level") == "high")
+
+    return {
+        "provider": "claude",
+        "turns": c_turns,
+        "output_tokens": c_out,
+        "fresh_input_tokens": c_fresh,
+        "cache_read_tokens": c_cache,
+        "window_minutes_left": minutes_left,
+        "window_share_of_p90": win_pace.get("share_of_p90"),
+        "pace_high": pace_high,
+        "weekly": usage.get("weekly") or {},
+    }

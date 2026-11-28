@@ -98,6 +98,7 @@ class Snapshot:
     gpu_locked: bool = False
     ai_generating: bool = False
     ai_ctx_size: int | None = None
+    ai_usage: dict | None = None
 
     # Away mode progress (same wording as the Away screen: sol_control_hud.away.screen.build_view)
     away_line: str | None = None       # "hard-evals — gpt-oss-120b: parser test, run 2 of 3"

@@ -143,7 +143,7 @@ class TickerRenderMixin:
             col = t["text_main"]
         self.mini_lbl.configure(text=txt, fg=col, bg=t["bg"])
 
-    def _render_single_slide(self) -> None:
+    def _render_single_slide(self, animate: bool = False) -> None:
         if not self.slides:
             return
         t = self.get_theme()
@@ -163,8 +163,8 @@ class TickerRenderMixin:
         full_w = int(int(scale_info["width"]) * self._dpi)
         cur_w = self.root.winfo_width() if self.root.winfo_width() > 1 else full_w
         room = int(int(scale_info["max_single_px"]) * self._dpi) - max(0, full_w - cur_w)
-        animate = bool(self.settings.get("slide_transitions", True))
-        self.single_text.set_segments([(txt, self._tc(c)) for txt, c in segs], max(80, room), animate=animate)
+        do_animate = animate and bool(self.settings.get("slide_transitions", True))
+        self.single_text.set_segments([(txt, self._tc(c)) for txt, c in segs], max(80, room), animate=do_animate)
 
         detail = slide.get("detail", "")
         tip_content = f"{slide['tag']}: {full_text}\n{detail}" if detail else f"{slide['tag']}: {full_text}"

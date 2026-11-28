@@ -116,6 +116,12 @@ class SegmentLabel(tk.Canvas):
         if animate:
             self.animate_slide_in()
         else:
+            if self._anim_timer is not None:
+                try:
+                    self.after_cancel(self._anim_timer)
+                except Exception:
+                    _swallowed("ticker_widgets.SegmentLabel.set_segments")
+                self._anim_timer = None
             self._offset_x = 0
             self._redraw()
 

@@ -101,6 +101,7 @@ AI_MODELS: list[tuple[str, str]] = [
 DEFAULT_SLIDES_ENABLED = {
     "HW": True,
     "AI": True,
+    "USAGE": True,
     "RUN": True,
     "SVC": True,
     "DISK": True,
@@ -116,6 +117,7 @@ DEFAULT_SLIDES_ENABLED = {
 SLIDE_LABELS: list[tuple[str, str]] = [
     ("HW", "Hardware (GPU/CPU/RAM)"),
     ("AI", "Local AI Model & Mode"),
+    ("USAGE", "AI Usage (Active Provider)"),
     ("RUN", "Active/Last Chain"),
     ("SVC", "Services Status"),
     ("DISK", "Storage & Vaults"),

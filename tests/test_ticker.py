@@ -1297,3 +1297,39 @@ def test_slide_in_measures_once_and_ends_in_place():
         assert len(calls) == len(names)                    # each string measured once (cache)
     finally:
         root.destroy()
+
+
+def test_data_refresh_does_not_retrigger_slide_animation():
+    import tkinter as tk
+    from sol_control_hud.views.ticker import TickerApp
+
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        app = TickerApp(root)
+        app.mode = "single"
+        app.paused = False
+        app.slides = [
+            {"tag": "HW", "text": "GPU 10%", "color": "#38bdf8", "level": "info"},
+            {"tag": "AI", "text": "sol-fast", "color": "#4ade80", "level": "info"},
+            {"tag": "USAGE", "text": "Claude · 10k out", "color": "#38bdf8", "level": "info"},
+        ]
+        app.current_slide = 0
+        anim_flags = []
+        real_set = app.single_text.set_segments
+        def spy_set(segs, max_px=None, animate=False):
+            anim_flags.append(animate)
+            return real_set(segs, max_px, animate=False)
+        app.single_text.set_segments = spy_set
+
+        # Data refresh (_render -> _render_single_slide()) must NOT animate
+        app._render()
+        app._render()
+        app._render()
+        assert anim_flags == [False, False, False]
+
+        # Switching to another slide via _manual_next_slide DOES animate
+        app._manual_next_slide()
+        assert anim_flags[-1] is True
+    finally:
+        root.destroy()

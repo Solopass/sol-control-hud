@@ -608,7 +608,7 @@ class TickerApp(TickerLayoutMixin, TickerRenderMixin):
 
     def _open_slide_target(self, tag: str) -> None:
         tag_u = (tag or "").upper()
-        if tag_u in ("APPS", "REVIEW"):
+        if tag_u in ("APPS", "REVIEW", "USAGE"):
             if self.hub:
                 self.hub.open_dashboard()
             else:
@@ -1189,8 +1189,9 @@ class TickerApp(TickerLayoutMixin, TickerRenderMixin):
 
     def _manual_next_slide(self) -> None:
         if self.slides:
+            prev = self.current_slide % len(self.slides)
             self.current_slide = (self.current_slide + 1) % len(self.slides)
-            self._render_single_slide()
+            self._render_single_slide(animate=(self.current_slide != prev))
 
     def _auto_rotate_slide(self) -> None:
         """Cycles the rotation order (ticker_data.rotation): what needs you first and again between every other slide,
@@ -1199,10 +1200,11 @@ class TickerApp(TickerLayoutMixin, TickerRenderMixin):
             return
         hold = 1
         if not self.paused and not self._is_hidden_for_fullscreen and self.mode == "single" and self.slides:
+            prev = self.current_slide % len(self.slides)
             order = rotation(self.slides)
             self._rot_pos = (getattr(self, "_rot_pos", -1) + 1) % len(order)
             self.current_slide = order[self._rot_pos]
-            self._render_single_slide()
+            self._render_single_slide(animate=(self.current_slide != prev))
             hold = 2 if self.slides[self.current_slide].get("level") == "alert" else 1
         self.root.after(int(self.interval * 1000 * hold), self._auto_rotate_slide)
 

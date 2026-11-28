@@ -79,3 +79,71 @@ def test_ai_usage_api_endpoint(monkeypatch, tmp_path):
     body = r.json()
     assert body["ok"] is True
     assert body["week_id"] == "2026-W45"
+
+
+def test_primary_ai_usage_selects_active_provider():
+    assert ai_usage.primary_ai_usage(None) is None
+    assert ai_usage.primary_ai_usage({"available": False}) is None
+
+    empty = ai_usage.primary_ai_usage({"available": True, "today": {"claude": {}, "antigravity": {}}})
+    assert empty == {"provider": "none", "weekly": {}}
+
+    ag_primary = ai_usage.primary_ai_usage({
+        "available": True,
+        "today": {
+            "claude": {"turns": 20, "output_tokens": 12000},
+            "antigravity": {"turns": 85, "output_tokens": 45000, "input_tokens": 500000, "is_estimated": False},
+        },
+        "weekly": {"antigravity_turns": 100},
+    })
+    assert ag_primary["provider"] == "antigravity"
+    assert ag_primary["turns"] == 85
+    assert ag_primary["output_tokens"] == 45000
+
+    now = datetime.datetime.fromisoformat("2026-11-28T17:00-05:00")
+    claude_primary = ai_usage.primary_ai_usage({
+        "available": True,
+        "today": {
+            "claude": {"turns": 90, "output_tokens": 63723, "input_tokens": 200, "cache_write_tokens": 1000},
+            "antigravity": {"turns": 15, "output_tokens": 8000, "is_estimated": False},
+        },
+        "windows": {"current": {"end": "2026-11-28T19:30-05:00"}},
+        "insights": {"pace": {"window": {"level": "ok", "share_of_p90": 0.25}}},
+    }, now=now)
+    assert claude_primary["provider"] == "claude"
+    assert claude_primary["turns"] == 90
+    assert claude_primary["window_minutes_left"] == 150
+    assert claude_primary["pace_high"] is False
+
+
+def test_usage_slide_only_shows_primary_provider():
+    from sol_control_hud.data.snapshot import Snapshot, format_slides
+
+    snap_ag = Snapshot(ai_usage={
+        "available": True,
+        "today": {
+            "claude": {"turns": 10, "output_tokens": 5000},
+            "antigravity": {"turns": 120, "output_tokens": 82400, "input_tokens": 1200000, "is_estimated": False},
+        },
+    })
+    slides_ag = {s["tag"]: s for s in format_slides(snap_ag)}
+    assert "USAGE" in slides_ag
+    assert "Antigravity" in slides_ag["USAGE"]["text"]
+    assert "Claude" not in slides_ag["USAGE"]["text"]
+    assert slides_ag["USAGE"]["level"] == "info"
+
+    snap_cl = Snapshot(ai_usage={
+        "available": True,
+        "today": {
+            "claude": {"turns": 100, "output_tokens": 64200},
+            "antigravity": {"turns": 5, "output_tokens": 1000, "is_estimated": False},
+        },
+    })
+    slides_cl = {s["tag"]: s for s in format_slides(snap_cl)}
+    assert "Claude" in slides_cl["USAGE"]["text"]
+    assert "Antigravity" not in slides_cl["USAGE"]["text"]
+    assert slides_cl["USAGE"]["level"] == "info"
+
+    snap_idle = Snapshot(ai_usage={"available": True, "today": {"claude": {}, "antigravity": {}}})
+    slides_idle = {s["tag"]: s for s in format_slides(snap_idle)}
+    assert slides_idle["USAGE"]["level"] == "quiet"
