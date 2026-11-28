@@ -1333,3 +1333,47 @@ def test_data_refresh_does_not_retrigger_slide_animation():
         assert anim_flags[-1] is True
     finally:
         root.destroy()
+
+
+def test_marquee_mode_scrolls_and_updates_only_at_end():
+    import tkinter as tk
+    from sol_control_hud.views.ticker import TickerApp
+
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        app = TickerApp(root)
+        app.mode = "single"
+        app.paused = False
+        app.settings["marquee_mode"] = True
+        app.slides = [
+            {"tag": "HW", "text": "GPU 10%", "color": "#38bdf8", "level": "info"},
+            {"tag": "AI", "text": "sol-fast", "color": "#4ade80", "level": "info"},
+            {"tag": "USAGE", "text": "Antigravity · 10k out", "color": "#38bdf8", "level": "info"},
+        ]
+
+        set_calls = []
+        real_set_marquee = app.single_text.set_marquee
+        def spy_marquee(items, sep_color, start_x=None):
+            set_calls.append([t for t, _, _ in items])
+            return real_set_marquee(items, sep_color, start_x=start_x or 100.0)
+        app.single_text.set_marquee = spy_marquee
+
+        # Initial render builds marquee strip
+        app._render_single_slide()
+        assert len(set_calls) == 1
+        assert set_calls[0] == ["HW", "AI", "USAGE"]
+
+        # Mid-scroll data refresh must NOT rebuild the strip
+        app.slides[0] = {"tag": "HW", "text": "GPU 99%", "color": "#f87171", "level": "info"}
+        app._render()
+        assert len(set_calls) == 1
+
+        # Step until the last item exits left -> strip rebuilds with updated slides
+        while not app.single_text.step_marquee(dx=40.0):
+            pass
+        app._render_single_slide(rebuild_marquee=True)
+        assert len(set_calls) == 2
+        assert app.single_text.marquee_tag_at(app.single_text._marquee_x + 5) == "HW"
+    finally:
+        root.destroy()

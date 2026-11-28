@@ -7,7 +7,7 @@ try:
     import winsound
 except ImportError:
     winsound = None
-from ..data.snapshot import attention
+from ..data.snapshot import attention, marquee_slides
 from .ticker_base import ACCENT_CYAN, DEFAULT_FONT_SCALE, FONT_SCALES, play_alert_sound
 from .ticker_widgets import interpolate_color
 from ..swallow import note as _swallowed
@@ -143,7 +143,56 @@ class TickerRenderMixin:
             col = t["text_main"]
         self.mini_lbl.configure(text=txt, fg=col, bg=t["bg"])
 
-    def _render_single_slide(self, animate: bool = False) -> None:
+    def _update_vram_meter(self) -> None:
+        t = self.get_theme()
+        s = self.latest_snap
+        tot = s.vram_total_gb or 16.0
+        if s.ai_mode == "away" and s.away_fraction is not None:
+            ratio = min(max(s.away_fraction, 0.0), 1.0)
+            self.vram_meter.set_segments([(ratio, t["accent_green"])])
+        elif s.vram_spill_impact == "slow":
+            ratio = min(max((s.vram_used_gb or 0.0) / tot, 0.0), 1.0)
+            self.vram_meter.set_segments([(ratio, t["accent_red"])])
+        elif s.vram_evicted or s.vram_tight:
+            ratio = min(max((s.vram_used_gb or 0.0) / tot, 0.0), 1.0)
+            self.vram_meter.set_segments([(ratio, t["accent_amber"])])
+        else:
+            m_frac = min(max(s.vram_model_gb / tot, 0.0), 1.0)
+            o_frac = min(max(s.vram_other_gb / tot, 0.0), 1.0)
+            self.vram_meter.set_segments([
+                (m_frac, t["accent_primary"]),
+                (o_frac, "#a855f7"),
+            ])
+
+    def _render_single_slide(self, animate: bool = False, rebuild_marquee: bool = False) -> None:
+        if not self.slides:
+            return
+        t = self.get_theme()
+        if self.settings.get("marquee_mode", False) and not getattr(self, "_is_peeking", False):
+            if self.tag_label.winfo_manager():
+                self.tag_label.pack_forget()
+            if self.dots_label.winfo_manager():
+                self.dots_label.pack_forget()
+            self.single_text.configure(bg=t["bg"], fg=t["text_main"])
+            if not self.single_text._marquee_mode or rebuild_marquee:
+                visible = marquee_slides(self.slides)
+                items = []
+                tips = []
+                for sl in visible:
+                    raw_col = sl.get("color", ACCENT_CYAN)
+                    col = t["text_muted"] if raw_col == "#94a3b8" else self._tc(raw_col)
+                    segs = sl.get("segments") or [(sl["text"], None)]
+                    items.append((sl["tag"], col, [(txt, self._tc(c)) for txt, c in segs]))
+                    tips.append(f"{sl['tag']}: {sl['text']}")
+                self.single_text.set_marquee(items, sep_color=t["text_dim"])
+                self.single_tooltip.set_text("\n".join(tips))
+            self._update_vram_meter()
+            return
+
+        if not self.tag_label.winfo_manager():
+            self.tag_label.pack(side=tk.LEFT, padx=(6, 8), pady=4, before=self.single_text)
+        if not self.dots_label.winfo_manager():
+            self.dots_label.pack(side=tk.LEFT, padx=4, after=self.single_text)
         if not self.slides:
             return
         t = self.get_theme()
@@ -177,6 +226,8 @@ class TickerRenderMixin:
         self.dots_label.configure(text=" ".join(dots), fg=dot_color, bg=t["bg"])
 
         # Update 2px segmented VRAM visual meter at bottom
+        self._update_vram_meter()
+        return
         s = self.latest_snap
         tot = s.vram_total_gb or 16.0
         if s.ai_mode == "away" and s.away_fraction is not None:

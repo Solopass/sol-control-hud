@@ -87,6 +87,10 @@ class SegmentLabel(tk.Canvas):
         self._font, self._fg, self._segments, self.max_px = font, fg, [], max_px
         self._offset_x = 0
         self._anim_timer = None
+        self._marquee_mode = False
+        self._marquee_x = 0.0
+        self._marquee_width = 0.0
+        self._marquee_spans: list[tuple[str, float, float]] = []
         self.bind("<Configure>", lambda e: self._redraw())
 
     def configure(self, cnf=None, **kw):
@@ -98,7 +102,8 @@ class SegmentLabel(tk.Canvas):
             self._font = kw.pop("font")
         if cnf or kw:
             super().configure(cnf, **kw)
-        self._redraw()
+        if not self._marquee_mode:
+            self._redraw()
 
     config = configure
 
@@ -110,6 +115,8 @@ class SegmentLabel(tk.Canvas):
         return super().cget(key)
 
     def set_segments(self, segments: list[tuple[str, str | None]], max_px: int | None = None, animate: bool = False) -> None:
+        self._marquee_mode = False
+        self._marquee_spans = []
         self._segments = list(segments)
         if max_px is not None:
             self.max_px = max_px
@@ -155,6 +162,8 @@ class SegmentLabel(tk.Canvas):
         _step()
 
     def _redraw(self) -> None:
+        if self._marquee_mode:
+            return
         self.delete("all")
         width = self.max_px or self.winfo_width() or 400
         y = max(self.winfo_height(), int(self.cget("height"))) // 2
@@ -168,6 +177,59 @@ class SegmentLabel(tk.Canvas):
                 return
             self.create_text(x, y, anchor="w", text=text, fill=color or self._fg, font=self._font)
             x += w
+
+    def set_marquee(self, items: list[tuple[str, str, list[tuple[str, str | None]]]], sep_color: str,
+                    start_x: float | None = None) -> float:
+        """Lay out all visible slides horizontally in a single strip for right-to-left scrolling."""
+        if self._anim_timer is not None:
+            try:
+                self.after_cancel(self._anim_timer)
+            except Exception:
+                _swallowed("ticker_widgets.SegmentLabel.set_marquee")
+            self._anim_timer = None
+        self._marquee_mode = True
+        self._marquee_spans = []
+        self.delete("all")
+
+        x0 = float(start_x if start_x is not None else (self.winfo_width() if self.winfo_width() > 1 else (self.max_px or 300)))
+        x = x0
+        y = max(self.winfo_height(), int(self.cget("height"))) // 2
+        key = font_key(self._font)
+        sep = "     ·     "
+        sep_w = measure(self._font, sep, key)
+
+        for idx, (tag, tag_col, segs) in enumerate(items):
+            if idx > 0:
+                self.create_text(x, y, anchor="w", text=sep, fill=sep_color, font=self._font)
+                x += sep_w
+            span_start = x - x0
+            badge = f"[{tag}] "
+            self.create_text(x, y, anchor="w", text=badge, fill=tag_col or self._fg, font=self._font)
+            x += measure(self._font, badge, key)
+            for text, color in segs:
+                self.create_text(x, y, anchor="w", text=text, fill=color or self._fg, font=self._font)
+                x += measure(self._font, text, key)
+            self._marquee_spans.append((tag, span_start, x - x0))
+
+        self._marquee_x = x0
+        self._marquee_width = max(0.0, x - x0)
+        return self._marquee_width
+
+    def step_marquee(self, dx: float = 2.0) -> bool:
+        """Advance the marquee left by `dx` pixels. Returns True when the last item has exited left."""
+        if not self._marquee_mode:
+            return False
+        self.move("all", -dx, 0)
+        self._marquee_x -= dx
+        return (self._marquee_x + self._marquee_width) <= 0.0
+
+    def marquee_tag_at(self, canvas_x: float) -> str | None:
+        """Return the slide tag at `canvas_x` on the marquee strip, if any."""
+        rel = canvas_x - self._marquee_x
+        for tag, start, end in self._marquee_spans:
+            if start <= rel <= end:
+                return tag
+        return None
 
 
 class Tooltip:

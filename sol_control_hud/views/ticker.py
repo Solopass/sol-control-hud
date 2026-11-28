@@ -351,6 +351,8 @@ class TickerApp(TickerLayoutMixin, TickerRenderMixin):
 
         # Auto-rotation loop for single-line ticker
         self.root.after(int(self.interval * 1000), self._auto_rotate_slide)
+        # Continuous right-to-left marquee loop (active when marquee_mode is enabled)
+        self.root.after(30, self._marquee_tick)
         # Background collector poll loop
         self.root.after(1500, self._poll_collector)
         # Check for external activation triggers (e.g. shortcut launched while already running)
@@ -363,7 +365,7 @@ class TickerApp(TickerLayoutMixin, TickerRenderMixin):
     # ---- shut down while a game runs (10-08: you asked for the ticker to be fully off in games, not just hidden)
     # Each timer loop calls _park() first: during a game it stops there instead of rescheduling, and remembers
     # itself. come_back_after_game() restarts exactly the ones that stopped, so no loop can ever run twice.
-    _LOOP_DELAYS_MS = {"rotate": None, "poll": 1500, "trigger": 350, "top": 500, "taskbar": 3000}
+    _LOOP_DELAYS_MS = {"rotate": None, "marquee": 30, "poll": 1500, "trigger": 350, "top": 500, "taskbar": 3000}
 
     def _park(self, loop: str) -> bool:
         if self._game_off:
@@ -386,7 +388,7 @@ class TickerApp(TickerLayoutMixin, TickerRenderMixin):
         if not self._game_off:
             return
         self._game_off = False
-        loops = {"rotate": self._auto_rotate_slide, "poll": self._poll_collector,
+        loops = {"rotate": self._auto_rotate_slide, "marquee": self._marquee_tick, "poll": self._poll_collector,
                  "trigger": self._check_activation_trigger, "top": self._keep_on_top,
                  "taskbar": self._refresh_start_left}
         for name in sorted(self._parked):
@@ -560,6 +562,7 @@ class TickerApp(TickerLayoutMixin, TickerRenderMixin):
             "stability_interval": 300,
             "monitor_self": True,
             "slide_transitions": True,
+            "marquee_mode": False,
             "show_sparklines": True,
         }
         if SETTINGS_FILE.exists():
@@ -775,9 +778,15 @@ class TickerApp(TickerLayoutMixin, TickerRenderMixin):
             title = self.multiline_rows[row_idx].get("title", "")
             self._open_slide_target(title)
 
-    def _on_text_click(self) -> None:
-        if not self._dragged:
-            self._manual_next_slide()
+    def _on_text_click(self, event=None) -> None:
+        if self._dragged:
+            return
+        if self.settings.get("marquee_mode", False) and event is not None:
+            tag = self.single_text.marquee_tag_at(event.x)
+            if tag:
+                self._open_slide_target(tag)
+                return
+        self._manual_next_slide()
 
     def _on_mouse_enter(self) -> None:
         self.paused = True
@@ -853,6 +862,8 @@ class TickerApp(TickerLayoutMixin, TickerRenderMixin):
         menu.add_cascade(label="Display Mode 🪟", menu=mode_menu)
 
         menu.add_command(label=dock_text, command=self.toggle_dock)
+        marquee_mark = "✓ " if self.settings.get("marquee_mode", False) else "   "
+        menu.add_command(label=f"{marquee_mark}Right-to-Left Marquee", command=self.toggle_marquee)
         menu.add_command(label="Next Slide (Space)", command=self._manual_next_slide)
         menu.add_command(label="Settings & Presets ⚙", command=self.open_settings_dialog)
         menu.add_command(label="Quick Scratch Note 📝", command=self.open_scratch_dialog)
@@ -1193,13 +1204,33 @@ class TickerApp(TickerLayoutMixin, TickerRenderMixin):
             self.current_slide = (self.current_slide + 1) % len(self.slides)
             self._render_single_slide(animate=(self.current_slide != prev))
 
+    def toggle_marquee(self) -> None:
+        self.settings["marquee_mode"] = not bool(self.settings.get("marquee_mode", False))
+        self._save_settings()
+        if self.mode == "single":
+            self._render_single_slide(rebuild_marquee=True)
+
+    def _marquee_tick(self) -> None:
+        """Scrolls the marquee strip left; refreshes all slides only after the last visible slide exits."""
+        if self._park("marquee"):
+            return
+        if (self.settings.get("marquee_mode", False) and not self.paused
+                and not self._is_hidden_for_fullscreen and self.mode == "single"
+                and not getattr(self, "_is_peeking", False) and self.slides):
+            if not self.single_text._marquee_mode:
+                self._render_single_slide(rebuild_marquee=True)
+            elif self.single_text.step_marquee(dx=1.5):
+                self._render_single_slide(rebuild_marquee=True)
+        self.root.after(30, self._marquee_tick)
+
     def _auto_rotate_slide(self) -> None:
         """Cycles the rotation order (ticker_data.rotation): what needs you first and again between every other slide,
         all-fine slides left out. An ALERT stays up twice as long."""
         if self._park("rotate"):
             return
         hold = 1
-        if not self.paused and not self._is_hidden_for_fullscreen and self.mode == "single" and self.slides:
+        if (not self.settings.get("marquee_mode", False) and not self.paused
+                and not self._is_hidden_for_fullscreen and self.mode == "single" and self.slides):
             prev = self.current_slide % len(self.slides)
             order = rotation(self.slides)
             self._rot_pos = (getattr(self, "_rot_pos", -1) + 1) % len(order)

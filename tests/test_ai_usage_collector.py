@@ -88,21 +88,29 @@ def test_primary_ai_usage_selects_active_provider():
     empty = ai_usage.primary_ai_usage({"available": True, "today": {"claude": {}, "antigravity": {}}})
     assert empty == {"provider": "none", "weekly": {}}
 
+    now = datetime.datetime.fromisoformat("2026-11-28T17:00-05:00")
     ag_primary = ai_usage.primary_ai_usage({
         "available": True,
+        "sunday": "2026-11-29",
         "today": {
             "claude": {"turns": 20, "output_tokens": 12000},
             "antigravity": {"turns": 85, "output_tokens": 45000, "input_tokens": 500000, "is_estimated": False},
         },
         "weekly": {"antigravity_turns": 100},
-    })
+        "history": {"weeks": [
+            {"period": "2026-11-16", "antigravity": {"output_tokens": 4000000}},
+            {"period": "2026-11-23", "antigravity": {"output_tokens": 2200000}},
+        ]},
+    }, now=now)
     assert ag_primary["provider"] == "antigravity"
     assert ag_primary["turns"] == 85
     assert ag_primary["output_tokens"] == 45000
+    assert ag_primary["weekly_pct_left"] == 50  # 2.2M / (4.0M * 1.1 = 4.4M) -> 50% left
+    assert ag_primary["weekly_reset_hours"] == pytest.approx(31.0)
 
-    now = datetime.datetime.fromisoformat("2026-11-28T17:00-05:00")
     claude_primary = ai_usage.primary_ai_usage({
         "available": True,
+        "sunday": "2026-11-29",
         "today": {
             "claude": {"turns": 90, "output_tokens": 63723, "input_tokens": 200, "cache_write_tokens": 1000},
             "antigravity": {"turns": 15, "output_tokens": 8000, "is_estimated": False},
@@ -114,6 +122,7 @@ def test_primary_ai_usage_selects_active_provider():
     assert claude_primary["turns"] == 90
     assert claude_primary["window_minutes_left"] == 150
     assert claude_primary["pace_high"] is False
+    assert claude_primary["weekly_reset_hours"] == pytest.approx(31.0)
 
 
 def test_usage_slide_only_shows_primary_provider():
@@ -121,14 +130,18 @@ def test_usage_slide_only_shows_primary_provider():
 
     snap_ag = Snapshot(ai_usage={
         "available": True,
+        "sunday": "2026-11-29",
         "today": {
             "claude": {"turns": 10, "output_tokens": 5000},
             "antigravity": {"turns": 120, "output_tokens": 82400, "input_tokens": 1200000, "is_estimated": False},
         },
+        "history": {"weeks": [{"period": "2026-11-23", "antigravity": {"output_tokens": 2000000}}]},
     })
     slides_ag = {s["tag"]: s for s in format_slides(snap_ag)}
     assert "USAGE" in slides_ag
     assert "Antigravity" in slides_ag["USAGE"]["text"]
+    assert "% left" in slides_ag["USAGE"]["text"]
+    assert "rst " in slides_ag["USAGE"]["text"]
     assert "Claude" not in slides_ag["USAGE"]["text"]
     assert slides_ag["USAGE"]["level"] == "info"
 

@@ -42,6 +42,7 @@ def get_ai_usage() -> dict:
     return {
         "available": True,
         "week_id": data.get("week_id", ""),
+        "sunday": data.get("sunday", ""),
         "last_updated": data.get("last_updated", ""),
         "weekly": {
             "total_turns": weekly_totals.get("total_turns", 0),
@@ -94,6 +95,35 @@ def fmt_tokens(n: int | float) -> str:
     return str(int(n))
 
 
+def _weekly_reset_hours(sunday_str: str = "", now: datetime.datetime | None = None) -> float:
+    """Hours remaining until the weekly reset (Monday 00:00 local time after `sunday_str`)."""
+    ref = now if now is not None else datetime.datetime.now()
+    ref_naive = ref.replace(tzinfo=None)
+    reset_dt = None
+    if sunday_str:
+        try:
+            sun = datetime.date.fromisoformat(sunday_str)
+            reset_dt = datetime.datetime.combine(sun + datetime.timedelta(days=1), datetime.time(0, 0))
+        except ValueError:
+            reset_dt = None
+    if reset_dt is None:
+        days_ahead = (7 - ref_naive.weekday()) or 7
+        reset_dt = datetime.datetime.combine(ref_naive.date() + datetime.timedelta(days=days_ahead), datetime.time(0, 0))
+    return max(0.0, (reset_dt - ref_naive).total_seconds() / 3600.0)
+
+
+def _weekly_remaining(usage: dict, provider: str) -> tuple[int, int, int]:
+    """Estimate (pct_left, used_out, budget_out) for the current week from historical weekly output."""
+    weeks = (usage.get("history") or {}).get("weeks") or []
+    outs = [int(((wk or {}).get(provider) or {}).get("output_tokens") or 0) for wk in weeks]
+    used_out = outs[-1] if outs else int((usage.get("weekly") or {}).get(f"{provider}_tokens") or 0)
+    peak_out = max(outs, default=0)
+    floor = 4_000_000 if provider == "antigravity" else 5_000_000
+    budget_out = max(floor, int(peak_out * 1.1)) if peak_out else floor
+    pct_left = max(0, min(100, round((1.0 - used_out / budget_out) * 100))) if budget_out > 0 else 100
+    return pct_left, used_out, budget_out
+
+
 def primary_ai_usage(usage: dict | None, now: datetime.datetime | None = None) -> dict | None:
     """Pick the AI provider primarily used today ('antigravity', 'claude', or 'none') for the ticker."""
     if not usage or not usage.get("available"):
@@ -117,9 +147,11 @@ def primary_ai_usage(usage: dict | None, now: datetime.datetime | None = None) -
     if c_turns == 0 and ag_turns == 0 and c_out == 0 and ag_out == 0 and ag_est == 0:
         return {"provider": "none", "weekly": usage.get("weekly") or {}}
 
+    reset_h = _weekly_reset_hours(str(usage.get("sunday") or ""), now=now)
     ag_score = (ag_turns, ag_out or ag_est)
     c_score = (c_turns, c_out)
     if ag_score > c_score:
+        pct_left, wk_used, wk_budget = _weekly_remaining(usage, "antigravity")
         return {
             "provider": "antigravity",
             "turns": ag_turns,
@@ -128,6 +160,10 @@ def primary_ai_usage(usage: dict | None, now: datetime.datetime | None = None) -
             "estimated_tokens": ag_est,
             "is_estimated": ag_is_est,
             "cache_read_tokens": ag_cache,
+            "weekly_pct_left": pct_left,
+            "weekly_used_tokens": wk_used,
+            "weekly_budget_tokens": wk_budget,
+            "weekly_reset_hours": reset_h,
             "weekly": usage.get("weekly") or {},
         }
 
@@ -148,6 +184,7 @@ def primary_ai_usage(usage: dict | None, now: datetime.datetime | None = None) -
     win_pace = pace.get("window") or {}
     wk_pace = pace.get("week") or {}
     pace_high = (win_pace.get("level") == "high") or (wk_pace.get("level") == "high")
+    pct_left, wk_used, wk_budget = _weekly_remaining(usage, "claude")
 
     return {
         "provider": "claude",
@@ -158,5 +195,9 @@ def primary_ai_usage(usage: dict | None, now: datetime.datetime | None = None) -
         "window_minutes_left": minutes_left,
         "window_share_of_p90": win_pace.get("share_of_p90"),
         "pace_high": pace_high,
+        "weekly_pct_left": pct_left,
+        "weekly_used_tokens": wk_used,
+        "weekly_budget_tokens": wk_budget,
+        "weekly_reset_hours": reset_h,
         "weekly": usage.get("weekly") or {},
     }

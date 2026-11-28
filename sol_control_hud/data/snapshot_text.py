@@ -481,49 +481,52 @@ def _usage_slide(s: Snapshot) -> dict:
                 f"{wk.get('antigravity_turns', 0)} Antigravity calls"
             ),
         }
+
+    pct_left = int(p.get("weekly_pct_left", 100))
+    pct_col = GREEN if pct_left >= 30 else (AMBER if pct_left >= 10 else RED)
+    rst_h = max(0, round(float(p.get("weekly_reset_hours") or 0)))
+    pct_str = f"{pct_left}% left"
+    rst_str = f"rst {rst_h}h"
+    wk_used = fmt_tokens(p.get("weekly_used_tokens", 0))
+    wk_budget = fmt_tokens(p.get("weekly_budget_tokens", 0))
+
     if p["provider"] == "antigravity":
-        if p["is_estimated"]:
-            tok_str = f"~{fmt_tokens(p['estimated_tokens'])} tok"
-            calls_str = f"{p['turns']} steps"
-        else:
-            tok_str = f"{fmt_tokens(p['output_tokens'])} out"
-            calls_str = f"{p['turns']} calls"
-        segs = [("Antigravity", CYAN), SEP, (tok_str, TEXT), SEP, (calls_str, TEXT)]
-        wk = p.get("weekly") or {}
+        tok_str = f"~{fmt_tokens(p['estimated_tokens'])} tok" if p["is_estimated"] else f"{fmt_tokens(p['output_tokens'])} out"
+        segs = [("Antigravity", CYAN), SEP, (tok_str, TEXT), SEP, (pct_str, pct_col), SEP, (rst_str, MUTED)]
         detail = (
             f"Today Antigravity: {fmt_tokens(p['output_tokens'])} out · "
             f"{fmt_tokens(p['input_tokens'])} fresh in · {fmt_tokens(p['cache_read_tokens'])} cache · "
-            f"{p['turns']} calls\nWeek: {wk.get('antigravity_turns', 0)} calls · Click to open dashboard"
+            f"{p['turns']} calls\n"
+            f"Est. weekly left: {pct_left}% ({wk_used} / {wk_budget} out) · Resets in {rst_h}h · Click to open dashboard"
         )
         return {
             "tag": "USAGE",
             "text": plain(segs),
             "segments": segs,
-            "color": CYAN,
+            "color": pct_col if pct_left < 30 else CYAN,
             "level": "info",
             "detail": detail,
         }
 
     # Claude is primary
     pace_high = bool(p.get("pace_high"))
-    head_col = AMBER if pace_high else CYAN
+    head_col = AMBER if pace_high else (pct_col if pct_left < 30 else CYAN)
     tok_str = f"{fmt_tokens(p['output_tokens'])} out"
-    calls_str = f"{p['turns']} replies"
-    segs: list[tuple[str, str]] = [("Claude", head_col), SEP, (tok_str, TEXT), SEP, (calls_str, TEXT)]
+    segs: list[tuple[str, str]] = [("Claude", head_col), SEP, (tok_str, TEXT), SEP, (pct_str, pct_col)]
     m_left = int(p.get("window_minutes_left") or 0)
     win_detail = "No 5-h window open"
     if m_left > 0:
         h, m = divmod(m_left, 60)
         share = p.get("window_share_of_p90")
         pct = f"{round(share * 100)}% " if isinstance(share, (int, float)) else ""
-        win_str = f"5h {pct}({h}h{m:02d}m)"
-        segs += [SEP, (win_str, AMBER if pace_high else MUTED)]
+        segs += [SEP, (f"5h {h}h{m:02d}m", AMBER if pace_high else MUTED)]
         win_detail = f"5-h window: {pct}{h}h{m:02d}m left"
-    wk = p.get("weekly") or {}
+    segs += [SEP, (rst_str, MUTED)]
     detail = (
         f"Today Claude: {fmt_tokens(p['output_tokens'])} out · "
         f"{fmt_tokens(p['fresh_input_tokens'])} fresh in · {fmt_tokens(p['cache_read_tokens'])} cache · "
-        f"{p['turns']} replies\n{win_detail} · Week: {wk.get('claude_turns', 0)} replies · Click to open dashboard"
+        f"{p['turns']} replies\n"
+        f"{win_detail} · Est. weekly left: {pct_left}% ({wk_used} / {wk_budget} out) · Resets in {rst_h}h · Click to open dashboard"
     )
     return {
         "tag": "USAGE",
@@ -650,6 +653,15 @@ def rotation(slides: list[dict]) -> list[int]:
     for k, i in enumerate(rest):
         order += [alert[k % len(alert)], i]
     return order or alert
+
+
+def marquee_slides(slides: list[dict]) -> list[dict]:
+    """Visible slides for the right-to-left marquee: alerts first, then info slides (quiet left out unless < 3)."""
+    alert = [sl for sl in slides if sl.get("level") == "alert"]
+    rest = [sl for sl in slides if sl.get("level") == "info"]
+    if len(rest) < 3:
+        rest = [sl for sl in slides if sl.get("level") != "alert"]
+    return (alert + rest) or list(slides)
 
 
 def format_multiline_rows(s: Snapshot) -> list[dict]:

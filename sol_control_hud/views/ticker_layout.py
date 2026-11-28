@@ -362,7 +362,7 @@ class TickerLayoutMixin:
             w.bind("<Button-3>", self._show_context_menu)
 
         # Single click on ticker text advances slide; clicking tag opens slide target
-        self.single_text.bind("<Button-1>", lambda e: self._on_text_click())
+        self.single_text.bind("<Button-1>", lambda e: self._on_text_click(e))
         self.tag_label.bind("<Button-1>", lambda e: self._on_tag_click())
         self.dots_label.bind("<Button-1>", lambda e: self._on_text_click())
 

@@ -73,6 +73,7 @@ class SettingsDialog:
         self._opacity_var = tk.DoubleVar(value=float(self.settings.get("opacity", 0.94)))
         self._theme_var = tk.StringVar(value=str(self.settings.get("theme", "cyber-cyan")))
         self._transitions_var = tk.BooleanVar(value=bool(self.settings.get("slide_transitions", True)))
+        self._marquee_var = tk.BooleanVar(value=bool(self.settings.get("marquee_mode", False)))
         self._sparklines_var = tk.BooleanVar(value=bool(self.settings.get("show_sparklines", True)))
 
         self._build_ui()
@@ -275,6 +276,14 @@ class SettingsDialog:
         )
         chk_trans.pack(anchor="w")
 
+        chk_marquee = tk.Checkbutton(
+            sec3, text="Right-to-left continuous marquee (updates after last slide)",
+            variable=self._marquee_var, bg=t["bg"], fg=t["text_main"],
+            activebackground=t["bg"], activeforeground=t["text_main"],
+            selectcolor=t["card"], font=f_sub
+        )
+        chk_marquee.pack(anchor="w")
+
         chk_sparks = tk.Checkbutton(
             sec3, text="Show live 60s sparkline trendlines (GPU & CPU)",
             variable=self._sparklines_var, bg=t["bg"], fg=t["text_main"],
@@ -364,6 +373,7 @@ class SettingsDialog:
             "opacity": self._opacity_var.get(),
             "theme": self._theme_var.get(),
             "slide_transitions": self._transitions_var.get(),
+            "marquee_mode": self._marquee_var.get(),
             "show_sparklines": self._sparklines_var.get(),
         }
         if self.on_save:

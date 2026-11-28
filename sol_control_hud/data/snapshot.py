@@ -37,7 +37,7 @@ from .snapshot_model import (  # noqa: F401 - moved verbatim; old imports keep w
 )
 from .snapshot_text import (  # noqa: F401 - moved verbatim; old imports keep working
     _part_color, attention, chain_result_color, colorize, disk_color, format_multiline_rows,
-    format_rate, format_slides, review_slide, rotation, slide_level,
+    format_rate, format_slides, marquee_slides, review_slide, rotation, slide_level,
 )
 from ..swallow import note as _swallowed
 
