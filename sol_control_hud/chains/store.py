@@ -80,6 +80,7 @@ class Store:
         self._db.row_factory = sqlite3.Row
         with self._lock, self._db:
             self._db.execute("PRAGMA journal_mode=WAL")  # the chain runner and CLI commands share the file
+            self._db.execute("PRAGMA busy_timeout=30000")
             self._db.executescript(SCHEMA)
             have = {r["name"] for r in self._db.execute("PRAGMA table_info(runs)")}
             for col, kind in RUN_COLUMNS.items():
@@ -93,7 +94,8 @@ class Store:
     def recover_after_restart(self) -> int:
         """Mark active runs whose owner process is gone as interrupted (resumable). Live runs of other processes are left alone."""
         now = time.time()
-        rows = self._db.execute("SELECT id, owner_pid, owner_started FROM runs WHERE status IN (?, ?)", ACTIVE).fetchall()
+        with self._lock:
+            rows = self._db.execute("SELECT id, owner_pid, owner_started FROM runs WHERE status IN (?, ?)", ACTIVE).fetchall()
         dead = [r["id"] for r in rows if not owner_alive(r["owner_pid"], r["owner_started"])]
         with self._lock, self._db:
             for rid in dead:
@@ -178,6 +180,10 @@ class Store:
                 self._db.execute(f"DELETE FROM runs WHERE id IN ({qmarks})", ids)
             return len(ids)
 
+    def close(self) -> None:
+        with self._lock:
+            self._db.close()
+
     def vacuum(self) -> None:
         """Reclaim unallocated SQLite space."""
         with self._lock:
@@ -186,7 +192,9 @@ class Store:
     def saved_outputs(self, run_id: int) -> dict[str, dict[int, object]]:
         """{step: {item: output}}; item -1 is the whole step."""
         out: dict[str, dict[int, object]] = {}
-        for r in self._db.execute("SELECT step, item, output FROM step_outputs WHERE run_id=?", (run_id,)):
+        with self._lock:
+            rows = self._db.execute("SELECT step, item, output FROM step_outputs WHERE run_id=?", (run_id,)).fetchall()
+        for r in rows:
             out.setdefault(r["step"], {})[r["item"]] = json.loads(r["output"])
         return out
 
@@ -201,7 +209,8 @@ class Store:
 
     def latest_run(self, source: str) -> dict | None:
         """The newest run started from this workflow file / chain note."""
-        row = self._db.execute("SELECT * FROM runs WHERE source=? ORDER BY id DESC LIMIT 1", (source,)).fetchone()
+        with self._lock:
+            row = self._db.execute("SELECT * FROM runs WHERE source=? ORDER BY id DESC LIMIT 1", (source,)).fetchone()
         return dict(row) if row else None
 
     # ---- cancel from any process
@@ -210,13 +219,16 @@ class Store:
             self._db.execute("UPDATE runs SET cancel_requested=1 WHERE id=?", (run_id,))
 
     def cancel_requested(self, run_id: int) -> bool:
-        row = self._db.execute("SELECT cancel_requested FROM runs WHERE id=?", (run_id,)).fetchone()
+        with self._lock:
+            row = self._db.execute("SELECT cancel_requested FROM runs WHERE id=?", (run_id,)).fetchone()
         return bool(row and row["cancel_requested"])
 
     def run(self, run_id: int) -> dict | None:
-        row = self._db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
+        with self._lock:
+            row = self._db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
         return dict(row) if row else None
 
     def events(self, run_id: int, after_id: int = 0) -> list[dict]:
-        rows = self._db.execute("SELECT * FROM events WHERE run_id=? AND id>? ORDER BY id", (run_id, after_id)).fetchall()
+        with self._lock:
+            rows = self._db.execute("SELECT * FROM events WHERE run_id=? AND id>? ORDER BY id", (run_id, after_id)).fetchall()
         return [{**dict(r), "data": json.loads(r["data"] or "{}")} for r in rows]

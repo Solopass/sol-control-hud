@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -18,6 +19,7 @@ WORKSPACE_ROOT = Path(r"D:\Workspace")
 
 _CACHE_TTL_S = 10.0
 _cache: tuple[float, dict[str, dict], dict[str, dict]] = (0.0, {}, {})
+_cache_lock = threading.Lock()
 
 
 def _project_from_uri(raw_uris: str, workspace_root: Path = WORKSPACE_ROOT) -> list[str]:
@@ -167,9 +169,11 @@ def collect_for_projects() -> tuple[dict[str, dict], dict[str, dict]]:
     """Return (handoffs_by_project, sessions_by_project), cached for 10s."""
     global _cache
     now = time.monotonic()
-    if now - _cache[0] < _CACHE_TTL_S:
-        return _cache[1], _cache[2]
+    with _cache_lock:
+        if now - _cache[0] < _CACHE_TTL_S:
+            return _cache[1], _cache[2]
     handoffs = _read_handoffs()
     sessions = _read_sessions()
-    _cache = (now, handoffs, sessions)
+    with _cache_lock:
+        _cache = (now, handoffs, sessions)
     return handoffs, sessions

@@ -42,14 +42,15 @@ PRESETS: dict[str, dict] = {
 
 def get_overnight_state() -> dict:
     """Reads current overnight execution state."""
-    try:
-        if OVERNIGHT_STATE.is_file():
-            st = json.loads(OVERNIGHT_STATE.read_text(encoding="utf-8"))
-            st.setdefault("bedtime_autostart", False)
-            st.setdefault("selected_chains", [])
-            return st
-    except Exception:
-        pass
+    with _OVERNIGHT_LOCK:
+        try:
+            if OVERNIGHT_STATE.is_file():
+                st = json.loads(OVERNIGHT_STATE.read_text(encoding="utf-8"))
+                st.setdefault("bedtime_autostart", False)
+                st.setdefault("selected_chains", [])
+                return st
+        except Exception:
+            pass
     return {
         "active": False,
         "queue": [],

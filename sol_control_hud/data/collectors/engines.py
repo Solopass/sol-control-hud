@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 from pathlib import Path
 
 import httpx
@@ -11,25 +12,28 @@ OLLAMA = "http://127.0.0.1:11434"
 LLAMA_SWAP = "http://127.0.0.1:11440"
 OLLAMA_LOGS = Path(os.environ.get("LOCALAPPDATA", "")) / "Ollama"
 _HTTP: httpx.Client | None = None
+_HTTP_LOCK = threading.Lock()
 
 
 def _client() -> httpx.Client:
     """One client for the process: building one per call cost ~5-10 ms CPU each (twice every 2 s with the dashboard open)."""
     global _HTTP
-    if _HTTP is None:
-        _HTTP = httpx.Client()
-    return _HTTP
+    with _HTTP_LOCK:
+        if _HTTP is None:
+            _HTTP = httpx.Client()
+        return _HTTP
 
 
 def close_client() -> None:
     """Closes and resets the cached httpx client."""
     global _HTTP
-    if _HTTP is not None:
-        try:
-            _HTTP.close()
-        except Exception:
-            pass
-        _HTTP = None
+    with _HTTP_LOCK:
+        if _HTTP is not None:
+            try:
+                _HTTP.close()
+            except Exception:
+                pass
+            _HTTP = None
 
 
 _COMPUTE = re.compile(r'time=(\S+) .*msg="inference compute".*?library=(\S+).*?description="([^"]*)"')

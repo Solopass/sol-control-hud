@@ -10,6 +10,7 @@ import os
 import re
 import time
 from pathlib import Path
+import threading
 
 LLM_DIR = Path(os.environ.get("SOL_LLM_DIR", r"D:\AI\Cache\llm"))
 ROUTER_LOG = LLM_DIR / "router.log"
@@ -192,6 +193,7 @@ def write_live_thought(data: dict, path: Path = THOUGHT_FILE) -> None:
 
 
 _parsed: dict[str, tuple[tuple, dict]] = {}     # log path -> ((size, mtime_ns), parse of its tail)
+_PARSED_LOCK = threading.Lock()
 
 
 def _router_events(router_log: Path) -> dict:
@@ -201,13 +203,16 @@ def _router_events(router_log: Path) -> dict:
         st = router_log.stat()
         sig = (st.st_size, st.st_mtime_ns)
     except OSError:
-        _parsed.pop(str(router_log), None)
+        with _PARSED_LOCK:
+            _parsed.pop(str(router_log), None)
         return parse_router_events("")
-    hit = _parsed.get(str(router_log))
+    with _PARSED_LOCK:
+        hit = _parsed.get(str(router_log))
     if hit and hit[0] == sig:
         return hit[1]
     events = parse_router_events(_tail(router_log))
-    _parsed[str(router_log)] = (sig, events)
+    with _PARSED_LOCK:
+        _parsed[str(router_log)] = (sig, events)
     return events
 
 

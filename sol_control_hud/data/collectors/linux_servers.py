@@ -7,6 +7,7 @@ import re
 import shutil
 import socket
 import subprocess
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -17,6 +18,7 @@ from ...swallow import note as _swallowed
 _CONTAINER_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$")
 _CACHE_TTL = 12.0
 _cache: dict[str, tuple[float, dict]] = {}
+_cache_lock = threading.Lock()
 
 COMMANDS: dict[str, tuple[str, str]] = {
     "spark_tps": ("Spark TPS", "timeout 6s docker exec mc-create-integrated rcon-cli spark tps"),
@@ -130,15 +132,18 @@ def _probe_server(srv: dict) -> dict:
     telemetry: dict = {}
     if ssh_port_up and ssh_target:
         now = time.monotonic()
-        cached = _cache.get(sid)
+        with _cache_lock:
+            cached = _cache.get(sid)
         if cached and (now - cached[0]) < _CACHE_TTL:
             telemetry = cached[1]
         else:
             telemetry = _fetch_ssh_telemetry(ssh_target)
             if telemetry:
-                _cache[sid] = (now, telemetry)
+                with _cache_lock:
+                    _cache[sid] = (now, telemetry)
     else:
-        _cache.pop(sid, None)
+        with _cache_lock:
+            _cache.pop(sid, None)
 
     state = "online" if online else ("locked" if locked else "offline")
     cmds = [{"id": cid, "label": COMMANDS[cid][0]} for cid in (srv.get("commands") or []) if cid in COMMANDS]
@@ -182,10 +187,11 @@ def _find_server(server_id: str) -> dict | None:
 
 
 def invalidate_cache(server_id: str = "") -> None:
-    if server_id:
-        _cache.pop(server_id, None)
-    else:
-        _cache.clear()
+    with _cache_lock:
+        if server_id:
+            _cache.pop(server_id, None)
+        else:
+            _cache.clear()
 
 
 def wake_server(server_id: str) -> dict:
