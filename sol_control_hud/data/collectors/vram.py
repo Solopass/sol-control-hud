@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import re
 import time
 from pathlib import Path
@@ -98,10 +99,10 @@ class GuardLoop:
     when no browser has the HUD open. Owns its Ollama polling so a slow or down engine never stalls the GPU sampler."""
 
     def __init__(self, guard: "VramGuard", sampler, ollama_fn, interval: float = 2.0):
-        import threading
         self.guard, self.sampler, self.ollama_fn, self.interval = guard, sampler, ollama_fn, interval
         self.latest: dict = {"available": False, "error": "starting"}
         self.at: float | None = None        # time.time() of the last good verdict (the HUD health card's freshness)
+        self._lock = threading.Lock()
         self._stop = threading.Event()
         self._last_loaded: tuple[str, ...] | None = None
         self._thread = threading.Thread(target=self._run, name="vram-guard", daemon=True)
@@ -122,10 +123,14 @@ class GuardLoop:
                     if hasattr(self.sampler, "request_rescan"):
                         self.sampler.request_rescan()
                 self._last_loaded = current_loaded
-                self.latest = self.guard.update(self.sampler.latest, ollama)
-                self.at = time.time()
+                res = self.guard.update(self.sampler.latest, ollama)
+                now = time.time()
+                with self._lock:
+                    self.latest = res
+                    self.at = now
             except Exception as e:  # noqa: BLE001 - keep the loop alive; the error shows on the card
-                self.latest = {"available": False, "error": f"{type(e).__name__}: {e}"}
+                with self._lock:
+                    self.latest = {"available": False, "error": f"{type(e).__name__}: {e}"}
 
 
 class VramGuard:
@@ -138,6 +143,7 @@ class VramGuard:
         self._evicted = False
         self._streak = 0
         self._last_sample = None
+        self._lock = threading.Lock()
 
     def update(self, gpu: dict, ollama: dict) -> dict:
         if not gpu.get("available") or "processes" not in gpu:
@@ -174,15 +180,16 @@ class VramGuard:
         loaded = [m for m in (ollama.get("loaded") or [])] if ollama.get("up") else []
         raw = ai_shr > EVICTED_SHARED_GB and ai_ded > 0.5
         sample = gpu.get("sampled_at")
-        if sample is None or sample != self._last_sample:   # only a new sample counts toward the streak
-            self._last_sample = sample
-            if raw == self._evicted:
-                self._streak = 0
-            else:
-                self._streak += 1
-                if self._streak >= self.confirm:
-                    self._evicted, self._streak = raw, 0
-        evicted = self._evicted
+        with self._lock:
+            if sample is None or sample != self._last_sample:   # only a new sample counts toward the streak
+                self._last_sample = sample
+                if raw == self._evicted:
+                    self._streak = 0
+                else:
+                    self._streak += 1
+                    if self._streak >= self.confirm:
+                        self._evicted, self._streak = raw, 0
+            evicted = self._evicted
 
         if len(loaded) == 1 and not raw and ai_ded > 0.5 and loaded[0].get("context"):
             self.needs.learn(_alias(loaded[0]["name"]), int(loaded[0]["context"]), ai_ded)

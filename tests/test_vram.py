@@ -354,3 +354,36 @@ def test_the_guard_says_split(tmp_path):
     reading = dict(dedicated={pm(100): 5.93, pm(300): 1.1}, shared={ps(100): 0.62})
     v = guard(tmp_path, confirm=1).update(gpu_block(**reading, used=12.35), OLLAMA_LOADED)
     assert v["verdict"] == "SPLIT" and v["split"]["split"]
+
+
+def test_vram_guard_and_guard_loop_concurrent_access(tmp_path):
+    import threading
+
+    g = guard(tmp_path, confirm=2)
+    sampler = type("S", (), {"latest": gpu_block(dedicated={pm(100): 8.0}, shared={ps(100): 1.5}, used=9.5)})()
+    loop = vram.GuardLoop(g, sampler, lambda: OLLAMA_LOADED, interval=0.01)
+    errors = []
+
+    def worker(i: int):
+        try:
+            for j in range(50):
+                blk = gpu_block(
+                    dedicated={pm(100): 8.0},
+                    shared={ps(100): 1.5 if (i + j) % 2 == 0 else 0.0},
+                    used=9.5,
+                )
+                blk["sampled_at"] = float(i * 100 + j)
+                res = g.update(blk, OLLAMA_LOADED)
+                with loop._lock:
+                    loop.latest = res
+                    loop.at = float(j)
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(t,)) for t in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors
+    assert loop.at is not None
