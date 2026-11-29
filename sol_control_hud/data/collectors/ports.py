@@ -124,7 +124,11 @@ def _rows(own_pid: int | None = None, now: float | None = None, cached: bool = F
         if key in by_key:
             by_key[key]["addrs"].append(c.laddr.ip)
             continue
-        hit = _info.get(key) if cached else None      # .get is atomic; writes and the prune below take _info_lock
+        if cached:
+            with _info_lock:
+                hit = _info.get(key)
+        else:
+            hit = None
         if hit and now - hit[0] < INFO_TTL_S:
             started = hit[1]["started"]
             by_key[key] = {**hit[1], "up_seconds": None if started is None else max(0.0, now - started), "addrs": [c.laddr.ip]}

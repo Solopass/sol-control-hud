@@ -376,3 +376,53 @@ def test_prepare_takeout_file(tmp_path, monkeypatch):
     assert reloaded["total_found"] == 0
     assert reloaded["offset"] == 0
 
+
+def test_state_manager_save_no_ext_and_concurrent(tmp_path):
+    import threading
+    from sol_control_hud.chains import solang_tools as st
+
+    target = tmp_path / "state_no_ext"
+    errors = []
+    def writer(i):
+        try:
+            for j in range(10):
+                st.StateManager.save(target, {"worker": i, "step": j})
+        except Exception as e:
+            errors.append(e)
+
+    threads = [threading.Thread(target=writer, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors
+    loaded = st.StateManager.load(target)
+    assert "worker" in loaded and "step" in loaded
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_extract_takeout_links_offset_bounded_with_extra_processed(tmp_path):
+    from sol_control_hud.chains import solang_tools as st
+
+    csv_file = tmp_path / "music.csv"
+    csv_file.write_text(
+        "Video ID,Playlist Video Creation Timestamp,Title\n"
+        "id000000001,2026-10-10T12:00:00Z,Song One (Official MV)\n"
+        "id000000002,2026-10-10T11:00:00Z,Song Two (Official MV)\n",
+        encoding="utf-8",
+    )
+    state_file = tmp_path / "state.json"
+    st.StateManager.save(state_file, {
+        "offset": 0,
+        "processed": {"extra1": {}, "extra2": {}, "extra3": {}, "id000000001": {}},
+    })
+    res = st.extract_takeout_links({
+        "file": str(csv_file),
+        "state_file": str(state_file),
+        "max_items": 1,
+    })
+    assert res["offset"] == 1
+    assert res["next_offset"] <= res["total_found"]
+    q = st.get_queue_status(state_file)
+    assert q["percent"] <= 100.0
+

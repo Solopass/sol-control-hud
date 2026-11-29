@@ -193,3 +193,36 @@ def test_check_monitor_off_trigger_latching(tmp_path: Path):
             res2 = overnight.check_monitor_off_trigger(chains_dir=chains_dir)
             assert res2 is None
 
+
+def test_overnight_concurrent_state_mutations(tmp_path: Path):
+    import threading
+    state_file = tmp_path / "overnight.json"
+    chains_dir = tmp_path / "Chains"
+    chains_dir.mkdir()
+    for n in ("ChainA", "ChainB", "ChainC"):
+        (chains_dir / f"{n}.md").write_text("---\ntype: chain\nstatus: done\n---\n", encoding="utf-8")
+
+    errors = []
+    with patch.object(overnight, "OVERNIGHT_STATE", state_file), \
+         patch.object(display_ctl, "keep_pc_awake", return_value=True), \
+         patch.object(display_ctl, "release_pc_awake", return_value=True):
+        overnight.start_overnight(["ChainA", "ChainB", "ChainC"], display_mode="none", chains_dir=chains_dir)
+
+        def advancer():
+            try:
+                for _ in range(5):
+                    overnight.check_and_advance(chains_dir=chains_dir)
+            except Exception as e:
+                errors.append(e)
+
+        threads = [threading.Thread(target=advancer) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert not errors
+        st = overnight.get_overnight_state()
+        assert st["queue"] == []
+        assert not list(tmp_path.glob("*.tmp"))
+

@@ -312,14 +312,32 @@ class StateManager:
 
     @staticmethod
     def save(path: Path, state: dict) -> None:
+        import tempfile
+        tmp_path: Path | None = None
         try:
+            path = Path(path)
             path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
-            os.replace(tmp, path)
+            payload = json.dumps(state, indent=2, ensure_ascii=False)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{path.name}.",
+                suffix=".tmp",
+                dir=str(path.parent),
+            )
+            tmp_path = Path(tmp_name)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, path)
         except Exception as e:
             # Non-fatal if state save fails
             print(f"[StateManager] Warning: could not save state: {e}")
+        finally:
+            if tmp_path is not None and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
 
 
 def ensure_solang_running(base_url: str = SOLANG_DEFAULT_URL) -> bool:
@@ -400,12 +418,16 @@ def extract_takeout_links(args: dict, ctx: ToolContext | None = None) -> dict:
 
     if explicit_offset is not None:
         # Explicit offset manually requested
-        offset = int(explicit_offset)
-        remaining_items = all_items[offset:] if offset < len(all_items) else []
+        offset = max(0, min(int(explicit_offset), total_found))
+        remaining_items = all_items[offset:] if offset < total_found else []
     else:
         # Auto-resume mode: all items not yet in processed_map
         remaining_items = [it for it in all_items if it["videoId"] not in processed_map]
-        offset = len(processed_map)
+        remaining_ids = {it["videoId"] for it in remaining_items}
+        offset = next(
+            (idx for idx, it in enumerate(all_items) if it["videoId"] in remaining_ids),
+            total_found,
+        )
 
     # Select batch
     batch = remaining_items[:max_items]

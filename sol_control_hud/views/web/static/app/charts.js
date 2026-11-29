@@ -116,7 +116,31 @@ function addPoint(p) {
   const cut = p.t - 3600;
   while (hist.t.length && hist.t[0] < cut) for (const k of Object.keys(hist)) hist[k].shift();
 }
+let historyEpoch = 0;
 async function loadHistory() {
-  try { const h = await (await fetch(`/api/history?range=${range}`, { cache: 'no-store' })).json(); for (const k of Object.keys(hist)) hist[k] = h[k] || []; drawCharts(); } catch (e) { /* the stream fills it */ }
+  const reqEpoch = ++historyEpoch;
+  const reqRange = range;
+  const startCutoff = hist.t.length ? hist.t[hist.t.length - 1] : (Date.now() / 1000);
+  try {
+    const h = await (await fetch(`/api/history?range=${reqRange}`, { cache: 'no-store' })).json();
+    if (reqEpoch !== historyEpoch || reqRange !== range) return;
+    const keys = new Set([...Object.keys(hist), ...Object.keys(h || {})]);
+    const liveT = Array.isArray(hist.t) ? hist.t : [];
+    const fetchedT = Array.isArray(h?.t) ? h.t : [];
+    const lastFetchedT = fetchedT.length ? fetchedT[fetchedT.length - 1] : -Infinity;
+    const tailIdx = [];
+    if (reqRange === '1h') {
+      for (let i = 0; i < liveT.length; i++) {
+        if (liveT[i] > startCutoff && liveT[i] > lastFetchedT) tailIdx.push(i);
+      }
+    }
+    for (const k of keys) {
+      const base = Array.isArray(h?.[k]) ? h[k].slice() : [];
+      const liveArr = Array.isArray(hist[k]) ? hist[k] : [];
+      for (const i of tailIdx) base.push(liveArr[i] ?? null);
+      hist[k] = base;
+    }
+    drawCharts();
+  } catch (e) { /* the stream fills it */ }
 }
 

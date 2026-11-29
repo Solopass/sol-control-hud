@@ -7,3 +7,6 @@ __pycache__/
 # Leading slash = the repo-root data/ only: plain `data/` also swallowed sol_control_hud/data/ (the collectors,
 # ~2.5k lines of source), which was untracked and would have been lost with the drive (found 2026-09-29).
 /data/
+
+REPOMIX_INSTRUCTIONS.md
+finished-repomix-files/

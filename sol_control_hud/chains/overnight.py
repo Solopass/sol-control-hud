@@ -7,6 +7,8 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import tempfile
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -62,15 +64,35 @@ def get_overnight_state() -> dict:
     }
 
 
+_OVERNIGHT_LOCK = threading.RLock()
+
+
 def save_overnight_state(state: dict) -> None:
     """Atomically saves overnight state."""
-    try:
-        OVERNIGHT_STATE.parent.mkdir(parents=True, exist_ok=True)
-        tmp = OVERNIGHT_STATE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
-        os.replace(tmp, OVERNIGHT_STATE)
-    except Exception as e:
-        print(f"[overnight] Warning: could not save state: {e}")
+    with _OVERNIGHT_LOCK:
+        tmp_path: Path | None = None
+        try:
+            OVERNIGHT_STATE.parent.mkdir(parents=True, exist_ok=True)
+            payload = json.dumps(state, indent=2)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{OVERNIGHT_STATE.name}.",
+                suffix=".tmp",
+                dir=str(OVERNIGHT_STATE.parent),
+            )
+            tmp_path = Path(tmp_name)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, OVERNIGHT_STATE)
+        except Exception as e:
+            print(f"[overnight] Warning: could not save state: {e}")
+        finally:
+            if tmp_path is not None and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
 
 
 def list_available_chains(chains_dir: Path | None = None) -> list[dict]:
@@ -125,28 +147,29 @@ def start_overnight(
     first_chain = valid_chains[0]
     remaining_queue = valid_chains[1:]
 
-    prev_state = get_overnight_state()
-    state = {
-        "active": True,
-        "started_at": time.time(),
-        "display_mode": display_mode,
-        "sleep_when_done": sleep_when_done,
-        "queue": remaining_queue,
-        "completed": [],
-        "current": first_chain,
-        "status": "running",
-        "results": {},
-        "bedtime_autostart": prev_state.get("bedtime_autostart", False),
-        "selected_chains": prev_state.get("selected_chains", []),
-    }
-    # Trigger the first chain
-    first_path = cdir / f"{first_chain}.md"
-    try:
-        chain_note.set_chain_status(first_path, "queued", skip_wait="true")
-    except Exception as e:
-        return {"ok": False, "why": f"Could not start first chain '{first_chain}': {e}"}
+    with _OVERNIGHT_LOCK:
+        prev_state = get_overnight_state()
+        state = {
+            "active": True,
+            "started_at": time.time(),
+            "display_mode": display_mode,
+            "sleep_when_done": sleep_when_done,
+            "queue": remaining_queue,
+            "completed": [],
+            "current": first_chain,
+            "status": "running",
+            "results": {},
+            "bedtime_autostart": prev_state.get("bedtime_autostart", False),
+            "selected_chains": prev_state.get("selected_chains", []),
+        }
+        # Trigger the first chain
+        first_path = cdir / f"{first_chain}.md"
+        try:
+            chain_note.set_chain_status(first_path, "queued", skip_wait="true")
+        except Exception as e:
+            return {"ok": False, "why": f"Could not start first chain '{first_chain}': {e}"}
 
-    save_overnight_state(state)
+        save_overnight_state(state)
 
     # Handle display mode
     if display_mode == "dpms_off":
@@ -166,6 +189,11 @@ def start_overnight(
 
 def check_and_advance(chains_dir: Path | None = None) -> dict:
     """Checks progress of active overnight run, advancing to next chain upon completion."""
+    with _OVERNIGHT_LOCK:
+        return _check_and_advance_locked(chains_dir=chains_dir)
+
+
+def _check_and_advance_locked(chains_dir: Path | None = None) -> dict:
     state = get_overnight_state()
     if not state.get("active"):
         return state
@@ -256,12 +284,13 @@ def check_and_advance(chains_dir: Path | None = None) -> dict:
 
 def cancel_overnight() -> dict:
     """Cancels the active overnight session."""
-    state = get_overnight_state()
-    state["active"] = False
-    state["queue"] = []
-    state["current"] = None
-    state["status"] = "cancelled"
-    save_overnight_state(state)
+    with _OVERNIGHT_LOCK:
+        state = get_overnight_state()
+        state["active"] = False
+        state["queue"] = []
+        state["current"] = None
+        state["status"] = "cancelled"
+        save_overnight_state(state)
     display_ctl.release_pc_awake()
     return {"ok": True, "why": "Overnight session cancelled", "state": state}
 

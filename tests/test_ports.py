@@ -277,3 +277,21 @@ def test_the_close_port_action_goes_through_the_same_guard(machine):
     r = stub.do_action("close_port", "5173", {"pid": 10})
     assert r["ok"] and machine[10].terminated
     assert stub.do_action("close_port", "")["ok"] is False
+
+
+def test_ports_cache_thread_safety(machine):
+    import threading
+    errors = []
+    def worker(cached):
+        try:
+            for _ in range(20):
+                ports._rows(own_pid=99, cached=cached)
+        except Exception as e:
+            errors.append(e)
+
+    threads = [threading.Thread(target=worker, args=(i % 2 == 0,)) for i in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors
