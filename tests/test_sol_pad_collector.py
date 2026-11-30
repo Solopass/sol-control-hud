@@ -182,3 +182,37 @@ def test_wake_without_a_mac_says_how_to_fix_it(monkeypatch):
     import pytest
     with pytest.raises(OSError, match="sol-pad.json"):
         sol_pad.send_wol("")
+
+
+def test_close_moonlight_and_hub_action(monkeypatch):
+    from sol_control_hud import hub
+    from sol_control_hud.data.collectors import sol_pad
+
+    class FakeProc:
+        def __init__(self, rc=0, stdout="", stderr=""):
+            self.returncode = rc
+            self.stdout = stdout
+            self.stderr = stderr
+
+    calls = []
+    monkeypatch.setattr(
+        sol_pad.subprocess,
+        "run",
+        lambda cmd, **kw: (calls.append(cmd), FakeProc(0, "SUCCESS", ""))[1],
+    )
+    res = sol_pad.close_moonlight()
+    assert res == {"ok": True, "why": "Closed Moonlight background tasks"}
+    assert calls[-1][:3] == ["taskkill", "/IM", "Moonlight.exe"]
+
+    monkeypatch.setattr(
+        sol_pad.subprocess,
+        "run",
+        lambda cmd, **kw: FakeProc(128, "", 'ERROR: The process "Moonlight.exe" not found.'),
+    )
+    res_none = sol_pad.close_moonlight()
+    assert res_none == {"ok": True, "why": "Moonlight is not running"}
+
+    stub = type("StubHub", (), {"do_action": hub.Hub.do_action})()
+    monkeypatch.setattr(sol_pad, "close_moonlight", lambda: {"ok": True, "why": "Closed Moonlight background tasks"})
+    act_res = stub.do_action("pad_close_moonlight")
+    assert act_res == {"ok": True, "why": "Closed Moonlight background tasks"}

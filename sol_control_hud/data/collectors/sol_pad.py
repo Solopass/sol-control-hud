@@ -272,14 +272,29 @@ def wake_popos(mac: str = POPOS_MAC) -> dict:
         return {"ok": False, "why": f"WoL failed: {exc}"}
 
 
+def close_moonlight() -> dict:
+    """Force-close Moonlight.exe and any child/background tasks."""
+    try:
+        r = subprocess.run(
+            ["taskkill", "/IM", "Moonlight.exe", "/T", "/F"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            creationflags=0x08000000,
+        )
+        if r.returncode == 0:
+            return {"ok": True, "why": "Closed Moonlight background tasks"}
+        msg = (r.stderr or r.stdout or "").strip()
+        if "not found" in msg.lower():
+            return {"ok": True, "why": "Moonlight is not running"}
+        return {"ok": False, "why": f"Could not close Moonlight: {msg or f'exit {r.returncode}'}"}
+    except Exception as exc:
+        return {"ok": False, "why": f"Could not close Moonlight: {exc}"}
+
+
 def _popos_power(action: str, verb: str, pre_cmd: str = "") -> dict:
     """Close local Moonlight stream, cleanly shut down Steam on Pop!_OS, and run power action."""
-    subprocess.run(
-        ["taskkill", "/IM", "Moonlight.exe", "/T", "/F"],
-        capture_output=True,
-        text=True,
-        creationflags=0x08000000,
-    )
+    close_moonlight()
     remote_cmd = (
         "if pgrep -u jake -x steam >/dev/null 2>&1; then "
         "steam -shutdown >/dev/null 2>&1 || true; "

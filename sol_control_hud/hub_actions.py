@@ -174,7 +174,7 @@ def do_action(self, action: str, target: str = "", body: dict | None = None) -> 
             self.collectors["security"].value = None
         _hub.log(f"security: {action} target={target} -> {res.get('why')}")
         return res
-    if action in ("pad_start", "pad_stop", "pad_restart", "pad_rdp_popos", "pad_popos_wake", "pad_popos_sleep", "pad_popos_poweroff", "pad_popos_reboot", "pad_popos_stop_servers"):
+    if action in ("pad_start", "pad_stop", "pad_restart", "pad_rdp_popos", "pad_close_moonlight", "pad_popos_wake", "pad_popos_sleep", "pad_popos_poweroff", "pad_popos_reboot", "pad_popos_stop_servers"):
         from .data.collectors import sol_pad
         if action == "pad_start":
             res = sol_pad.start_pad()
@@ -182,6 +182,8 @@ def do_action(self, action: str, target: str = "", body: dict | None = None) -> 
             res = sol_pad.stop_pad()
         elif action == "pad_rdp_popos":
             res = sol_pad.open_popos_rdp()
+        elif action == "pad_close_moonlight":
+            res = sol_pad.close_moonlight()
         elif action == "pad_popos_wake":
             res = sol_pad.wake_popos()
         elif action == "pad_popos_sleep":
