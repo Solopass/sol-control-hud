@@ -136,7 +136,8 @@
       <button class="mini" data-quick-model="sol-long" title="20B model with 65k context">📜 sol-long</button>
     </div>
     <div class="mlist" id="aiModels"></div>
-    <div class="buttons"><button class="mini" data-models="unload_all" data-confirm="Unload every model? The next request loads what it needs again.">Unload all</button><button class="mini" id="aiPower">…</button><span class="dim small" id="aiHint"></span></div>
+    <div class="buttons"><button class="mini" data-models="unload_all" data-confirm="Unload every model? The next request loads what it needs again.">Unload all</button><button class="mini" id="aiPower">…</button><button class="mini ghost" id="aiRestartBtn" data-act="ai_restart" title="Restart llama.cpp router, embedder, and watcher (sol-llm desk)">↻ Restart Router</button><span class="dim small" id="aiHint"></span></div>
+    <div class="row"><span>Stack</span><b id="aiStack">–</b></div>
     <div class="row"><span>GPU lock</span><b id="aiLock">–</b></div>
     <div class="row" title="Generation speed of the last answer, from the engine's own log"><span>Answer speed</span><b id="aiSpeed">–</b></div>
     <div class="note" id="aiSlow" hidden></div>

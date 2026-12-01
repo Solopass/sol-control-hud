@@ -326,6 +326,32 @@ function renderAi(p) {
   pw.disabled = mode === 'away'; pw.title = mode === 'away' ? 'Away is running: Stop AI work first' : '';
   $('aiHint').textContent = locked;
   const lock = $('aiLock'); lock.textContent = s.gpu_locked ? 'held (a job is using the GPU)' : 'free'; lock.style.color = s.gpu_locked ? 'var(--amber)' : 'var(--dim)';
+  const stackEl = $('aiStack');
+  if (stackEl) {
+    const sv = s.services || {};
+    const dot = (name, up) => `<span style="color:${up ? 'var(--green)' : 'var(--red)'}">${esc(name)} ${up ? '●' : '○'}</span>`;
+    stackEl.innerHTML = [
+      dot('Router', p.router?.up ?? sv.Router),
+      dot('Embed', sv.Embed),
+      dot('Watcher', sv.Watcher),
+    ].join(' <span class="dim">·</span> ');
+  }
+  const guardBox = $('guardBox');
+  if (guardBox && guardBox.dataset.source !== 'guard') {
+    if (mode === 'off') {
+      const why = s.ai_reason ? ` (${esc(s.ai_reason)})` : '';
+      setHTML(guardBox, `<div class="guard-why">⏸ Local AI is off${why}</div><div class="guard-acts"><button class="mini go" data-act="ai_power" data-target="on">▶ Resume Desk AI</button></div>`);
+      guardBox.dataset.source = 'ai';
+      guardBox.hidden = false;
+    } else if (p.router?.up === false) {
+      setHTML(guardBox, '<div class="guard-why">⚠ Router (:11440) is down</div><div class="guard-acts"><button class="mini go" data-act="ai_restart">↻ Restart Router</button></div>');
+      guardBox.dataset.source = 'ai';
+      guardBox.hidden = false;
+    } else if (guardBox.dataset.source === 'ai') {
+      guardBox.hidden = true;
+      delete guardBox.dataset.source;
+    }
+  }
   const qbPw = $('qbAiPowerBtn');
   if (qbPw) {
     const isOff = mode === 'off' || p.router?.up === false;

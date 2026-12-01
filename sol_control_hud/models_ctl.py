@@ -130,6 +130,15 @@ def ai_power(on: bool, run=None) -> str:
     return "turning the local AI on (Desk)…" if on else "turning the local AI off (everything unloads)…"
 
 
+def ai_restart(run=None) -> str:
+    """Ensure/restart the local AI router, embedder, and watcher in Desk mode."""
+    if _mode() == "away":
+        raise ModelError("Away is running: use Stop AI work first")
+    args = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(SOL_LLM), "desk"]
+    (run or (lambda a: subprocess.Popen(a, creationflags=0x08000000, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)))(args)
+    return "restarting local AI stack (Router, Embedder, Watcher)…"
+
+
 def _quiet(fn, *a):
     try:
         fn(*a)

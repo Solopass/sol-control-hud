@@ -77,3 +77,23 @@ def test_vram_budget_probe_reads_the_card():
     from sol_control_hud.data.collectors.budget import vram_budget
     b = vram_budget()
     assert b["available"] and b["vram_gb"] > 8 and 0 < b["budget_gb"] <= b["vram_gb"] + 0.5
+
+
+def test_ai_restart_and_hub_action(monkeypatch):
+    import pytest
+    from sol_control_hud import hub, models_ctl
+
+    calls = []
+    monkeypatch.setattr(models_ctl, "_mode", lambda: "desk")
+    why = models_ctl.ai_restart(run=lambda args: calls.append(args))
+    assert "restarting local AI stack" in why
+    assert calls and calls[0][-1] == "desk"
+
+    monkeypatch.setattr(models_ctl, "_mode", lambda: "away")
+    with pytest.raises(models_ctl.ModelError, match="Away"):
+        models_ctl.ai_restart(run=lambda args: None)
+
+    stub = type("StubHub", (), {"do_action": hub.Hub.do_action})()
+    monkeypatch.setattr(models_ctl, "ai_restart", lambda: "restarting local AI stack")
+    res = stub.do_action("ai_restart")
+    assert res == {"ok": True, "why": "restarting local AI stack"}

@@ -123,7 +123,7 @@ def do_action(self, action: str, target: str = "", body: dict | None = None) -> 
     if action == "theme" and target:
         self.cmds.put(("theme", target))
         return {"ok": True}
-    if action in ("model", "models_unload_all", "ai_power"):
+    if action in ("model", "models_unload_all", "ai_power", "ai_restart"):
         from . import models_ctl
         try:
             router = self.collectors["llama_swap"].get() if hasattr(self, "collectors") else {}
@@ -132,6 +132,8 @@ def do_action(self, action: str, target: str = "", body: dict | None = None) -> 
                 why = models_ctl.model_op(target, str((body or {}).get("op", "")), [m.get("model") for m in running])
             elif action == "models_unload_all":
                 why = models_ctl.unload_all([m.get("model") for m in running if m.get("state") in ("loaded", "sleeping", "loading")])
+            elif action == "ai_restart":
+                why = models_ctl.ai_restart()
             else:
                 why = models_ctl.ai_power(target == "on")
             if hasattr(self, "collectors"):
