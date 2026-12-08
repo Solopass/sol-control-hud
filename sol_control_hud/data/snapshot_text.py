@@ -83,6 +83,64 @@ def format_rate(kb_s: float) -> str:
     return f"{kb_s:.0f} KB/s"
 
 
+def battery_slide(devices: list) -> dict | None:
+    """One ticker slide for wireless device batteries, or None when none of them has a level."""
+    parts: list[tuple[str, str]] = []
+    lines: list[str] = []
+    for device in devices:
+        label = _battery_label(device)
+        if label is None:
+            continue
+        parts.append((label, _battery_color(device)))
+        lines.append(_battery_detail(device, label))
+    if not parts:
+        return None
+    segs = joined(parts)
+    if any(c == RED for _, c in parts):
+        color = RED
+    elif any(c == CYAN for _, c in parts):
+        color = CYAN
+    else:
+        color = TEXT
+    return {"tag": "BAT", "text": plain(segs), "segments": segs, "color": color,
+            "detail": "\n".join(lines), "level": "info"}
+
+
+def _battery_label(device) -> str | None:
+    if device.percent is not None:
+        shown = f"{device.percent}%"
+    elif device.level:
+        shown = device.level
+    else:
+        return None
+    return f"{device.name or device.kind or 'device'} {shown}"
+
+
+def _battery_color(device) -> str:
+    if device.charging:
+        return CYAN
+    if device.low:
+        return RED
+    if device.asleep or not device.connected:
+        return MUTED
+    return TEXT
+
+
+def _battery_detail(device, label: str) -> str:
+    bits = [label]
+    if device.via:
+        bits.append(device.via)
+    if device.detail:
+        bits.append(device.detail)
+    if device.charging:
+        bits.append("charging")
+    if device.asleep:
+        bits.append("asleep")
+    if not device.connected:
+        bits.append("disconnected")
+    return " · ".join(bits)
+
+
 def format_slides(s: Snapshot) -> list[dict]:
     """Creates rotating slides for single-line ticker view.
     Each item has: category, text, color, badge_color.
@@ -372,6 +430,10 @@ def format_slides(s: Snapshot) -> list[dict]:
             "color": media_col,
             "detail": f"Now Playing: {s.media_title}{artist_part} ({s.media_app or 'Media'}) · Click to focus player",
         })
+
+    batt = battery_slide(s.wireless_batteries)
+    if batt:
+        slides.append(batt)
 
     # The last Away session (a morning summary): shown until you click it or 18 h pass
     if s.night:

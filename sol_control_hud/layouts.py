@@ -61,7 +61,7 @@ WIDGETS: dict[str, tuple[str, dict[str, list[int]], str]] = {
     "c-media-ctl": ("Media & Audio Deck", {"XS": [1, 1], "S": [1, 1], "M": [1, 1], "L": [2, 1]}, "M"),
     "c-activity": ("Activity", {"XS": [1, 1], "M": [1, 1], "L": [2, 1], "XL": [3, 1]}, "L"),
 }
-TICKER_SLIDES = ("HW", "AI", "RUN", "SVC", "DISK", "SYS", "NOTE", "GIT", "NET", "MEDIA", "APPS")
+TICKER_SLIDES = ("HW", "AI", "RUN", "SVC", "DISK", "SYS", "NOTE", "GIT", "NET", "MEDIA", "APPS", "BAT")
 
 
 def _preset(name: str, icon: str, cards: list[tuple[str, str]] | None, auto_when=None, ticker=None) -> dict:
