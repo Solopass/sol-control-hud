@@ -156,6 +156,9 @@ class Snapshot:
     media_app: str | None = None
     media_playing: bool = False
 
+    # Wireless mice, headsets, controllers (collectors/wireless_battery.py). Empty = nothing to show.
+    wireless_batteries: list = field(default_factory=list)
+
     # Home network (collectors/network.py): ticker attention lines, "" when all is well
     net_alert: str = ""                        # Pi-hole down / not blocking / upstream failing
     net_new_device: str = ""                   # a device seen for the first time in the last day
