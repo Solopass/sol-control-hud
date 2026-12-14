@@ -24,6 +24,7 @@ from .collectors import engines, gpu, system, vram
 from .collectors.adl import get_gpu_sensors
 from .collectors.media import get_media_info, start_media_collector, stop_media_collector
 from .collectors.network import last_status as network_last_status, start_network_monitor
+from .collectors.wireless_battery import read_batteries
 from ..chains.gpulock import is_held
 
 from .snapshot_model import (  # noqa: F401 - moved verbatim; old imports keep working
@@ -798,6 +799,7 @@ class TickerCollector:
         net = network_last_status() or {}
         net_alert = (net.get("pihole") or {}).get("alert") or ""
         net_new_device = (net.get("lan") or {}).get("alert") or ""
+        wireless_batteries = read_batteries()
 
         # 12. Self-Resource Overhead
         if self.monitor_self:
@@ -909,6 +911,7 @@ class TickerCollector:
             media_artist=media_artist,
             media_app=media_app,
             media_playing=media_playing,
+            wireless_batteries=wireless_batteries,
             services=services,
             net_alert=net_alert,
             net_new_device=net_new_device,

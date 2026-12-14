@@ -110,6 +110,7 @@ DEFAULT_SLIDES_ENABLED = {
     "NET": True,
     "MEDIA": True,
     "APPS": True,
+    "BAT": True,
 }
 
 # The slides you can switch on/off (right-click menu and the dashboard's Settings)
@@ -125,6 +126,7 @@ SLIDE_LABELS: list[tuple[str, str]] = [
     ("NET", "Network Throughput"),
     ("MEDIA", "Media / Music Now-Playing"),
     ("APPS", "Running Projects & Media APIs"),
+    ("BAT", "Wireless device batteries"),
 ]
 
 # Available Color Themes (Curated for High Readability and Contrast)
