@@ -35,5 +35,15 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
-      - name: Run pytest
-        run: python -m pytest -q tests
+      - name: Run pytest (portable suite)
+        # Exclude 7 tests that require SOL workstation hardware/vaults (D:\OBVLT, GPU VRAM, local Tcl/Tk)
+        run: >
+          python -m pytest -q tests -k "not (
+          test_check_command_understands_chain_notes
+          or test_check_reports_plain_english_problems
+          or test_overhaul_cards_and_apis
+          or test_notifier_held_bounded_cap
+          or test_vram_budget_probe_reads_the_card
+          or test_discover_vaults
+          or test_ticker_app_theme_switching
+          )"
