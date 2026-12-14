@@ -45,4 +45,5 @@ jobs:
           or test_notifier_held_bounded_cap
           or test_vram_budget_probe_reads_the_card
           or test_discover_vaults
+          or test_esc_no_longer_quits
           )"
