@@ -23,7 +23,8 @@ SLOW_FRACTION = 0.5          # below half the usual speed: say so
 # Typical generation speed with room on the card. sol-fast's MTP draft guesses code far better than prose: the A/B on
 # 2026-10-07 (reports\ai-v2-bench.md, ab-*) gave 127-138 tok/s on code and the same model 73 tok/s on a story, so 100
 # is the middle and "slow" (under half) is under 50. With the card crowded (12.3 GB in use) the story ran at 26.
-USUAL_TPS = {"sol-fast": 100, "sol-vision": 100, "sol-smart": 64, "sol-long": 60}
+# sol-smart/sol-long = Qwen4 since 12-17: 23-37 tok/s with its experts in RAM (prose ~25, reasoning ~33).
+USUAL_TPS = {"sol-fast": 100, "sol-vision": 100, "sol-smart": 30, "sol-long": 30}
 HEAL_RECENT_S = 30 * 60      # a heal line older than this is history, not status
 
 _EVAL = re.compile(r"^\[(\d+)\].*?(?:task\s+(\d+)\s*)?\|\s+eval time =\s+([\d.]+) ms /\s+(\d+) tokens.*?([\d.]+) tokens per second")

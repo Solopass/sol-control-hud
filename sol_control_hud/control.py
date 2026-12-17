@@ -29,8 +29,8 @@ CHARS_PER_TOKEN = file_tools.CHARS_PER_TOKEN
 MAX_FILES = 12
 CHAIN_OPS = {"run": "queued", "pause": chain_note.PAUSED, "resume": "done", "cancel": "cancel"}
 # "Run now": the Desk models (served whenever the AI is on). Their contexts come from models.json at call time.
-DESK_ASK_MODELS = {"sol-fast": "sol-fast (quick, 8k context)", "sol-smart": "sol-smart (reasoning, 32k)",
-                   "sol-long": "sol-long (long documents, 65k)", "sol-uncensored": "sol-uncensored (uncensored, 32k)"}
+DESK_ASK_MODELS = {"sol-fast": "sol-fast (quick, 16k context)", "sol-smart": "sol-smart (Qwen4 reasoning, 64k)",
+                   "sol-long": "sol-long (long documents, 64k)", "sol-uncensored": "sol-uncensored (uncensored, 32k)"}
 ROUTER = os.environ.get("SOL_ROUTER", "http://127.0.0.1:11440")
 _now_jobs: dict[str, dict] = {}          # questions being answered right now by this process: job -> state
 _now_lock = threading.Lock()

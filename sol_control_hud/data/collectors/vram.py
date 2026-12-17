@@ -36,14 +36,14 @@ COMPOSITORS = {"dwm"}        # its counter re-counts every window it draws: it g
 # (num_ctx, GB on the card) until a real load is observed. sol-coder / sol-specialist split with the CPU by design.
 SEED_NEEDS = {
     # Local AI v2 (2026-09-25, dual-lane overhaul 2026-10-07; OBVLT reports\ai-v2-bench.md).
-    # Updated lineup: sol-fast/sol-vision = Gemma 4 12B QAT; sol-smart/sol-coder = Qwen4-35B-A3B MoE;
-    # sol-heavy = Qwen3-Coder-Next; sol-uncensored = Qwen4-35B-A3B-Uncensored.
+    # Lineup since 2026-12-17: sol-fast/sol-vision = Gemma 4 12B QAT; sol-smart/sol-long (and sol-coder/sol-specialist
+    # in Desk) = Qwen4-35B-A3B MoE, one 64k process with its experts in RAM (~7.2 GB on the card, measured 12-17).
     "sol-fast": (8192, 7.1),        # Gemma 4 12B QAT + MTP, pinned 8k ctx, q8_0 KV cache
     "sol-vision": (8192, 7.9),      # Gemma 4 12B QAT + MTP + mmproj F16
-    "sol-smart": (32768, 9.4),      # gpt-oss-20b, experts past the margin go to RAM on purpose
-    "sol-long": (65536, 10.2),      # gpt-oss-20b at 65k context
-    "sol-specialist": (32768, 12.5),  # Away: Qwen3.8-27B GSQ + MTP, whole card
-    "sol-coder": (32768, 11.0),     # Away: MoE with experts in RAM (fit-target)
+    "sol-smart": (65536, 7.2),      # Qwen4-35B-A3B + MTP + mmproj, experts in RAM on purpose
+    "sol-long": (65536, 7.2),       # same process as sol-smart
+    "sol-specialist": (65536, 7.2),  # served by sol-smart (no Away model since 12-17)
+    "sol-coder": (65536, 7.2),      # served by sol-smart
 }
 NEEDS_FILE = DATA_DIR / "vram-needs.json"
 

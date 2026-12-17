@@ -78,8 +78,8 @@
       <button class="qb-pill qb-ai-power" id="qbAiPowerBtn" title="Toggle Local AI power / wake to Desk mode">● AI</button>
       <div class="qb-pills" id="qbModels">
         <button class="qb-pill" data-quick-model="sol-fast" title="Load sol-fast (Gemma 4 12B, fast + vision)">⚡ Fast</button>
-        <button class="qb-pill" data-quick-model="sol-smart" title="Load sol-smart (gpt-oss-20b reasoning)">🧠 Smart</button>
-        <button class="qb-pill" data-quick-model="sol-long" title="Load sol-long (gpt-oss-20b 65k context)">📜 Long</button>
+        <button class="qb-pill" data-quick-model="sol-smart" title="Load sol-smart (Qwen4 35B reasoning, 64k)">🧠 Smart</button>
+        <button class="qb-pill" data-quick-model="sol-long" title="Load sol-long (Qwen4 35B, same model as sol-smart)">📜 Long</button>
       </div>
     </div>
   </div>
@@ -144,8 +144,8 @@
     <div class="model" id="aiModel"><span class="orb"></span><div><div class="model-name" id="aiName">–</div><div class="dim" id="aiState"></div></div></div>
     <div class="model-switcher" id="modelSwitcher">
       <button class="mini" data-quick-model="sol-fast" title="Fast 12B model with vision">⚡ sol-fast</button>
-      <button class="mini" data-quick-model="sol-smart" title="20B reasoning model">🧠 sol-smart</button>
-      <button class="mini" data-quick-model="sol-long" title="20B model with 65k context">📜 sol-long</button>
+      <button class="mini" data-quick-model="sol-smart" title="Qwen4 35B reasoning model">🧠 sol-smart</button>
+      <button class="mini" data-quick-model="sol-long" title="Qwen4 35B with 64k context (same as sol-smart)">📜 sol-long</button>
     </div>
     <div class="mlist" id="aiModels"></div>
     <div class="buttons"><button class="mini" data-models="unload_all" data-confirm="Unload every model? The next request loads what it needs again.">Unload all</button><button class="mini" id="aiPower">…</button><button class="mini ghost" id="aiRestartBtn" data-act="ai_restart" title="Restart llama.cpp router, embedder, and watcher (sol-llm desk)">↻ Restart Router</button><span class="dim small" id="aiHint"></span></div>
@@ -161,9 +161,8 @@
       <div class="notes-controls">
         <select id="pgModel" class="mini-select">
           <option value="sol-fast" selected>⚡ sol-fast (12B)</option>
-          <option value="sol-smart">🧠 sol-smart (20B reasoning)</option>
-          <option value="sol-long">📜 sol-long (65k context)</option>
-          <option value="sol-qwen4">🧪 sol-qwen4 (35B MoE trial)</option>
+          <option value="sol-smart">🧠 sol-smart (Qwen4 35B)</option>
+          <option value="sol-long">📜 sol-long (64k context)</option>
           <option value="gemini-3.8-flash">✨ Gemini 3.8 Flash</option>
         </select>
         <button class="mini ghost" id="pgClear" title="Clear console">Clear</button>

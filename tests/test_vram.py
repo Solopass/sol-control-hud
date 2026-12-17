@@ -332,7 +332,7 @@ def test_learning_never_lowers_a_size_and_ignores_a_squeezed_one(tmp_path):
     n.learn("sol-fast", 8192, 5.9)                                   # a squeezed load: not a smaller model
     assert n.get("sol-fast") == (7.2, 8192, "learned")
     old = vram.NeedStore(None)
-    old.learned = {"sol-fast@8192": 6.01, "sol-smart@32768": 7.16}   # a file from before this fix
+    old.learned = {"sol-fast@8192": 6.01, "sol-smart@65536": 7.16}   # a file from before this fix
     assert old.get("sol-fast")[0] == 7.1                             # the poisoned value is ignored
     assert old.get("sol-smart")[0] == 7.16                           # sol-smart splits with the CPU by design
 
