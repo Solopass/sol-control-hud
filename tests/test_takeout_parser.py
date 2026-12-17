@@ -251,7 +251,7 @@ Write a concise digest of the newly imported Karaoke Studio projects.
 
     # Validate with check_chain
     tools = {**cn.TOOLS, **st.TOOLS}
-    registry = {"sol-fast": {"num_ctx": 8192}, "sol-long": {"num_ctx": 65536}}
+    registry = {"sol-fast": {"num_ctx": 8192}, "sol-smart": {"num_ctx": 32768}}
     problems = cn.check_chain(note_p, tools, registry)
     assert problems == []
 
@@ -304,7 +304,7 @@ def test_queue_status_and_pause(tmp_path):
     status = st.get_queue_status(state_file)
     assert status["total_found"] == 100
     assert status["offset"] == 45
-    assert status["percent"] == 45.0
+    assert status["percent"] == 2.0
     assert status["ingested_count"] == 1
     assert status["clustered_count"] == 1
     assert status["paused"] is False

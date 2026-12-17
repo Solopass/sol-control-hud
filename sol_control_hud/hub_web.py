@@ -149,6 +149,11 @@ def build_app(self):
     def action(body: dict = Body(default={})) -> dict:
         return self.do_action(str(body.get("action", "")), str(body.get("target", "")), body)
 
+    @app.get("/api/torlink/downloads")
+    def torlink_downloads(refresh: int = 0) -> dict:
+        from . import torlink_bridge
+        return torlink_bridge.get_downloads(force=bool(refresh))
+
     @app.get("/api/control")
     def control_state() -> dict:
         from . import control
@@ -254,6 +259,7 @@ def build_app(self):
                 capture_output=True,
                 text=True,
                 timeout=5.0,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             return {"ok": True, "repo": repo, "status": proc.stdout.strip()}
         except Exception as e:
@@ -482,35 +488,39 @@ def build_app(self):
                 return {"ok": False, "why": f"Gemini error: {gemini_solver._scrub(str(e), key)}"}
         else:
             # Local llama router
+            from .chains.gpulock import gpu_lock
+            from .chains.router import ROUTER_URL, RouterClient
+            from .data.collectors.engines import _client as _engines_client
             messages = []
             if system:
                 messages.append({"role": "system", "content": system})
             messages.append({"role": "user", "content": augmented_prompt})
 
-            payload = {
-                "model": model,
-                "messages": messages,
-                "temperature": float(b.get("temperature", 0.7)),
-                "max_tokens": int(b.get("max_tokens", 2048)),
-            }
+            rc = RouterClient(http=_engines_client(), timeout=300.0)
+            temp = float(b["temperature"]) if b.get("temperature") is not None else None
+            max_tok = int(b.get("max_tokens", 2048))
+            payload = rc.build_body(model, messages, max_tokens=max_tok, temperature=temp, stream=False)
             req = urllib.request.Request(
-                "http://127.0.0.1:11440/v1/chat/completions",
+                f"{ROUTER_URL.rstrip('/')}/v1/chat/completions",
                 data=_hub.json.dumps(payload).encode("utf-8"),
                 headers={"Content-Type": "application/json"},
             )
             try:
-                with urllib.request.urlopen(req, timeout=60.0) as resp:
-                    data = _hub.json.loads(resp.read().decode("utf-8"))
+                with gpu_lock(f"playground: {model}", timeout=300.0):
+                    with urllib.request.urlopen(req, timeout=300.0) as resp:
+                        data = _hub.json.loads(resp.read().decode("utf-8"))
                 dt = _hub.time.monotonic() - t0
                 choice = (data.get("choices") or [{}])[0]
                 msg = choice.get("message") or {}
+                content = msg.get("content") or ""
+                thought = msg.get("reasoning_content") or ""
                 usage = data.get("usage") or {}
-                out_tokens = usage.get("completion_tokens") or (len(msg.get("content", "")) // 4)
+                out_tokens = usage.get("completion_tokens") or (len(content) // 4)
                 return {
                     "ok": True,
                     "model": model,
-                    "text": msg.get("content", ""),
-                    "thought": msg.get("reasoning_content", ""),
+                    "text": content,
+                    "thought": thought,
                     "elapsed_s": round(dt, 2),
                     "tok_s": round(out_tokens / max(dt, 0.001), 1),
                     "usage": usage,

@@ -36,6 +36,8 @@ COMPOSITORS = {"dwm"}        # its counter re-counts every window it draws: it g
 # (num_ctx, GB on the card) until a real load is observed. sol-coder / sol-specialist split with the CPU by design.
 SEED_NEEDS = {
     # Local AI v2 (2026-09-25, dual-lane overhaul 2026-10-07; OBVLT reports\ai-v2-bench.md).
+    # Updated lineup: sol-fast/sol-vision = Gemma 4 12B QAT; sol-smart/sol-coder = Qwen4-35B-A3B MoE;
+    # sol-heavy = Qwen3-Coder-Next; sol-uncensored = Qwen4-35B-A3B-Uncensored.
     "sol-fast": (8192, 7.1),        # Gemma 4 12B QAT + MTP, pinned 8k ctx, q8_0 KV cache
     "sol-vision": (8192, 7.9),      # Gemma 4 12B QAT + MTP + mmproj F16
     "sol-smart": (32768, 9.4),      # gpt-oss-20b, experts past the margin go to RAM on purpose
@@ -178,7 +180,9 @@ class VramGuard:
                for n, gb in sorted(parts.items(), key=lambda kv: kv[1], reverse=True) if gb >= 0.05]
 
         loaded = [m for m in (ollama.get("loaded") or [])] if ollama.get("up") else []
-        raw = ai_shr > EVICTED_SHARED_GB and ai_ded > 0.5
+        model = _alias(loaded[0]["name"]) if len(loaded) == 1 else None
+        is_full_gpu = (model is None) or (model in FULL_GPU_MODELS)
+        raw = is_full_gpu and ai_shr > EVICTED_SHARED_GB and ai_ded > 0.5
         sample = gpu.get("sampled_at")
         with self._lock:
             if sample is None or sample != self._last_sample:   # only a new sample counts toward the streak
@@ -196,7 +200,6 @@ class VramGuard:
 
         room = card - others_gb
         need_gb, need_ctx, need_src = self.needs.get(self.default_model)
-        model = _alias(loaded[0]["name"]) if len(loaded) == 1 else (self.default_model if ai_ded > 0.5 else None)
         split = split_state(model, ai_ded, others_gb, self.needs)
         if ai_ded > 0.5:
             spare = card - others_gb - ai_ded

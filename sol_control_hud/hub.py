@@ -535,11 +535,14 @@ class Hub:
     def _top_processes_payload(self) -> dict:
         """Top processes by CPU / memory / GPU. Runs as the `top_procs` collector (once per TTL, shared by every tab), so
         the CPU% baseline in `_proc_cpu_cache` always spans one whole TTL."""
+        from .data.collectors import procfilter
         now = time.monotonic()
         prev_cache = getattr(self, "_proc_cpu_cache", {})   # pid -> (cpu_time, sampled_at)
         procs = []
+        my_procs = []
         new_cache = {}
-        gpu_col = (getattr(self, "collectors", None) or {}).get("gpu")
+        collectors = getattr(self, "collectors", None) or {}
+        gpu_col = collectors.get("gpu")
         chips = ((gpu_col.get() if gpu_col else None) or {}).get("pid_chips") or {}
 
         for pid, name, total_time, rss in self._process_rows():
@@ -552,15 +555,23 @@ class Hub:
                 dt = now - prev_at
                 if dt > 0.1:
                     cpu_pct = max(0.0, ((total_time - prev_time) / dt) * 100.0)
-            procs.append({"pid": pid, "name": name or "", "cpu": round(cpu_pct, 1),
-                          "mem_mb": round(rss / (1024 * 1024), 1), "chip": chips.get(pid)})
+            row = {"pid": pid, "name": name or "", "cpu": round(cpu_pct, 1),
+                   "mem_mb": round(rss / (1024 * 1024), 1), "chip": chips.get(pid)}
+            procs.append(row)
+            is_mine, detail = procfilter.is_my_process(pid, row["name"], now=now)
+            if is_mine:
+                my_procs.append({**row, "where": "windows", "detail": detail})
+
+        wsl_col = collectors.get("wsl")
+        wsl_state = ((wsl_col.get() if wsl_col else None) or {}).get("state")
+        my_procs.extend(procfilter.wsl_processes(wsl_state, now=now))
 
         self._proc_cpu_cache = new_cache
         top_cpu = sorted(procs, key=lambda x: x["cpu"], reverse=True)[:6]
         top_mem = sorted(procs, key=lambda x: x["mem_mb"], reverse=True)[:6]
         gpu_procs = [p for p in procs if p.get("chip")]
         top_gpu = sorted(gpu_procs, key=lambda x: (x["mem_mb"], x["cpu"]), reverse=True)[:6]
-        return {"ok": True, "top_cpu": top_cpu, "top_mem": top_mem, "top_gpu": top_gpu}
+        return {"ok": True, "top_cpu": top_cpu, "top_mem": top_mem, "top_gpu": top_gpu, "my_procs": my_procs}
 
     def build_app(self):
         from . import hub_web     # moved out of hub.py (2026-11-22)

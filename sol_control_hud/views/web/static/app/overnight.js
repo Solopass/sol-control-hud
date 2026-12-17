@@ -147,8 +147,10 @@ async function loadOvernight() {
       elapsedEl.textContent = `elapsed: ${min}m`;
     }
 
-    const total = (state.completed?.length || 0) + (state.queue?.length || 0) + (state.current ? 1 : 0);
     const done = state.completed?.length || 0;
+    const currentPending = state.current && !(state.completed || []).includes(state.current) ? 1 : 0;
+    const remaining = (state.queue || []).filter((c) => c !== state.current && !(state.completed || []).includes(c)).length;
+    const total = done + remaining + currentPending;
     const pct = total ? Math.round((done / total) * 100) : 0;
     const bar = $('overnightProgressBar');
     if (bar) {
@@ -184,19 +186,26 @@ async function loadOvernight() {
     ).join(''));
   }
 
-  // Render chains checklist if empty
+  // Render or reconcile chains checklist when the chain list changes
   const chainListEl = $('overnightChainList');
-  if (chainListEl && (chainListEl.querySelector('.empty') || !chainListEl.children.length)) {
-    if (chains.length) {
-      const selSet = new Set(state.selected_chains || []);
-      setHTML(chainListEl, chains.map((c) =>
-        `<label class="overnight-item">` +
-        `<input type="checkbox" value="${esc(c.name)}"${selSet.has(c.name) ? ' checked' : ''}>` +
-        `<span><b>${esc(c.name)}</b> <small class="dim">(${c.steps} steps · ${esc(c.model)})</small></span>` +
-        `</label>`
-      ).join(''));
-    } else {
-      setHTML(chainListEl, '<div class="empty">No chains found in 1Notebook/Chains</div>');
+  if (chainListEl) {
+    const newKey = chains.map((c) => c.name).join('\0');
+    if (chainListEl.dataset.chainKey !== newKey || chainListEl.querySelector('.empty') || !chainListEl.children.length) {
+      const hadBoxes = chainListEl.querySelector('input[type="checkbox"]') !== null;
+      const selSet = hadBoxes
+        ? new Set(Array.from(chainListEl.querySelectorAll('input[type="checkbox"]:checked')).map((el) => el.value))
+        : new Set(state.selected_chains || []);
+      chainListEl.dataset.chainKey = newKey;
+      if (chains.length) {
+        setHTML(chainListEl, chains.map((c) =>
+          `<label class="overnight-item">` +
+          `<input type="checkbox" value="${esc(c.name)}"${selSet.has(c.name) ? ' checked' : ''}>` +
+          `<span><b>${esc(c.name)}</b> <small class="dim">(${c.steps} steps · ${esc(c.model)})</small></span>` +
+          `</label>`
+        ).join(''));
+      } else {
+        setHTML(chainListEl, '<div class="empty">No chains found in 1Notebook/Chains</div>');
+      }
     }
   }
 }

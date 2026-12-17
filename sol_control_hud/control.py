@@ -30,7 +30,7 @@ MAX_FILES = 12
 CHAIN_OPS = {"run": "queued", "pause": chain_note.PAUSED, "resume": "done", "cancel": "cancel"}
 # "Run now": the Desk models (served whenever the AI is on). Their contexts come from models.json at call time.
 DESK_ASK_MODELS = {"sol-fast": "sol-fast (quick, 8k context)", "sol-smart": "sol-smart (reasoning, 32k)",
-                   "sol-long": "sol-long (long documents, 65k)"}
+                   "sol-long": "sol-long (long documents, 65k)", "sol-uncensored": "sol-uncensored (uncensored, 32k)"}
 ROUTER = os.environ.get("SOL_ROUTER", "http://127.0.0.1:11440")
 _now_jobs: dict[str, dict] = {}          # questions being answered right now by this process: job -> state
 _now_lock = threading.Lock()
@@ -138,6 +138,7 @@ def ask_now(title: str, question: str, files: list[str] | None = None, model: st
     max_tokens = min(ASK_MAX_TOKENS, max(2048, ctx // 2))      # room to think, then answer
     question, prompt, files = _build_prompt(question, files, ctx, max_tokens)
     title = _slug(title or question.splitlines()[0])
+    created = now.strftime("%Y-%m-%dT%H:%M:%S")
     with _now_lock:
         taken = {j["out"] for j in _now_jobs.values()}
         out, n = answers_dir / f"{now:%Y-%m-%d} {title}.md", 2
@@ -145,7 +146,7 @@ def ask_now(title: str, question: str, files: list[str] | None = None, model: st
             out, n = answers_dir / f"{now:%Y-%m-%d} {title} ({n}).md", n + 1
         job, shown = f"now-{out.stem}", out.stem.split(" ", 1)[1]
         _now_jobs[job] = {"title": shown, "model": model, "state": "running now", "out": str(out),
-                          "created": now.strftime("%Y-%m-%dT%H:%M:%S"), "question": question[:300]}
+                          "created": created, "question": question[:300]}
 
     def work():
         try:
@@ -156,7 +157,7 @@ def ask_now(title: str, question: str, files: list[str] | None = None, model: st
                 raise ControlError(f"empty answer (finish_reason {r.finish_reason})")
             answers_dir.mkdir(parents=True, exist_ok=True)
             out.write_text(_answer_md(shown, question, files, r.model or model, r.content.strip(),
-                                      _now_jobs[job]["created"]), encoding="utf-8")
+                                      created), encoding="utf-8")
             with _now_lock:
                 _now_jobs.pop(job, None)
         except Exception as e:  # noqa: BLE001 - stays in the Waiting list (with ✕ to clear) until the HUD restarts
@@ -257,7 +258,7 @@ def _front(p: Path) -> dict:
 def list_chains(chains_dir: Path | None = None) -> list[dict]:
     out = []
     status_data = {}
-    chains_json = Path(r"D:\AI\Cache\llm\chains.json")
+    chains_json = Path(os.environ.get("SOL_LLM_DIR", r"D:\AI\Cache\llm")) / "chains.json"
     if chains_json.is_file():
         try:
             status_data = json.loads(chains_json.read_text(encoding="utf-8"))
@@ -345,9 +346,10 @@ def chain_op(name: str, op: str, chains_dir: Path | None = None) -> str:
             try:
                 from . import models_ctl
                 from .data.collectors.engines import _client
-                r = _client().get("http://127.0.0.1:11440/models", timeout=1.0)
+                r = _client().get(f"{ROUTER.rstrip('/')}/models", timeout=1.0)
                 if r.status_code == 200:
-                    loaded = [m["id"] for m in (r.json().get("data") or []) if m.get("status") in ("loaded", "loading")]
+                    loaded = [m["id"] for m in (r.json().get("data") or [])
+                              if (m.get("status") or {}).get("value") in ("loaded", "loading")]
                     if loaded:
                         models_ctl.unload_all(loaded)
             except Exception:
@@ -379,8 +381,9 @@ def chain_details(name: str, chains_dir: Path | None = None) -> dict:
     store_file = data_dir / "runs.sqlite"
     run_info = None
     if store_file.is_file():
+        st = None
         try:
-            st = Store(store_file)
+            st = Store(store_file, auto_prune=False)
             r = st.latest_run(str(p)) or st.latest_run(name)
             if r:
                 events = st.events(r["id"])
@@ -397,6 +400,9 @@ def chain_details(name: str, chains_dir: Path | None = None) -> dict:
                 }
         except Exception:
             pass
+        finally:
+            if st is not None:
+                st.close()
 
     log_tail: list[str] = []
     chains_log = Path(os.environ.get("SOL_LLM_DIR", r"D:\AI\Cache\llm")) / "chains.log"

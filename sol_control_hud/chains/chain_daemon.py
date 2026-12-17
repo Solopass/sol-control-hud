@@ -343,7 +343,16 @@ class Daemon:
             key = str(path)
             meta = front(path)
             if meta.get("type") == "chain-request":  # phase 5 forge: draft a chain from a description
-                if str(meta.get("status") or "").lower() == "queued" and cur != key and key not in self._pending_paths():
+                req_status = str(meta.get("status") or "").lower()
+                if req_status == "cancel":
+                    if cur == key and self.current.get("stop") is not None:
+                        self.current["stop"].set()
+                        self._log(f"cancel requested: {path.name}")
+                    else:
+                        self.state["pending"] = [p for p in self.state["pending"] if p["path"] != key]
+                        cn.set_chain_status(path, "cancelled")
+                        self._log(f"cancelled {path.name} (wasn't running)")
+                elif req_status == "queued" and cur != key and key not in self._pending_paths():
                     self.state["pending"].append({"path": key, "reason": "chain request", "kind": "forge",
                                                   "new": True, "extra": {}, "added": time.time()})
                     self._log(f"queued {path.name}: chain request")
@@ -360,7 +369,11 @@ class Daemon:
             status = str(meta.get("status") or "draft").lower()
             if status == "cancel":
                 if cur == key:
-                    self.store.request_cancel(self.current["run"]); self._log(f"cancel requested: {path.name}")
+                    if self.current.get("run") is not None:
+                        self.store.request_cancel(self.current["run"])
+                    elif self.current.get("stop") is not None:
+                        self.current["stop"].set()
+                    self._log(f"cancel requested: {path.name}")
                 else:
                     self.state["pending"] = [p for p in self.state["pending"] if p["path"] != key]
                     cn.set_chain_status(path, "cancelled"); self._log(f"cancelled {path.name} (wasn't running)")
@@ -389,7 +402,14 @@ class Daemon:
             served = self.client_factory().models()
         except Exception:  # noqa: BLE001 - fake clients / router restarting: let the run itself decide
             return []
-        models = {s.settings.get("model", chain.meta.get("model") or cn.DEFAULT_MODEL) for s in chain.steps}
+        models = set()
+        for s in chain.steps:
+            if getattr(s, "gather", None) or s.settings.get("tool"):
+                continue
+            m = s.settings.get("model", chain.meta.get("model") or cn.DEFAULT_MODEL)
+            if m == "auto":
+                m = "sol-fast"
+            models.add(m)
         return sorted(m for m in models if m not in served)
 
     def _running_elsewhere(self, key: str) -> bool:
@@ -526,8 +546,8 @@ class Daemon:
             client = self.client_factory()
             stop = threading.Event()
             t = threading.Thread(target=self._forge_work, args=(path, client, stop.is_set), daemon=True, name=f"forge {path.stem}")
-            self.current = {"path": str(path), "lane": job.get("lane"), "thread": t, "run": None, "holder": {},
-                            "reason": "chain request"}
+            self.current = {"path": str(path), "lane": job.get("lane"), "thread": t, "run": None, "stop": stop,
+                            "holder": {}, "reason": "chain request"}
             self._log(f"start {path.name} (chain request)")
             t.start()
             return

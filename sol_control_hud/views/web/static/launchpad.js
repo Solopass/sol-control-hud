@@ -20,8 +20,8 @@ function ago(epoch) {
   return `${Math.round(s / 86400)}d ago`;
 }
 function openUrl(url) { if (url) window.open(url, '_blank', 'noopener'); }
-async function launch(kind, name, op) {
-  const r = await post('/api/action', { action: kind, target: name, op });
+async function launch(kind, name, op, extra = {}) {
+  const r = await post('/api/action', { action: kind, target: name, op, ...extra });
   toast(r.why || (r.ok ? 'done' : 'that did not work'));
   if (r.ok && op === 'start') {
     if (r.url) openUrl(r.url);                       // it was already running
@@ -120,6 +120,7 @@ function projRow(p) {
   const huntClass = (p.review && p.review.unreviewed_commits) ? 'mini warn' : 'mini ghost';
   acts.push(`<button class="${huntClass}" data-p="bughunt" title="Run Bug Hunt chain on ${esc(p.name)}">🐞 Hunt</button>`);
   if (p.handoff || p.session) acts.push(`<button class="mini ghost" data-p="resume" title="Copy resume prompt for Antigravity or Claude">📋 Resume</button>`);
+  acts.push(`<button class="mini ghost" data-p="pack" title="Pack codebase to Desktop\\Repomix and copy to clipboard (Shift: compressed, Ctrl: split ~500KB, Alt: auto-redact)">📦 Pack</button>`);
   acts.push(`<button class="mini ghost" data-p="editor" title="Open in VS Code">‹/›</button>`);
   acts.push(`<button class="mini ghost" data-p="folder" title="Open the folder">📁</button>`);
   acts.push(`<button class="mini ghost${menuFor === p.name ? ' on' : ''}" data-p="menu" title="Tag or hide">⋯</button>`);
@@ -299,10 +300,15 @@ $('projList').addEventListener('click', async (e) => {
     delete b.dataset.armed;
   }
   b.disabled = true;
+  const origText = b.textContent;
+  const isSplit = e.ctrlKey || e.metaKey;
+  const packExtra = op === 'pack' ? { compress: e.shiftKey, split: isSplit, redact: e.altKey } : {};
+  if (op === 'pack') b.textContent = e.altKey ? '🛡️ …' : (isSplit ? '📚 …' : (e.shiftKey ? '🗜️ …' : '📦 …'));
   if (op === 'start' || op === 'stop') { pendingOp[name] = { op, at: Date.now() }; b.closest('.jrow').outerHTML = projRow(p); }   // show it now, not at the next poll
-  const r = await launch('project', name, op);
+  const r = await launch('project', name, op, packExtra);
   if (!r.ok || /already running|isn't running/.test(r.why || '')) delete pendingOp[name];
   b.disabled = false;
+  if (op === 'pack') b.textContent = origText;
 });
 
 // ---------- Media APIs

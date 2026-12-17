@@ -167,11 +167,14 @@ def render_note(title: str, transcription: dict, summary: dict, summary_model: s
         f"# {title}",
         "",
         "> [!abstract] Overview",
-        "> " + summary["overview"].strip().replace("\n", "\n> "),
+        "> " + str(summary.get("overview") or "").strip().replace("\n", "\n> "),
         "",
         "## Key points",
     ]
-    lines += [f"- {p['point'].strip()} `{p['at']}`" if p.get("at") else f"- {p['point'].strip()}" for p in summary["key_points"]]
+    lines += [
+        f"- {str(p.get('point') or '').strip()} `{p['at']}`" if p.get("at") else f"- {str(p.get('point') or '').strip()}"
+        for p in (summary.get("key_points") or []) if isinstance(p, dict)
+    ]
     if summary.get("action_items"):
         lines += ["", "## Action items"]
         for a in summary["action_items"]:
@@ -209,8 +212,8 @@ def render_note(title: str, transcription: dict, summary: dict, summary_model: s
 def write_note(args: dict, ctx: ToolContext) -> dict:
     """args: transcription (transcribe output), summary (summary step output), summary_model, folder (optional)."""
     transcription, summary = args.get("transcription") or {}, args.get("summary") or {}
-    if not isinstance(summary, dict) or "overview" not in summary:
-        raise ToolError("summary is missing or has no overview")
+    if not isinstance(summary, dict) or not summary.get("overview") or not isinstance(summary.get("key_points"), list):
+        raise ToolError("summary is missing overview or key_points")
     title = transcription.get("title") or "Transcript"
     alias = str(args.get("summary_model") or "")
     base = load_registry().get(alias, {}).get("base")

@@ -108,3 +108,76 @@ def test_open_ssh_terminal(monkeypatch, tmp_path):
     res = linux_servers.open_ssh_terminal("n100")
     assert res["ok"] is True
     assert launched[0] == [r"C:\Windows\wt.exe", "new-tab", "ssh", "admin@192.168.0.238"]
+
+
+def test_power_server_uses_sudo_password_via_stdin(monkeypatch, tmp_path):
+    (tmp_path / "linux-servers.json").write_text(
+        json.dumps({
+            "servers": [
+                {"id": "pihole", "name": "Pi-hole", "ssh_target": "pihole", "sudo_password": "secret-pw"},
+                {"id": "n100", "name": "N100", "ssh_target": "admin@192.168.0.238"},
+            ]
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(linux_servers, "DATA_DIR", tmp_path)
+    calls = []
+    monkeypatch.setattr(
+        linux_servers,
+        "_run_ssh",
+        lambda target, cmd, timeout=6.0, stdin_text=None: calls.append((target, cmd, stdin_text)) or (0, "", ""),
+    )
+
+    r1 = linux_servers.power_server("pihole", "reboot")
+    assert r1["ok"] is True
+    assert calls[0] == ("pihole", "sudo -S -p '' systemctl reboot", "secret-pw\n")
+
+    r2 = linux_servers.power_server("n100", "reboot")
+    assert r2["ok"] is True
+    assert calls[1] == ("admin@192.168.0.238", "sudo -n systemctl reboot", None)
+
+
+def test_get_servers_status_includes_logins_and_sudo(monkeypatch, tmp_path):
+    linux_servers.invalidate_cache()
+    (tmp_path / "linux-servers.json").write_text(
+        json.dumps({
+            "servers": [
+                {
+                    "id": "pihole",
+                    "name": "Pi-hole",
+                    "ip": "192.168.0.249",
+                    "sudo_password": "pw1",
+                    "logins": [{"label": "Pi-hole Admin", "username": "", "password": "pw2"}],
+                }
+            ]
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(linux_servers, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(linux_servers, "_tcp_up", lambda host, port, timeout=0.25: False)
+
+    st = linux_servers.get_servers_status()
+    logins = st["servers"][0]["logins"]
+    assert [x["label"] for x in logins] == ["Pi-hole Admin", "sudo"]
+    assert logins[0]["password"] == "pw2"
+    assert logins[1]["password"] == "pw1"
+
+
+def test_open_moonlight_launches_client(monkeypatch, tmp_path):
+    from sol_control_hud.data.collectors import sol_pad
+
+    (tmp_path / "linux-servers.json").write_text(
+        json.dumps({"servers": [{"id": "lynn", "name": "Lynn", "ip": "192.168.0.45", "ssh_target": "lynn", "moonlight": True}]}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(linux_servers, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(linux_servers, "_tcp_up", lambda host, port, timeout=0.35: host == "192.168.0.45" and port == 47989)
+    fake_exe = tmp_path / "Moonlight.exe"
+    fake_exe.write_bytes(b"")
+    monkeypatch.setattr(sol_pad, "MOONLIGHT_EXE", fake_exe)
+    launched = []
+    monkeypatch.setattr(sol_pad, "_launch_desktop_client", lambda host: launched.append(host) or "Moonlight")
+
+    res = linux_servers.open_moonlight("lynn")
+    assert res["ok"] is True
+    assert launched == ["192.168.0.45"]

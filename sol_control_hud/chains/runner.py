@@ -29,7 +29,7 @@ from typing import Callable
 
 import jsonschema
 
-from .llm import ChatClient, LLMError
+from .llm import CHARS_PER_TOKEN, ChatClient, LLMError
 from .store import WHOLE, Store
 from .workflow import Cancelled, Step, Workflow, WorkflowError, references, render, resolve_args
 
@@ -257,6 +257,7 @@ class Runner:
             self.store.set_status(run_id, "succeeded", outputs=outputs)
             self.store.event(run_id, "run_finished", status="succeeded")
         except Cancelled:
+            (LLM_DIR / "abort_inference.flag").unlink(missing_ok=True)
             self.store.set_status(run_id, "cancelled", error="cancelled by user")
             self.store.event(run_id, "run_finished", status="cancelled")
         except ModelUnavailable as e:
@@ -418,16 +419,34 @@ class Runner:
             return model
         # Pre-flight compaction: if prompt text is large, compact user message content to preserve model slot
         if ctx and len(messages) > 0:
-            target_chars = max(1000, int((ctx - min(step.max_tokens, 2048) - 200) * 3.5))
+            target_chars = max(1000, int((ctx - min(step.max_tokens, 2048) - 200) * CHARS_PER_TOKEN))
             did_compact = False
             for m in messages:
+                if m.get("role") != "user":
+                    continue
                 content = m.get("content", "")
-                if m.get("role") == "user" and isinstance(content, str) and len(content) > target_chars:
+                if isinstance(content, str) and len(content) > target_chars:
                     orig_len = len(content)
                     m["content"] = compact_text(content, target_chars)
                     did_compact = True
                     self.store.event(run_id, "preflight_compacted", step.id,
                                      from_chars=orig_len, to_chars=len(m["content"]), target=target_chars)
+                elif isinstance(content, list):
+                    text_parts = [p for p in content if isinstance(p, dict) and p.get("type") == "text"]
+                    text_len = sum(len(str(p.get("text") or "")) for p in text_parts)
+                    if text_len > target_chars and text_parts:
+                        per_part = max(500, target_chars // len(text_parts))
+                        part_compacted = False
+                        for p in text_parts:
+                            pt = str(p.get("text") or "")
+                            if len(pt) > per_part:
+                                p["text"] = compact_text(pt, per_part)
+                                part_compacted = True
+                        if part_compacted:
+                            did_compact = True
+                            new_len = sum(len(str(p.get("text") or "")) for p in text_parts)
+                            self.store.event(run_id, "preflight_compacted", step.id,
+                                             from_chars=text_len, to_chars=new_len, target=target_chars)
             if did_compact:
                 ok_after, tokens_after, _ = fits(model, messages, step.max_tokens)
                 if ok_after:
@@ -491,7 +510,7 @@ class Runner:
         ctx = ToolContext(run_id, step.id, self.store, self._cancel)
         try:
             output = self.tools[step.tool](args, ctx)
-        except (Cancelled, WorkflowError):
+        except (Cancelled, WorkflowError, ModelUnavailable):
             raise
         except Exception as e:  # noqa: BLE001 - any tool failure ends the run with its reason
             reason = f"{type(e).__name__}: {e}" if not isinstance(e, ToolError) else str(e)

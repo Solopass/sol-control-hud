@@ -298,11 +298,19 @@ function renderThinkSparkline(history, speedObj) {
 }
 
 
+function aiModelLabel(id) {
+  if (!id) return id;
+  if (/^handy-computer\/parakeet-unified-en-0\.6b-gguf(?::.*)?$/i.test(id)) {
+    return 'Handy/Parakeet-unified .6b';
+  }
+  return id;
+}
+
 function renderAi(p) {
   const s = p.snapshot, el = $('aiModel');
   const state = s.ai_generating ? 'generating' : s.ai_state;
   el.className = `model ${s.ai_state} ${s.ai_generating ? 'generating loaded' : ''}`;
-  $('aiName').textContent = s.ai_model || 'No model loaded';
+  $('aiName').textContent = s.ai_model ? aiModelLabel(s.ai_model) : 'No model loaded';
   $('aiState').textContent = { generating: 'generating ⚡', loaded: 'loaded in VRAM, answers at once',
     sleeping: 'sleeping: out of VRAM, wakes in a few seconds', unloaded: 'nothing loaded', loading: 'loading…',
     offline: 'router down' }[state] || state;
@@ -313,11 +321,13 @@ function renderAi(p) {
   const rowsHtml = (p.models || []).map((m) => {
     const up = ['loaded', 'sleeping', 'loading'].includes(m.state), pending = pendingModels.get(m.id) === m.state;
     const v = m.vram_gb || 0, sp = m.spilled_gb || 0;
-    const mem = up && (v || sp || m.ram_gb) ? `<div class="mem"><div class="membar"><i style="width:${(v / card) * 100}%;background:var(--green)"></i><i style="width:${(sp / card) * 100}%;background:${sp >= 0.3 ? 'var(--red)' : 'var(--amber)'}"></i></div>` +
-      `VRAM ${v.toFixed(1)} GB${sp >= 0.05 ? ` · <span style="color:${sp >= 0.3 ? 'var(--red)' : 'var(--amber)'}">spilled ${sp.toFixed(1)} GB</span>` : ''}${m.ram_gb != null ? ` · RAM ${m.ram_gb.toFixed(1)} GB` : ''}</div>` : '';
+    const isFullGpu = ['sol-fast', 'sol-vision'].includes(m.id);
+    const spWarn = isFullGpu && sp >= 1.0;
+    const mem = up && (v || sp || m.ram_gb) ? `<div class="mem"><div class="membar"><i style="width:${(v / card) * 100}%;background:var(--green)"></i><i style="width:${(sp / card) * 100}%;background:${spWarn ? 'var(--red)' : 'var(--amber)'}"></i></div>` +
+      `VRAM ${v.toFixed(1)} GB${sp >= 0.05 ? ` · <span style="color:${spWarn ? 'var(--red)' : 'var(--amber)'}">spilled ${sp.toFixed(1)} GB</span>` : ''}${m.ram_gb != null ? ` · RAM ${m.ram_gb.toFixed(1)} GB` : ''}</div>` : '';
     const btn = m.fixed ? '<span class="dim small">always on</span>'
       : `<button class="mini${up ? ' ghost' : ''}" data-model="${esc(m.id)}" data-op="${up ? 'unload' : 'load'}"${locked ? ` disabled title="${esc(locked)}"` : ''}>${up ? 'Unload' : 'Load'}</button>`;
-    return `<div class="mrow${pending ? ' pending' : ''}"><div class="mhead"><b>${esc(m.id)}</b><span class="status ${pill[m.state] || 'paused'}">${esc(m.state)}</span></div>` +
+    return `<div class="mrow${pending ? ' pending' : ''}"><div class="mhead"><b>${esc(aiModelLabel(m.id))}</b><span class="status ${pill[m.state] || 'paused'}">${esc(m.state)}</span></div>` +
       `<div class="acts">${btn}</div><div class="about" title="${esc(m.about)}">${esc(m.about)}</div>${mem}</div>`;
   }).join('');
   setHTML($('aiModels'), rowsHtml || `<div class="empty">${p.router?.up === false ? 'the router is not answering' : 'no models'}</div>`);
@@ -355,7 +365,7 @@ function renderAi(p) {
   const qbPw = $('qbAiPowerBtn');
   if (qbPw) {
     const isOff = mode === 'off' || p.router?.up === false;
-    qbPw.dataset.power = isOff ? 'on' : 'off';
+    qbPw.dataset.power = mode === 'away' ? 'stop_away' : isOff ? 'on' : 'off';
     qbPw.className = `qb-pill qb-ai-power ${mode === 'away' ? 'away' : isOff ? 'off' : 'on'}`;
     qbPw.textContent = mode === 'away' ? '🌙 Away' : isOff ? '▶ Wake AI' : '● Desk AI';
     qbPw.title = mode === 'away' ? 'Away mode active (click to stop Away)' : isOff ? 'Local AI is off — click to wake to Desk mode' : 'Local AI is in Desk mode — click to turn off';

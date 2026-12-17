@@ -42,12 +42,14 @@ def load_state(path: Path | None = None) -> dict:
 
 def save_state(state: dict, path: Path | None = None) -> None:
     path = path or STATE_FILE
+    tmp = path.with_suffix(".tmp")
     try:
-        tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(state), encoding="utf-8")
         tmp.replace(path)
     except OSError:
         pass
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def due(now: datetime, state: dict) -> datetime | None:
@@ -146,8 +148,11 @@ def write(text: str, end: datetime, notes_dir: Path | None = None) -> Path:
     notes_dir.mkdir(parents=True, exist_ok=True)
     path = notes_dir / f"{week_name(end)} machine.md"
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    tmp.replace(path)
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
     return path
 
 

@@ -47,8 +47,13 @@ class LockTimeout(Exception):
     pass
 
 
-def holder(path: Path = LOCK_PATH) -> dict | None:
+def _lock_path(path: Path | None = None) -> Path:
+    return path if path is not None else Path(os.environ.get("SOL_GPU_LOCK", r"D:\AI\Cache\llm\gpu.lock"))
+
+
+def holder(path: Path | None = None) -> dict | None:
     """Who holds (or last held) the lock, as written by them; None if unknown."""
+    path = _lock_path(path)
     try:
         with open(path, "rb") as f:
             f.seek(1)  # byte 0 is the locked byte; Windows refuses to read it while held
@@ -58,9 +63,10 @@ def holder(path: Path = LOCK_PATH) -> dict | None:
         return None
 
 
-def is_held(path: Path = LOCK_PATH) -> bool:
+def is_held(path: Path | None = None) -> bool:
     """True while some process holds the GPU lock. The lock *file* stays after use, so its existence means nothing;
     this tries the lock without waiting and releases it at once (a waiting job just retries a second later)."""
+    path = _lock_path(path)
     if not path.exists():
         return False
     try:
@@ -77,10 +83,11 @@ def is_held(path: Path = LOCK_PATH) -> bool:
 
 
 @contextmanager
-def gpu_lock(what: str, *, path: Path = LOCK_PATH, timeout: float | None = None,
+def gpu_lock(what: str, *, path: Path | None = None, timeout: float | None = None,
              should_stop: Callable[[], bool] | None = None, on_wait: Callable[[dict | None], None] | None = None,
              poll: float = 1.0):
     """Wait for the GPU, run the body, release. `should_stop()` true while waiting -> raise LockTimeout (e.g. cancel)."""
+    path = _lock_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fh = open(path, "a+b")
     started = time.monotonic()

@@ -226,6 +226,26 @@ def test_pihole_info_survives_odd_replies(monkeypatch):
     assert n.pihole_info("x") == (None, None)
 
 
+def test_pihole_info_falls_back_to_https(monkeypatch):
+    import io
+    seen = []
+    class R(io.BytesIO):
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+    def fake_urlopen(url, **k):
+        seen.append((url, "context" in k))
+        if url.startswith("http://"):
+            raise OSError("port 80 closed")
+        return R(b'{"dns": true}')
+    monkeypatch.setattr(n.urllib.request, "urlopen", fake_urlopen)
+    dns_ok, ms = n.pihole_info("192.168.0.249")
+    assert dns_ok is True and ms is not None
+    assert seen == [
+        ("http://192.168.0.249/api/info/login", False),
+        ("https://192.168.0.249/api/info/login", True),
+    ]
+
+
 def test_monitor_starts_once():
     import threading
     started = []

@@ -186,8 +186,8 @@ if (cChains && !cChains._schedInit) {
     else if (kind === 'custom') schedule = (box.querySelector('.scustom')?.value || '').trim();
     const r = await post('/api/action', { action: 'chain', target: box.dataset.for, op: 'schedule', schedule });
     if (isSaveActive && r.ok) {
-      await post('/api/action', { action: 'chain', target: box.dataset.for, op: 'resume' });
-      toast(`Saved & activated ${box.dataset.for}`);
+      const r2 = await post('/api/action', { action: 'chain', target: box.dataset.for, op: 'resume' });
+      toast(r2?.ok ? `Saved & activated ${box.dataset.for}` : (r2?.why || 'Schedule saved, but could not activate'));
     } else {
       toast(r.why || (r.ok ? 'saved' : 'that did not work'));
     }
@@ -216,8 +216,12 @@ document.addEventListener('click', async (e) => {
     r = await post('/api/action', { action: 'model', target: t.dataset.model, op: t.dataset.op });
   } else if (t.dataset.models) r = await post('/api/action', { action: 'models_unload_all' });
   else {
-    if (t.dataset.power === 'off' && !(await hudConfirm('Turn the local AI off? Every model unloads and nothing loads until you turn it on again (chains and asks wait).'))) return;
-    r = await post('/api/action', { action: 'ai_power', target: t.dataset.power });
+    if (t.dataset.power === 'stop_away') {
+      r = await post('/api/action', { action: 'stop_ai' });
+    } else {
+      if (t.dataset.power === 'off' && !(await hudConfirm('Turn the local AI off? Every model unloads and nothing loads until you turn it on again (chains and asks wait).'))) return;
+      r = await post('/api/action', { action: 'ai_power', target: t.dataset.power });
+    }
   }
   if (r?.why) toast(r.why);
   if (r && !r.ok && t.dataset.model) pendingModels.delete(t.dataset.model);
@@ -236,7 +240,9 @@ document.addEventListener('click', async (e) => {
     else if (t.dataset.answer) { const a = await (await fetch(`/api/answer?file=${encodeURIComponent(t.dataset.answer)}`)).json(); if (a.ok) openReader(t.dataset.answer.replace(/\.md$/, ''), a.text); else toast(a.why); return; }
     else if (t.dataset.result) { const a = await (await fetch(`/api/chain-result?name=${encodeURIComponent(t.dataset.result)}`)).json(); if (a.ok) openReader(`${t.dataset.result}: latest result`, a.text); else toast(a.why); return; }
     if (r?.why) toast(r.why);
-    loadControl();
+    await loadControl();
+  } catch (err) {
+    toast('Request failed — check if the HUD is responding');
   } finally {
     t.disabled = false;
   }

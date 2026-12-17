@@ -55,6 +55,7 @@ def test_only_our_page_can_press_buttons(app_hub):
 def test_stop_ai_only_while_away(app_hub, tmp_path, monkeypatch):
     h, c = app_hub
     llm = tmp_path / "llm"; llm.mkdir()
+    monkeypatch.setenv("SOL_LLM_DIR", str(llm))
     monkeypatch.setattr(hub, "Path", lambda p: llm if "Cache" in str(p) else __import__("pathlib").Path(p))
     (llm / "state.json").write_text(json.dumps({"mode": "desk"}))
     assert c.post("/api/action", json={"action": "stop_ai"}, headers=OURS).json()["ok"] is False

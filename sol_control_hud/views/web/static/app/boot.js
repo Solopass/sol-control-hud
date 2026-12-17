@@ -20,6 +20,8 @@
   initProcs();
   initMediaControls();
   initQuickSearch();
+  initTorlink();
+  initVirusTotal();
   loadProcs();
   loadMediaSession();
   setInterval(() => { if (!document.hidden) loadOvernight(); }, 4000);

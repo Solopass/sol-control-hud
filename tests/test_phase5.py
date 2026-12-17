@@ -81,7 +81,7 @@ def test_chain_critic_auto_model_and_exact_checks(env):
                  encoding="utf-8")
     c = cn.load_chain(p)
     step = cn.to_workflow(c)["steps"][0]
-    assert step["model"] == "sol-fast" and step["escalate_to"] == "sol-smart" and step["long_model"] == "sol-long"
+    assert step["model"] == "sol-fast" and step["escalate_to"] == "sol-smart" and step["long_model"] == cn.DEFAULT_LONG_MODEL
     assert step["checks"] == [{"path": "", "min_bullets": 5, "max_bullets": 5}]
     assert step["critic"] == {"criteria": "covers five topics", "model": "sol-smart"}
     assert cn.lane(c) == "idle"                      # the critic model decides the lane too

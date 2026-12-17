@@ -69,6 +69,14 @@ def _launch(self, kind: str, name: str, op: str, body: dict | None = None) -> di
             return launcher.open_project(reg, name, op)
         except launcher.LaunchError as e:
             return {"ok": False, "why": str(e)}
+    if kind == "project" and op == "pack":
+        compress = bool(b.get("compress"))
+        split = bool(b.get("split"))
+        redact = bool(b.get("redact"))
+        r = launcher.pack_project(reg, name, compress=compress, split=split, redact=redact)
+        flags = " + ".join(x for x, on in (("compressed", compress), ("split", split), ("redacted", redact)) if on)
+        _hub.log(f"project pack {name}{f' ({flags})' if flags else ''}: {r.get('why')}")
+        return r
     spec = (reg.get("projects") or {}).get(name) or {}
     in_wsl = kind != "project" or spec.get("runs_in") == "wsl" or bool(spec.get("media"))
     self._refresh_launchpad(wsl=in_wsl)           # act on the current state, not a cached one

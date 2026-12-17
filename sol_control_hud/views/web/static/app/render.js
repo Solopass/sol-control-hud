@@ -23,7 +23,8 @@ function render(p) {
   }
   if ($('hdrRam')) setHTML($('hdrRam'), `RAM <b>${s.ram_percent != null ? Math.round(s.ram_percent) + '%' : '–'}</b>`);
 
-  renderAlerts(p.attention || []);
+  renderAlerts((p.attention || []).filter(([, , tag]) => tag !== 'AI'));
+  renderAiSlowIcon(p);
   renderAway(p);
 
   // CPU (top half of the CPU · GPU card): same layout as the GPU half below it
@@ -103,6 +104,7 @@ function render(p) {
   renderSecurity(p);
   renderNetwork(p);
   renderLinuxServers(p);
+  renderTorlink(p);
   renderSolPad(p);
   renderDeckServices(p);
   renderAiInbox(p);
@@ -193,6 +195,36 @@ function renderQuickbarBadges(p) {
       badge.title = 'Idle';
     }
   });
+}
+
+function renderAiSlowIcon(p) {
+  const wrap = $('hdrAiSlowWrap'), pop = $('hdrAiSlowPop'), btn = $('hdrAiSlow');
+  if (!wrap || !pop || !btn) return;
+  const aiAlerts = (p.attention || []).filter(([, , tag]) => tag === 'AI');
+  if (!aiAlerts.length) {
+    wrap.hidden = true;
+    return;
+  }
+  const s = p.snapshot || {};
+  const headline = aiAlerts[0][1];
+  const lines = [];
+  if (s.ai_split_gb) {
+    const full = s.ai_full_gb != null ? `${s.ai_full_gb.toFixed(1)} GB` : '? GB';
+    const onGpu = s.ai_full_gb != null ? `${Math.max(0, s.ai_full_gb - s.ai_split_gb).toFixed(1)} GB` : '? GB';
+    lines.push(`Split: ${onGpu} on GPU · ${s.ai_split_gb.toFixed(1)} GB on CPU (of ${full})`);
+  }
+  if (s.vram_used_gb != null && s.vram_total_gb != null) {
+    lines.push(`Card VRAM: ${s.vram_used_gb.toFixed(1)} / ${Math.round(s.vram_total_gb)} GB`);
+  }
+  if (s.ai_tps) lines.push(`Speed: ${Math.round(s.ai_tps)} tok/s`);
+  if (s.vram_hog) lines.push(`Top VRAM user: ${s.vram_hog}`);
+  if (s.ai_refit_gain_gb >= 0.5) {
+    lines.push(`Reloading when idle frees ~${s.ai_refit_gain_gb.toFixed(1)} GB for full GPU speed.`);
+  }
+  const extra = lines.map((l) => `<span class="dim">${esc(l)}</span>`).join('');
+  setHTML(pop, `<b>⚠ ${esc(headline)}</b>${extra}<span class="dim">Click to jump to Local AI card</span>`);
+  btn.title = [headline, ...lines].join('\n');
+  wrap.hidden = false;
 }
 
 function renderAlerts(list) {

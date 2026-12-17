@@ -79,6 +79,48 @@ def test_open_popos_rdp(monkeypatch, tmp_path):
     assert "not found" in err["why"]
 
 
+def test_open_popos_rdp_heals_sunshine_when_ssh_up(monkeypatch, tmp_path):
+    fake_moonlight = tmp_path / "Moonlight.exe"
+    fake_moonlight.write_text("", encoding="utf-8")
+    monkeypatch.setattr(sol_pad, "MOONLIGHT_EXE", fake_moonlight)
+
+    sunshine_up = [False]
+    ssh_cmds = []
+
+    def fake_tcp(host, port=47989, timeout=0.35):
+        if port == 22:
+            return True
+        if port == 47989:
+            return sunshine_up[0]
+        return False
+
+    class FakeRun:
+        returncode = 0
+
+    def fake_run(cmd, **kw):
+        ssh_cmds.append(cmd)
+        sunshine_up[0] = True
+        return FakeRun()
+
+    opened = []
+    monkeypatch.setattr(sol_pad, "_tcp_up", fake_tcp)
+    monkeypatch.setattr(sol_pad.subprocess, "run", fake_run)
+    monkeypatch.setattr(sol_pad.subprocess, "Popen", lambda cmd, **kw: opened.append(cmd))
+
+    res = sol_pad.open_popos_rdp()
+    assert res["ok"] is True
+    assert "restarted Sunshine" in res["why"]
+    assert "Sunshine" in ssh_cmds[0][-1]
+    assert opened and opened[0][0] == str(fake_moonlight)
+
+    # If Sunshine still stays down after restart, report error instead of WoL
+    sunshine_up[0] = False
+    monkeypatch.setattr(sol_pad, "_restart_sunshine_and_wait", lambda host, port, wait_sec=6.0: False)
+    res_fail = sol_pad.open_popos_rdp()
+    assert res_fail["ok"] is False
+    assert "Sunshine (47989) is not responding" in res_fail["why"]
+
+
 def test_popos_status_wake_and_sleep(monkeypatch, tmp_path):
     sol_pad._popos_cache["at"] = 0.0
     sol_pad._popos_cache["data"] = {}

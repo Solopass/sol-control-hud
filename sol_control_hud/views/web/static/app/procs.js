@@ -2,6 +2,8 @@
 'use strict';
 // ---------- Process Radar (#c-procs)
 let procSortMode = 'cpu';
+let procFilterMine = false;
+let lastProcData = null;
 
 async function loadProcs() {
   if (document.hidden) return;
@@ -9,27 +11,56 @@ async function loadProcs() {
   try {
     const d = await (await fetch('/api/top-processes', { cache: 'no-store' })).json();
     if (!d.ok) return;
+    lastProcData = d;
     renderProcTable(d);
   } catch (e) { /* ignore */ }
+}
+
+function sortedMyProcs(list) {
+  const rows = [...(list || [])];
+  if (procSortMode === 'mem') {
+    rows.sort((a, b) => (b.mem_mb - a.mem_mb) || (b.cpu - a.cpu));
+  } else if (procSortMode === 'gpu') {
+    rows.sort((a, b) => ((b.chip ? 1 : 0) - (a.chip ? 1 : 0)) || (b.mem_mb - a.mem_mb) || (b.cpu - a.cpu));
+  } else {
+    rows.sort((a, b) => (b.cpu - a.cpu) || (b.mem_mb - a.mem_mb));
+  }
+  return rows;
 }
 
 function renderProcTable(data) {
   const tbody = $('procRows');
   if (!tbody) return;
-  const list = procSortMode === 'mem' ? data.top_mem : procSortMode === 'gpu' ? data.top_gpu : data.top_cpu;
+  const card = $('c-procs');
+  if (card) card.classList.toggle('proc-filter-mine', procFilterMine);
+
+  const list = procFilterMine
+    ? sortedMyProcs(data.my_procs)
+    : (procSortMode === 'mem' ? data.top_mem : procSortMode === 'gpu' ? data.top_gpu : data.top_cpu);
+
+  const summary = $('procSummary');
+  if (summary) {
+    summary.textContent = procFilterMine ? `my work (${(list || []).length})` : 'top resource users';
+  }
+
   if (!list || !list.length) {
-    tbody.innerHTML = '<tr><td colspan="6" class="empty">No processes recorded</td></tr>';
+    tbody.innerHTML = `<tr><td colspan="6" class="empty">${procFilterMine ? 'No matching project or background processes' : 'No processes recorded'}</td></tr>`;
     return;
   }
   tbody.innerHTML = list.map((p) => {
     const chip = p.chip ? `<span class="dim" style="font-size:10px">${esc(p.chip)}</span>` : '<span class="dim">–</span>';
+    const detail = p.detail ? ` <span class="dim proc-detail">${esc(p.detail)}</span>` : '';
+    const title = p.detail ? `${p.name} — ${p.detail}` : p.name;
+    const act = p.where === 'wsl'
+      ? '<span class="dim" style="font-size:10px" title="Running inside WSL">WSL</span>'
+      : `<button class="mini danger ghost" data-kill-pid="${p.pid}" data-proc-name="${esc(p.name)}" title="End task">✕</button>`;
     return `<tr>` +
       `<td class="dim">${p.pid}</td>` +
-      `<td class="proc-name-cell" title="${esc(p.name)}"><b>${esc(p.name)}</b></td>` +
+      `<td class="proc-name-cell" title="${esc(title)}"><b>${esc(p.name)}</b>${detail}</td>` +
       `<td class="num" style="color:${p.cpu > 25 ? 'var(--amber)' : 'inherit'}">${p.cpu}%</td>` +
       `<td class="num">${Math.round(p.mem_mb)} MB</td>` +
       `<td>${chip}</td>` +
-      `<td class="act"><button class="mini danger ghost" data-kill-pid="${p.pid}" data-proc-name="${esc(p.name)}" title="End task">✕</button></td>` +
+      `<td class="act">${act}</td>` +
       `</tr>`;
   }).join('');
 }
@@ -54,6 +85,17 @@ function initProcs() {
     });
   }
 
+  const filterBtn = $('procFilterMine');
+  if (filterBtn) {
+    filterBtn.onclick = () => {
+      procFilterMine = !procFilterMine;
+      filterBtn.classList.toggle('active', procFilterMine);
+      filterBtn.classList.toggle('ghost', !procFilterMine);
+      if (lastProcData) renderProcTable(lastProcData);
+      loadProcs();
+    };
+  }
+
   ['procSortCpu', 'procSortMem', 'procSortGpu'].forEach((id) => {
     const btn = $(id);
     if (!btn) return;
@@ -68,6 +110,7 @@ function initProcs() {
       btn.classList.add('active');
       btn.classList.remove('ghost');
       procSortMode = btn.dataset.sort;
+      if (lastProcData) renderProcTable(lastProcData);
       loadProcs();
     };
   });

@@ -41,11 +41,20 @@ def _tail(path: Path, nbytes: int = TAIL_BYTES) -> str:
 
 def parse_router_events(text: str) -> dict:
     """Extract inference operations, speed, and status from llama.cpp router logs."""
-    slots: dict[int, dict] = {}
+    slots: dict[tuple[int | None, int], dict] = {}
     last_completed: dict | None = None
     completed_history: list[dict] = []
     last_port: int | None = None
     last_model_proxy: str | None = None
+
+    def _slot_key(p: int | None, sid: int) -> tuple[int | None, int]:
+        if (p, sid) in slots:
+            return (p, sid)
+        if p is None:
+            for k in slots:
+                if k[1] == sid:
+                    return k
+        return (p, sid)
 
     for line in text.splitlines():
         if not line.strip():
@@ -64,7 +73,7 @@ def parse_router_events(text: str) -> dict:
             port = int(m_launch.group(1)) if m_launch.group(1) else line_port
             slot_id = int(m_launch.group(2))
             task_id = int(m_launch.group(3))
-            slots[slot_id] = {
+            slots[(port, slot_id)] = {
                 "active": True,
                 "slot": slot_id,
                 "task": task_id,
@@ -89,7 +98,7 @@ def parse_router_events(text: str) -> dict:
         m_ngen = _N_GEN.search(line)
         if m_ngen:
             slot_id = int(m_ngen.group(2))
-            st = slots.setdefault(slot_id, {"active": True, "slot": slot_id, "task": int(m_ngen.group(3))})
+            st = slots.setdefault(_slot_key(line_port, slot_id), {"active": True, "slot": slot_id, "port": line_port, "task": int(m_ngen.group(3))})
             st["phase"] = "generating"
             st["n_gen"] = int(m_ngen.group(4))
             st["tg_tps"] = round(float(m_ngen.group(5)), 1)
@@ -100,7 +109,7 @@ def parse_router_events(text: str) -> dict:
         m_prompt = _PROMPT_EVAL.search(line)
         if m_prompt:
             slot_id = int(m_prompt.group(2))
-            st = slots.setdefault(slot_id, {"active": True, "slot": slot_id, "task": int(m_prompt.group(3))})
+            st = slots.setdefault(_slot_key(line_port, slot_id), {"active": True, "slot": slot_id, "port": line_port, "task": int(m_prompt.group(3))})
             st["prompt_ms"] = round(float(m_prompt.group(4)), 1)
             st["prompt_tokens"] = int(m_prompt.group(5))
             st["prompt_tps"] = round(float(m_prompt.group(6)), 1)
@@ -109,7 +118,7 @@ def parse_router_events(text: str) -> dict:
         m_eval = _EVAL.search(line)
         if m_eval:
             slot_id = int(m_eval.group(2))
-            st = slots.setdefault(slot_id, {"active": True, "slot": slot_id, "task": int(m_eval.group(3))})
+            st = slots.setdefault(_slot_key(line_port, slot_id), {"active": True, "slot": slot_id, "port": line_port, "task": int(m_eval.group(3))})
             st["eval_ms"] = round(float(m_eval.group(4)), 1)
             st["eval_tokens"] = int(m_eval.group(5))
             st["eval_tps"] = round(float(m_eval.group(6)), 1)
@@ -118,7 +127,7 @@ def parse_router_events(text: str) -> dict:
         m_draft = _DRAFT.search(line)
         if m_draft:
             slot_id = int(m_draft.group(2))
-            st = slots.setdefault(slot_id, {"active": True, "slot": slot_id, "task": int(m_draft.group(3))})
+            st = slots.setdefault(_slot_key(line_port, slot_id), {"active": True, "slot": slot_id, "port": line_port, "task": int(m_draft.group(3))})
             st["draft_rate"] = round(float(m_draft.group(4)), 3)
             st["draft_accepted"] = int(m_draft.group(5))
             st["draft_generated"] = int(m_draft.group(6))
@@ -129,7 +138,7 @@ def parse_router_events(text: str) -> dict:
         m_rel = _RELEASE.search(line)
         if m_rel:
             slot_id = int(m_rel.group(2))
-            st = slots.pop(slot_id, None)
+            st = slots.pop(_slot_key(line_port, slot_id), None)
             if st:
                 st["active"] = False
                 st["phase"] = "completed"
@@ -250,6 +259,7 @@ def sample_ai_ops(procs: dict | None = None, router_log: Path = ROUTER_LOG, thou
         "active": is_busy,
         "phase": phase,
         "model": active_model or thought.get("model"),
+        "port": active_port,
         "task": thought.get("task") or (f"task #{cur.get('task')}" if cur.get("task") else None),
         "history": history,
         "speed": {

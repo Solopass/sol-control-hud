@@ -10,11 +10,14 @@ Stopping a Windows dev server goes through `ports.close_listener`, which re-chec
 """
 from __future__ import annotations
 
+import json
 import os
 import psutil
+import re
 import shutil
 import sqlite3
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -318,6 +321,471 @@ def open_project(reg: dict, name: str, how: str, popen=subprocess.Popen, opener=
         opener(target)
         return {"ok": True, "why": f"opened {rel}"}
     return {"ok": False, "why": f"can't open {how!r}"}
+
+
+_REPOMIX_IGNORE = [
+    "bun.lockb", "package-lock.json", "yarn.lock", "pnpm-lock.yaml",
+    "dist/", "build/", ".next/", "out/",
+    "node_modules/", ".venv/", "__pycache__/",
+    ".env*", "*.db", "*.sqlite*",
+    "*.png", "*.jpg", "*.ico", "*.mp3", "*.wav", "*.woff2",
+    "repomix-output.xml",
+]
+
+
+def _ps_exe() -> str:
+    return shutil.which("pwsh") or shutil.which("powershell") or "powershell.exe"
+
+
+def _repomix_cmd() -> list[str]:
+    if exe := shutil.which("repomix"):
+        return [exe]
+    bun_bin = Path.home() / ".bun" / "bin" / "repomix.exe"
+    if bun_bin.is_file():
+        return [str(bun_bin)]
+    return [resolve_exe("bun"), "x", "repomix"]
+
+
+def _copy_file_to_clipboard(path: Path, run=subprocess.run) -> None:
+    escaped = str(path).replace("'", "''")
+    cmd = f"Set-Clipboard -Value ([System.IO.File]::ReadAllText('{escaped}', [System.Text.Encoding]::UTF8))"
+    run([_ps_exe(), "-NoProfile", "-WindowStyle", "Hidden", "-Command", cmd],
+        check=True, capture_output=True, text=True, creationflags=NO_WINDOW)
+
+
+def _create_copy_shortcut(shortcut_path: Path, xml_path: Path, description: str, run=subprocess.run) -> None:
+    ps = _ps_exe()
+    xml_esc = str(xml_path).replace("'", "''")
+    lnk_esc = str(shortcut_path).replace("'", "''")
+    desc_esc = description.replace("'", "''")
+    ps_esc = ps.replace("'", "''")
+    inner = f"Set-Clipboard -Value ([System.IO.File]::ReadAllText(''{xml_esc}'', [System.Text.Encoding]::UTF8))"
+    script = (
+        f"$s = (New-Object -ComObject WScript.Shell).CreateShortcut('{lnk_esc}');"
+        f"$s.TargetPath = '{ps_esc}';"
+        f"$s.Arguments = '-NoProfile -WindowStyle Hidden -Command \"{inner}\"';"
+        f"$s.WindowStyle = 7;"
+        f"$s.Description = '{desc_esc}';"
+        "$s.Save()"
+    )
+    run([ps, "-NoProfile", "-WindowStyle", "Hidden", "-Command", script],
+        check=True, capture_output=True, text=True, creationflags=NO_WINDOW)
+
+
+def _create_open_shortcut(shortcut_path: Path, folder_path: Path, description: str, run=subprocess.run) -> None:
+    ps = _ps_exe()
+    lnk_esc = str(shortcut_path).replace("'", "''")
+    tgt_esc = str(folder_path).replace("'", "''")
+    desc_esc = description.replace("'", "''")
+    script = (
+        f"$s = (New-Object -ComObject WScript.Shell).CreateShortcut('{lnk_esc}');"
+        f"$s.TargetPath = '{tgt_esc}';"
+        f"$s.Description = '{desc_esc}';"
+        "$s.Save()"
+    )
+    run([ps, "-NoProfile", "-WindowStyle", "Hidden", "-Command", script],
+        check=True, capture_output=True, text=True, creationflags=NO_WINDOW)
+
+
+def _group_name(rel_path: str) -> str:
+    parts = [p for p in rel_path.replace("\\", "/").split("/") if p]
+    if len(parts) <= 1:
+        raw = "root"
+    elif parts[0].lower() in ("src", "app", "lib", "packages") and len(parts) >= 3:
+        raw = f"{parts[0]}-{parts[1]}"
+    else:
+        raw = parts[0]
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", raw).strip("-") or "root"
+
+
+def _split_repomix_markdown(md_text: str, project_name: str, max_bytes: int = 500_000) -> list[tuple[str, str]]:
+    """Split Repomix markdown into feature-grouped ~500KB files, embedding the full part index in every file."""
+    m_files = re.search(r"^# Files\r?\n", md_text, re.MULTILINE)
+    if not m_files:
+        return [(f"{project_name}.md", md_text)]
+
+    files_body = md_text[m_files.end():]
+    matches = list(re.finditer(r"^## File: (.+?)\r?$", files_body, re.MULTILINE))
+    if not matches:
+        return [(f"{project_name}.md", md_text)]
+
+    grouped: dict[str, list[tuple[str, str]]] = {}
+    for idx, m in enumerate(matches):
+        rel = m.group(1).strip()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(files_body)
+        section = files_body[m.start():end].strip() + "\n"
+        grouped.setdefault(_group_name(rel), []).append((rel, section))
+
+    raw_parts: list[tuple[str, list[tuple[str, str]]]] = []
+    for grp, items in grouped.items():
+        chunks: list[list[tuple[str, str]]] = []
+        cur: list[tuple[str, str]] = []
+        cur_bytes = 0
+        for rel, sec in items:
+            sec_bytes = len(sec.encode("utf-8"))
+            if cur and cur_bytes + sec_bytes > max_bytes:
+                chunks.append(cur)
+                cur = []
+                cur_bytes = 0
+            cur.append((rel, sec))
+            cur_bytes += sec_bytes
+        if cur:
+            chunks.append(cur)
+        if len(chunks) == 1:
+            raw_parts.append((f"{grp}.md", chunks[0]))
+        else:
+            for i, ch in enumerate(chunks, 1):
+                raw_parts.append((f"{grp}.{i}.md", ch))
+
+    index_lines = ["## Repomix Split Index (All Parts)"]
+    for fname, items in raw_parts:
+        kb = sum(len(s.encode("utf-8")) for _, s in items) / 1024
+        paths_preview = ", ".join(f"`{r}`" for r, _ in items[:12])
+        if len(items) > 12:
+            paths_preview += f", … (+{len(items) - 12} more)"
+        index_lines.append(f"- **{fname}** ({kb:.1f} KB, {len(items)} file(s)): {paths_preview}")
+    index_block = "\n".join(index_lines)
+
+    total = len(raw_parts)
+    result: list[tuple[str, str]] = []
+    for i, (fname, items) in enumerate(raw_parts, 1):
+        header = (
+            f"# {project_name} — {fname}\n\n"
+            f"> **Current file:** `{fname}` (Part {i} of {total})\n\n"
+            f"{index_block}\n\n"
+            f"# Files (in this part)\n\n"
+        )
+        body = "\n".join(sec for _, sec in items)
+        result.append((fname, header + body))
+    return result
+
+
+_SECURITY_RULES: list[tuple[str, str, re.Pattern[str]]] = [
+    ("RISK", "Private key block", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("RISK", "Google/Gemini API key", re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b")),
+    ("RISK", "OpenAI/Stripe-style key", re.compile(r"\bsk-(?:proj-|live-|test-)?[0-9A-Za-z_-]{20,}\b")),
+    ("RISK", "GitHub token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[0-9A-Za-z]{20,}\b")),
+    ("RISK", "AWS access key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("RISK", "Slack/Discord webhook", re.compile(r"https://(?:hooks\.slack\.com/services|discord(?:app)?\.com/api/webhooks)/[^\s`\"']+")),
+    ("RISK", "Database URL with credentials", re.compile(r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)://[^:\s/]+:[^@\s]+@[^\s`\"']+")),
+    ("RISK", "Hardcoded secret/token/password", re.compile(r"(?i)\b(?:api_?key|secret_?key|access_?token|auth_?token|client_?secret|password|passwd)\b\s*[:=]\s*['\"][^'\"\n]{8,}['\"]")),
+    ("RISK", "Bearer/JWT token", re.compile(r"\bBearer\s+[A-Za-z0-9._-]{20,}|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
+    ("RISK", "Encoded PowerShell / shell pipe", re.compile(r"(?i)(?:powershell(?:\.exe)?\s+[^\n]*\s-(?:e|enc|encodedcommand)\s+[A-Za-z0-9+/=]{16,}|(?:curl|wget)\s+[^\n|]+\|\s*(?:ba)?sh\b)")),
+    ("REVIEW", "Dynamic code / shell execution", re.compile(r"\b(?:eval|exec)\s*\(|new\s+Function\s*\(|subprocess\.[A-Za-z_]+\([^\n]*shell\s*=\s*True|\bos\.system\s*\(")),
+    ("REVIEW", "User home path", re.compile(r"(?i)(?:C:\\{1,2}Users\\{1,2}[^\\\s`\"']+|/home/[^/\s`\"']+)")),
+    ("REVIEW", "Private LAN IP", re.compile(r"\b(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3})\b")),
+    ("REVIEW", "Email address", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
+]
+
+_SENSITIVE_FILENAMES = re.compile(
+    r"(?i)(?:^|/)(?:\.env(?:\.[^/]+)?|.*(?:secret|credential|service[-_]?account|private[-_]?key).*|.*\.(?:pem|key|p12|pfx)|id_rsa.*)$"
+)
+_TEST_FILE_RE = re.compile(r"(?i)(?:^|/)(?:__tests__|tests?|fixtures?)/|\.(?:test|spec)\.[^/]+$")
+
+
+def _is_test_file(rel_path: str) -> bool:
+    return bool(_TEST_FILE_RE.search(rel_path.replace("\\", "/")))
+
+
+def _redact_match(s: str) -> str:
+    s = s.strip()
+    if len(s) <= 10:
+        return "***"
+    return f"{s[:4]}…{s[-4:]}"
+
+
+def _redact_markdown_content(text: str) -> tuple[str, int]:
+    """Replace matched secrets, user paths, LAN IPs, and emails inside '# Files' with [REDACTED_<RULE>]."""
+    m_files = re.search(r"^# Files(?: \(in this part\))?\s*$", text, re.MULTILINE)
+    if not m_files:
+        return text, 0
+    prefix = text[:m_files.end()]
+    body = text[m_files.end():]
+    count = 0
+    out_lines: list[str] = []
+    for line in body.splitlines(keepends=True):
+        if line.startswith("## File: "):
+            out_lines.append(line)
+            continue
+        for level, rule, pat in _SECURITY_RULES:
+            tag = "[REDACTED_SECRET]" if level == "RISK" else f"[REDACTED_{rule.upper().replace(' ', '_')}]"
+            line, n = pat.subn(tag, line)
+            count += n
+        out_lines.append(line)
+    return prefix + "".join(out_lines), count
+
+
+def _scan_repomix_parts(parts: list[Path]) -> dict:
+    """Scan generated Repomix .md parts and classify each as SAFE, TEST, REVIEW, or RISK."""
+    risk_parts: list[dict] = []
+    review_parts: list[dict] = []
+    test_parts: list[dict] = []
+    safe_parts: list[str] = []
+
+    for part in parts:
+        text = part.read_text(encoding="utf-8", errors="replace")
+        # Skip the embedded index header so we only scan actual file contents
+        m_files = re.search(r"^# Files(?: \(in this part\))?\s*$", text, re.MULTILINE)
+        scan_text = text[m_files.end():] if m_files else text
+
+        findings: list[dict] = []
+        current_file = "(unknown)"
+        for line_no, line in enumerate(scan_text.splitlines(), 1):
+            if line.startswith("## File: "):
+                current_file = line[9:].strip()
+                if _SENSITIVE_FILENAMES.search(current_file.replace("\\", "/")):
+                    findings.append({
+                        "level": "RISK",
+                        "rule": "Sensitive filename",
+                        "file": current_file,
+                        "line": line_no,
+                        "sample": current_file,
+                        "is_test": _is_test_file(current_file),
+                    })
+                continue
+            in_test = _is_test_file(current_file)
+            for level, rule, pat in _SECURITY_RULES:
+                eff_level = "TEST" if (level == "REVIEW" and in_test) else level
+                for m in pat.finditer(line):
+                    findings.append({
+                        "level": eff_level,
+                        "rule": rule,
+                        "file": current_file,
+                        "line": line_no,
+                        "sample": _redact_match(m.group(0)),
+                        "is_test": in_test,
+                    })
+                    if len(findings) >= 25:
+                        break
+                if len(findings) >= 25:
+                    break
+            if len(findings) >= 25:
+                break
+
+        if any(f["level"] == "RISK" for f in findings):
+            risk_parts.append({"name": part.name, "findings": findings})
+        elif any(f["level"] == "REVIEW" for f in findings):
+            review_parts.append({"name": part.name, "findings": findings})
+        elif findings:
+            test_parts.append({"name": part.name, "findings": findings})
+        else:
+            safe_parts.append(part.name)
+
+    return {"risk": risk_parts, "review": review_parts, "test": test_parts, "safe": safe_parts}
+
+
+def _write_security_report(report_path: Path, project_name: str, scan: dict, redacted_count: int = 0) -> None:
+    lines = [
+        f"# Security Scan Report — {project_name}",
+        "",
+        f"- **RISK (scan/redact before uploading):** {len(scan['risk'])} file(s)",
+        f"- **REVIEW (non-test local paths / emails / LAN IPs):** {len(scan['review'])} file(s)",
+        f"- **TEST (test/fixture-only local paths / emails / LAN IPs):** {len(scan['test'])} file(s)",
+        f"- **SAFE (no findings):** {len(scan['safe'])} file(s)",
+    ]
+    if redacted_count:
+        lines.append(f"- **Auto-redacted:** {redacted_count} match(es) replaced with `[REDACTED_*]`")
+    lines.append("")
+    if scan["risk"]:
+        lines.append("## RISK Files (Moved to `_QUARANTINE/` — Do Not Upload Without Reviewing)")
+        for item in scan["risk"]:
+            lines.append(f"\n### `{item['name']}`")
+            for f in item["findings"]:
+                test_tag = " (test file)" if f.get("is_test") else ""
+                lines.append(f"- **[{f['level']}] {f['rule']}** in `{f['file']}`{test_tag} (part line {f['line']}): `{f['sample']}`")
+        lines.append("")
+    if scan["review"]:
+        lines.append("## REVIEW Files (Moved to `_QUARANTINE/` — Suspicious / Local Info)")
+        for item in scan["review"]:
+            lines.append(f"\n### `{item['name']}`")
+            for f in item["findings"]:
+                lines.append(f"- **[{f['level']}] {f['rule']}** in `{f['file']}` (part line {f['line']}): `{f['sample']}`")
+        lines.append("")
+    if scan["test"]:
+        lines.append("## TEST Findings (Test / Fixture Files Only)")
+        for item in scan["test"]:
+            lines.append(f"\n### `{item['name']}`")
+            for f in item["findings"]:
+                lines.append(f"- **[TEST] {f['rule']}** in `{f['file']}` (part line {f['line']}): `{f['sample']}`")
+        lines.append("")
+    lines.append("## SAFE Files (Ready to Upload)")
+    if scan["safe"]:
+        for name in scan["safe"]:
+            lines.append(f"- `{name}`")
+    else:
+        lines.append("- *(none)*")
+    report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def pack_project(reg: dict, name: str, compress: bool = False, split: bool = False, redact: bool = False,
+                 run=subprocess.run, desktop_dir: Path | None = None) -> dict:
+    """Pack a project with Repomix into Desktop\\Repomix\\<name>.md (or feature-grouped ~500KB parts), copy to clipboard, and create a shortcut."""
+    try:
+        folder = _folder(reg, name)
+        cmd = _repomix_cmd()
+    except LaunchError as e:
+        return {"ok": False, "why": str(e)}
+
+    desktop = desktop_dir or (Path.home() / "Desktop")
+    out_dir = desktop / "Repomix"
+    stem = f"{name}-compressed" if compress else name
+    tmp_full: Path | None = None
+    if split:
+        target_dir = out_dir / f"{stem}-parts"
+        quarantine_dir = target_dir / "_QUARANTINE"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for old in target_dir.glob("*.md"):
+            old.unlink(missing_ok=True)
+        if quarantine_dir.is_dir():
+            for old in quarantine_dir.glob("*.md"):
+                old.unlink(missing_ok=True)
+        with tempfile.NamedTemporaryFile("w", suffix=".md", encoding="utf-8", delete=False) as tf_md:
+            tmp_full = Path(tf_md.name)
+        out_file = tmp_full
+        shortcut_path = desktop / f"{name} Parts{' (Compressed)' if compress else ''}.lnk"
+    else:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_file = out_dir / f"{stem}.md"
+        shortcut_path = desktop / (f"Copy {name} Context (Compressed).lnk" if compress else f"Copy {name} Context.lnk")
+
+    custom_patterns = list(_REPOMIX_IGNORE)
+    proj_cfg_path = folder / "repomix.config.json"
+    if proj_cfg_path.is_file():
+        try:
+            proj_cfg = json.loads(proj_cfg_path.read_text(encoding="utf-8"))
+            extra = (proj_cfg.get("ignore") or {}).get("customPatterns") or []
+            for pat in extra:
+                if pat not in custom_patterns:
+                    custom_patterns.append(pat)
+        except (OSError, ValueError):
+            pass
+
+    cfg = {
+        "output": {
+            "filePath": str(out_file),
+            "style": "markdown",
+            "removeComments": False,
+            "showLineNumbers": True,
+        },
+        "security": {"enableSecurityCheck": True},
+        "ignore": {
+            "useGitignore": True,
+            "useDefaultPatterns": True,
+            "customPatterns": custom_patterns,
+        },
+    }
+    cli_flags = ["--compress"] if compress else []
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile("w", suffix=".json", encoding="utf-8", delete=False) as tf:
+            json.dump(cfg, tf)
+            tmp_path = Path(tf.name)
+        proc = run([*cmd, "--config", str(tmp_path), *cli_flags, str(folder)],
+                   cwd=str(folder), capture_output=True, text=True, encoding="utf-8", errors="replace",
+                   creationflags=NO_WINDOW, timeout=120)
+    except (subprocess.SubprocessError, OSError) as e:
+        if tmp_full is not None:
+            tmp_full.unlink(missing_ok=True)
+        return {"ok": False, "why": f"repomix failed: {e}"}
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+    if getattr(proc, "returncode", 1) != 0 or not out_file.exists():
+        err = (getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or f"repomix exited {getattr(proc, 'returncode', 1)}").strip()
+        err = re.sub(r"\x1b\[[0-9;]*m", "", err)
+        if tmp_full is not None:
+            tmp_full.unlink(missing_ok=True)
+        return {"ok": False, "why": err[:240]}
+
+    text = out_file.read_text(encoding="utf-8", errors="replace")
+    if tmp_full is not None:
+        tmp_full.unlink(missing_ok=True)
+
+    if split:
+        split_parts = _split_repomix_markdown(text, name)
+        parts: list[Path] = []
+        for fname, content in split_parts:
+            p = target_dir / fname
+            p.write_text(content, encoding="utf-8")
+            parts.append(p)
+        scan = _scan_repomix_parts(parts)
+        redacted_total = 0
+        if redact:
+            for p in parts:
+                orig = p.read_text(encoding="utf-8", errors="replace")
+                cleaned, n = _redact_markdown_content(orig)
+                if n:
+                    p.write_text(cleaned, encoding="utf-8")
+                    redacted_total += n
+        quarantined_names = {x["name"] for x in scan["risk"]} | {x["name"] for x in scan["review"]}
+        final_parts: list[Path] = []
+        quarantined_files: list[Path] = []
+        if quarantined_names:
+            quarantine_dir.mkdir(parents=True, exist_ok=True)
+        for p in parts:
+            if p.name in quarantined_names:
+                dest = quarantine_dir / p.name
+                p.replace(dest)
+                quarantined_files.append(dest)
+                final_parts.append(dest)
+            else:
+                final_parts.append(p)
+        safe_candidates = [p for p in final_parts if p.parent == target_dir]
+        first = safe_candidates[0] if safe_candidates else final_parts[0]
+        report_path = target_dir / "00-SECURITY-REPORT.md"
+        _write_security_report(report_path, name, scan, redacted_count=redacted_total)
+        total_kb = sum(p.stat().st_size for p in final_parts) / 1024
+        total_chars = sum(len(p.read_text(encoding="utf-8", errors="replace")) for p in final_parts)
+        approx_tokens = max(1, (total_chars + 3) // 4) if total_chars else 0
+        try:
+            _copy_file_to_clipboard(first, run=run)
+            _create_open_shortcut(shortcut_path, target_dir, f"Open {name} Repomix parts folder", run=run)
+        except (subprocess.SubprocessError, OSError) as e:
+            return {"ok": False, "why": f"packed {len(final_parts)} parts, but clipboard/shortcut failed: {e}"}
+        tag = " (compressed)" if compress else ""
+        sec_summary = f"{len(scan['safe'])} safe, {len(scan['test'])} test, {len(quarantined_files)} quarantined"
+        if redact:
+            sec_summary += f" · redacted {redacted_total}"
+        return {
+            "ok": True,
+            "why": f"Packed {len(final_parts)} part(s){tag} ({total_kb:.1f} KB, ~{approx_tokens:,} tokens) · Security: {sec_summary}",
+            "files": [str(p) for p in final_parts],
+            "quarantined": [str(p) for p in quarantined_files],
+            "report": str(report_path),
+            "security": {
+                "safe": scan["safe"],
+                "test": [x["name"] for x in scan["test"]],
+                "review": [x["name"] for x in scan["review"]],
+                "risk": [x["name"] for x in scan["risk"]],
+                "redacted": redacted_total,
+            },
+            "shortcut": str(shortcut_path),
+            "chars": total_chars,
+            "tokens": approx_tokens,
+        }
+    redacted_total = 0
+    if redact:
+        text, redacted_total = _redact_markdown_content(text)
+        out_file.write_text(text, encoding="utf-8")
+    try:
+        _copy_file_to_clipboard(out_file, run=run)
+        _create_copy_shortcut(shortcut_path, out_file, f"Copy {name} Repomix Markdown to clipboard", run=run)
+    except (subprocess.SubprocessError, OSError) as e:
+        return {"ok": False, "why": f"packed {out_file.name}, but clipboard/shortcut failed: {e}"}
+
+    size_kb = out_file.stat().st_size / 1024
+    approx_tokens = max(1, (len(text) + 3) // 4) if text else 0
+    redact_note = f", redacted {redacted_total}" if redact else ""
+    return {
+        "ok": True,
+        "why": f"Packed {out_file.name}{' (compressed)' if compress else ''} ({size_kb:.1f} KB, ~{approx_tokens:,} tokens{redact_note}) & copied to clipboard",
+        "file": str(out_file),
+        "shortcut": str(shortcut_path),
+        "chars": len(text),
+        "tokens": approx_tokens,
+        "redacted": redacted_total,
+    }
 
 
 # ---------------------------------------------------------------- media services

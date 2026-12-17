@@ -40,7 +40,6 @@ projects:
     stop: {cmd: ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'D:\Workspace\sol-cs2\run.ps1', '-Stop']}
     port: 5010
     url: 'http://127.0.0.1:5010/'
-    autostart: true
   sol-control-hud:
     self: true                     # this app: no Start / Stop
     url: 'http://127.0.0.1:7900/'
@@ -122,7 +121,30 @@ projects:
   speedman: {media: speedman}
   voice-savior: {media: voice-savior}
   lossless-cut: {media: lossless-cut}
+  Google TV ONN Root and dev:
+    title: Google TV onn. Root & Dev
+    description: 2023 onn. FHD Stick (XNA / 100133520) offline bootloader unlock, Magisk root, Pi-hole lockdown & custom voice control.
 
+
+  'Archive audit':
+    title: 'archive_audit (v0.8.1)'
+    description: 'Zero-execution static malware auditor written in Rust for multi-gigabyte game archives, extracted folders, standalone binaries, and leaked C/C++ source code repositories.'
+
+  'SOL Project Importer':
+    title: 'sol-project-importer'
+    description: 'Security-first project importer for D:\Workspace gated by archive_audit'
+
+  portal-2:
+    title: 'portal-2'
+    description: '<img width="791" height="253" alt="splash" src="https://github.com/user-attachments/assets/33e4060b-9795-43ff-a31e-c2834a750371" /'
+  audio-switch:
+    path: 'C:\Users\cohen\Documents\antigravity\Two monitor audio\audio-switch'
+    title: Audio Switch
+    description: Zero-driver Windows 11 audio switcher and dual-monitor WASAPI loopback mirror built on wasapi-router-go.
+
+  asciinema-cast-web-player:
+    title: 'asciinema-cast-web-player'
+    description: 'Imported project in asciinema-cast-web-player.'
 
 # Media services. `runs_in: wsl` ones sit behind systemd socket activation: a request *starts* them, so the card never
 # sends one unless the service is already running (checked inside WSL in the same call, see media_apis.py).

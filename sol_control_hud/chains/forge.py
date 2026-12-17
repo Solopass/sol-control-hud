@@ -54,12 +54,12 @@ def extract_note(text: str) -> str:
     """The note from a model reply (drops thinking leftovers, fences and chatter around it)."""
     t = text.strip()
     fence = re.search(r"```(?:markdown|md)?\s*\n(.*?)```", t, re.S)
-    if fence and "---" in fence.group(1):
+    if fence and re.search(r"(?m)^---\s*\n", fence.group(1)):
         t = fence.group(1).strip()
-    start = t.find("---")
-    if start == -1:
+    m = re.search(r"(?m)^---\s*\n", t)
+    if not m:
         raise ForgeError("the draft has no properties block (---)")
-    return t[start:].strip() + "\n"
+    return t[m.start():].strip() + "\n"
 
 
 def make_safe(note: str) -> str:

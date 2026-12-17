@@ -26,6 +26,7 @@ import math
 import os
 import re
 import sqlite3
+import threading
 import time
 from array import array
 from collections import Counter
@@ -377,14 +378,17 @@ TOOLS = {"index_refresh": index_refresh}
 _STOP = set("a an the of in on at to for and or is are was were be do does did how where what which who why when with from by "
             "it its this that i me my we our you your can could should would about into as if then than not no".split())
 _cache: dict = {}
+_cache_lock = threading.Lock()
 
 
 def _load(db: Path) -> dict:
+    global _cache
     key = (str(db), db.stat().st_mtime_ns, (db.with_name(db.name + "-wal").stat().st_mtime_ns
                                             if db.with_name(db.name + "-wal").exists() else 0))
-    if _cache.get("key") == key:
-        return _cache
-    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=60)
+    with _cache_lock:
+        if _cache.get("key") == key:
+            return _cache
+    con = sqlite3.connect(f"{Path(db).resolve().as_uri()}?mode=ro", uri=True, timeout=60)
     try:
         ids, vecs = [], []
         for cid, blob in con.execute("SELECT id, vec FROM chunks ORDER BY id"):
@@ -400,9 +404,10 @@ def _load(db: Path) -> dict:
         matrix = np.frombuffer(b"".join(vecs[i] for i in good), dtype=np.float32).reshape(len(ids), dim)
     else:
         matrix = [array("f", vecs[i]) for i in good]
-    _cache.clear()
-    _cache.update(key=key, ids=ids, matrix=matrix, paths=paths, dim=dim)
-    return _cache
+    fresh = {"key": key, "ids": ids, "matrix": matrix, "paths": paths, "dim": dim}
+    with _cache_lock:
+        _cache = fresh
+        return _cache
 
 
 def _terms(query: str) -> list[str]:
@@ -472,7 +477,7 @@ def search(query: str, project: str | None = None, k: int = 8, db: Path | str | 
             if project:
                 scores = [s if _in_project(paths[c], project) else -9.0 for s, c in zip(scores, ids)]
 
-    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=60)
+    con = sqlite3.connect(f"{Path(db).resolve().as_uri()}?mode=ro", uri=True, timeout=60)
     try:
         terms = _terms(query)
         kw = _keyword_scores(con, terms)

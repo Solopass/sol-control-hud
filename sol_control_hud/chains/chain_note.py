@@ -60,7 +60,7 @@ VAULT = Path(os.environ.get("SOL_VAULT", r"D:\OBVLT"))
 RESULTS_DIR_NAME = "Results"
 DEFAULT_MODEL = "sol-fast"
 DEFAULT_MAX_TOKENS = 4000   # desk lane: a chat of yours waits at most ~30 s behind a chain step (plan pre-flight change 1)
-DEFAULT_LONG_MODEL = "sol-long"
+DEFAULT_LONG_MODEL = "sol-smart"
 CHUNK_TOKENS = 20000
 PAUSED = "paused"  # schedule and watch are ignored while a chain is paused (examples ship paused)
 STATUS = {"succeeded": "done", "needs_user": "needs-you", "failed": "failed", "waiting": "waiting",
@@ -69,12 +69,12 @@ BUILTINS = {"today": "_today", "week": "_week", "now": "_now", "new file": "_new
             "new file text": "_new_file_text"}
 # lanes (plan phase 3): which models a chain needs decides when it may run
 FAST_MODELS = {"sol-fast", "sol-vision", "sol-desk"}          # the model you use anyway: runs any time (politely)
-DESK_MODELS = FAST_MODELS | {"sol-smart", "sol-long"}          # served in Desk, but swapping them in waits until you're idle
+DESK_MODELS = FAST_MODELS | {"sol-smart", "sol-long", "sol-uncensored", "sol-vision-pro"}          # served in Desk, but swapping them in waits until you're idle
 
 _FRONT = re.compile(r"\A\ufeff?---\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.S)
 _HEADING = re.compile(r"^##\s+(.+?)\s*#*\s*$")
 _FENCE = re.compile(r"^\s*(```|~~~)")
-_SETTING = re.compile(r"^(model|reasoning|check|schema|max tokens|retries|system|long model|temperature|hide|critic|tool|file|path|batch_size|max_items|offset|state_file|filter_music|auto_advance|auto_save|items|urls)\s*:\s*(.+?)\s*$", re.I)
+_SETTING = re.compile(r"^(model|reasoning|check|schema|max tokens|retries|system|long model|temperature|compact_after|compact after|compact|hide|critic|tool|file|path|batch_size|max_items|offset|state_file|filter_music|auto_advance|auto_save|items|urls)\s*:\s*(.+?)\s*$", re.I)
 _FOR_FILES = re.compile(r"^for each file in (.+?) matching (.+?)(?: changed in the last (\d+) days?)?\s*:\s*$", re.I)
 _FOR_LINES = re.compile(r"^for each ([a-z_]\w*) (?:in|of) (.+?)\s*:\s*$", re.I)
 _GATHER = re.compile(r"^gather\s*:\s*(.+?)\s*$", re.I)
@@ -605,7 +605,7 @@ def set_note_props(path: Path, props: dict, remove: tuple = ()) -> None:
     for key, value in props.items():
         line = f"{key}: {value}"
         pat = re.compile(rf"^{re.escape(key)}:[^\r\n]*", re.M)  # no `$`: a CRLF line has \r before the \n
-        front = pat.sub(line, front, count=1) if pat.search(front) else front + nl + line
+        front = pat.sub(lambda _m: line, front, count=1) if pat.search(front) else front + nl + line
     for key in remove:                                        # the line and the line break before it
         front = re.sub(rf"(?:\r?\n)?^{re.escape(key)}:[^\r\n]*", "", front, count=1, flags=re.M)
     new = text[:m.start(1)] + front + text[m.end(1):]

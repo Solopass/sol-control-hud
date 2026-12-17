@@ -69,8 +69,9 @@ def restart_chain_runner(find=chain_runners, start=start_chain_runner, wait_s: f
 
 def do_action(self, action: str, target: str = "", body: dict | None = None) -> dict:
     """The dashboard's buttons. Machine changes go through the same safe paths as the ticker and the Away panel."""
+    import os
     import subprocess
-    llm = _hub.Path(r"D:\AI\Cache\llm")
+    llm = _hub.Path(os.environ.get("SOL_LLM_DIR", r"D:\AI\Cache\llm"))
     if action == "restart":
         from .paths import ROOT
         _hub.log("restart requested from dashboard: starting detached restart")
@@ -86,7 +87,11 @@ def do_action(self, action: str, target: str = "", body: dict | None = None) -> 
         threading.Thread(target=restart_chain_runner, name="restart-chains", daemon=True).start()
         return {"ok": True, "why": "Restarting the chain runner… (a running chain picks up where it stopped)"}
     if action == "stop_ai":
-        state = _hub.json.loads((llm / "state.json").read_text(encoding="utf-8")) if (llm / "state.json").exists() else {}
+        state_file = llm / "state.json"
+        try:
+            state = _hub.json.loads(state_file.read_text(encoding="utf-8-sig")) if state_file.exists() else {}
+        except (OSError, ValueError):
+            state = {}
         if state.get("mode") != "away":
             return {"ok": False, "why": "Away isn't running"}
         (llm / "away-stop.flag").write_text(_hub.time.strftime("%Y-%m-%dT%H:%M:%S"), encoding="utf-8")
@@ -152,7 +157,7 @@ def do_action(self, action: str, target: str = "", body: dict | None = None) -> 
         if action == "tailscale_open":
             res = network.tailscale_open()
         elif action == "tailscale_up":
-            res = network.tailscale_up(hours=float(body.get("hours") or 12.0))
+            res = network.tailscale_up(hours=float((body or {}).get("hours") or 12.0))
         else:
             res = network.tailscale_close()
         _hub.log(f"network: {action} -> {res.get('why')}")
@@ -203,7 +208,7 @@ def do_action(self, action: str, target: str = "", body: dict | None = None) -> 
             self.collectors["sol_pad"].value = None
         _hub.log(f"sol_pad: {action} -> {res.get('why')}")
         return res
-    if action in ("server_refresh", "server_wake", "server_sleep", "server_reboot", "server_poweroff", "server_ssh", "server_container", "server_cmd"):
+    if action in ("server_refresh", "server_wake", "server_sleep", "server_reboot", "server_poweroff", "server_ssh", "server_moonlight", "server_container", "server_cmd"):
         from .data.collectors import linux_servers
         b = body or {}
         sid = str(b.get("server") or target or "")
@@ -216,6 +221,8 @@ def do_action(self, action: str, target: str = "", body: dict | None = None) -> 
             res = linux_servers.power_server(sid, action.removeprefix("server_"))
         elif action == "server_ssh":
             res = linux_servers.open_ssh_terminal(sid)
+        elif action == "server_moonlight":
+            res = linux_servers.open_moonlight(sid)
         elif action == "server_container":
             res = linux_servers.control_container(sid, str(b.get("container") or ""), str(b.get("op") or ""))
         else:
@@ -224,6 +231,42 @@ def do_action(self, action: str, target: str = "", body: dict | None = None) -> 
             self.collectors["linux_servers"].at = 0
             self.collectors["linux_servers"].value = None
         _hub.log(f"linux_servers: {action} server={sid} -> {res.get('why')}")
+        return res
+    if action in ("torlink_send", "torlink_open"):
+        from . import torlink_bridge
+        b = body or {}
+        if action == "torlink_open":
+            res = torlink_bridge.open_torlink()
+        elif b.get("torrent_b64"):
+            res = torlink_bridge.send_torrent(str(b.get("filename") or "download.torrent"), str(b.get("torrent_b64") or ""))
+        else:
+            res = torlink_bridge.send_magnet(str(b.get("magnet") or target or ""))
+        _hub.log(f"torlink: {action} -> {res.get('why')}")
+        return res
+    if action in ("vt_check", "vt_upload", "vt_poll", "vt_quota"):
+        from . import vt_scanner
+        b = body or {}
+        if action == "vt_quota":
+            return {"ok": True, "quota": vt_scanner.quota_status()}
+        if action == "vt_check":
+            res = vt_scanner.check_target(
+                str(b.get("target") or target or ""),
+                sha256=str(b.get("sha256") or ""),
+                filename=str(b.get("filename") or ""),
+            )
+        elif action == "vt_upload":
+            res = vt_scanner.upload_payload(
+                filename=str(b.get("filename") or ""),
+                file_b64=str(b.get("file_b64") or ""),
+                target_path=str(b.get("target") or target or ""),
+            )
+        else:
+            res = vt_scanner.poll_analysis(
+                str(b.get("analysis_id") or ""),
+                sha256=str(b.get("sha256") or ""),
+                filename=str(b.get("filename") or ""),
+            )
+        _hub.log(f"virustotal: {action} -> {res.get('why')}")
         return res
     if action in ("ask", "ask_remove", "chain"):
         from . import control
@@ -276,16 +319,26 @@ def do_action(self, action: str, target: str = "", body: dict | None = None) -> 
         self._login = _hub.start_at_login(target == "on")
         _hub.log(f"start at login: {'on' if self._login else 'off'}")
         return {"ok": True, "why": f"start at login: {'on' if self._login else 'off'}", "start_at_login": self._login}
-    if action in ("ai_inbox_open", "ai_inbox_tick"):
+    if action in ("ai_inbox_open", "ai_inbox_tick", "ai_inbox_dismiss", "ai_inbox_clear_all", "ai_inbox_chain", "ai_inbox_add_task"):
         from .data.collectors import ai_inbox
         b = body or {}
         if action == "ai_inbox_open":
             return ai_inbox.open_note(target)
-        line = b.get("line")
-        r = ai_inbox.tick_task(str(b.get("text") or ""), line if isinstance(line, int) else -1)
+        if action == "ai_inbox_tick":
+            line = b.get("line")
+            r = ai_inbox.tick_task(str(b.get("text") or ""), line if isinstance(line, int) else -1)
+        elif action == "ai_inbox_dismiss":
+            mt = b.get("mtime")
+            r = ai_inbox.dismiss_section(str(b.get("section") or target), float(mt) if isinstance(mt, (int, float)) else None)
+        elif action == "ai_inbox_clear_all":
+            r = ai_inbox.clear_all()
+        elif action == "ai_inbox_chain":
+            r = ai_inbox.clear_chain(str(b.get("name") or target), run_now=bool(b.get("run_now")))
+        else:
+            r = ai_inbox.add_task(str(b.get("text") or target))
         if r.get("ok") and "ai_inbox" in self.collectors:
             self.collectors["ai_inbox"].at = 0.0           # next payload re-reads the file
-        _hub.log(f"ai inbox tick: {r.get('why')}")
+        _hub.log(f"{action}: {r.get('why')}")
         return r
     if action == "open_note":
         from .data.collectors import notes
@@ -390,7 +443,12 @@ def do_action(self, action: str, target: str = "", body: dict | None = None) -> 
     if action == "toggle_project_hook" and target:
         from .chains import project_chains
         wdir = project_chains.WORKSPACE_DIR
-        repo_path = wdir / target
+        try:
+            project_chains._validate_project_name(target)
+            repo_path = (wdir / target).resolve()
+            repo_path.relative_to(wdir.resolve())
+        except ValueError:
+            return {"ok": False, "why": f"Invalid project target: {target}"}
         enable = bool((body or {}).get("enable", True))
         if enable:
             r = project_chains.install_project_hook(repo_path)
@@ -519,8 +577,9 @@ def do_action(self, action: str, target: str = "", body: dict | None = None) -> 
             from .data.collectors import engines
             _hub.log(f"service control -> {svc} ({cmd})")
             try:
-                engines.llama_swap()  # queries / triggers health check
-                return {"ok": True, "service": svc, "status": "active"}
+                res = engines.llama_swap()  # queries / triggers health check
+                up = bool(res.get("up"))
+                return {"ok": up, "service": svc, "status": "active" if up else "down"}
             except Exception as e:
                 return {"ok": False, "why": str(e)}
         elif svc in ("watcher", "sol_watch"):

@@ -110,9 +110,9 @@ def list_available_chains(chains_dir: Path | None = None) -> list[dict]:
             chains.append({
                 "name": c.name,
                 "path": str(p),
-                "model": c.model or "sol-fast",
+                "model": c.meta.get("model") or "sol-fast",
                 "steps": len(c.steps),
-                "schedule": c.schedule,
+                "schedule": c.meta.get("schedule"),
             })
         except Exception:
             chains.append({
@@ -240,7 +240,8 @@ def _check_and_advance_locked(chains_dir: Path | None = None) -> dict:
         state.setdefault("results", {})[current] = current_status
 
     queue = state.get("queue") or []
-    if queue:
+    queued_ok = False
+    while queue:
         # Advance to next chain in the batch
         next_chain = queue.pop(0)
         state["queue"] = queue
@@ -250,9 +251,14 @@ def _check_and_advance_locked(chains_dir: Path | None = None) -> dict:
         next_path = cdir / f"{next_chain}.md"
         try:
             chain_note.set_chain_status(next_path, "queued", skip_wait="true")
+            queued_ok = True
+            break
         except Exception as e:
             print(f"[overnight] Could not queue next chain '{next_chain}': {e}")
-    else:
+            state.setdefault("results", {})[next_chain] = f"error: {e}"
+            state.setdefault("completed", []).append(next_chain)
+            save_overnight_state(state)
+    if not queued_ok:
         # Batch is finished!
         state["active"] = False
         state["current"] = None
@@ -374,15 +380,16 @@ def set_bedtime_config(
     sleep_when_done: bool | None = None,
 ) -> dict:
     """Updates bedtime auto-start preferences."""
-    state = get_overnight_state()
-    state["bedtime_autostart"] = bool(enabled)
-    if chains is not None:
-        state["selected_chains"] = list(chains)
-    if display_mode is not None:
-        state["display_mode"] = display_mode
-    if sleep_when_done is not None:
-        state["sleep_when_done"] = bool(sleep_when_done)
-    save_overnight_state(state)
+    with _OVERNIGHT_LOCK:
+        state = get_overnight_state()
+        state["bedtime_autostart"] = bool(enabled)
+        if chains is not None:
+            state["selected_chains"] = list(chains)
+        if display_mode is not None:
+            state["display_mode"] = display_mode
+        if sleep_when_done is not None:
+            state["sleep_when_done"] = bool(sleep_when_done)
+        save_overnight_state(state)
     return {
         "ok": True,
         "why": f"Bedtime auto-start {'armed' if enabled else 'disabled'}",

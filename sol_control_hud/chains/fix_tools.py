@@ -472,7 +472,16 @@ _COUNT = {"passed": r"(\d+) passed", "failed": r"(\d+) failed", "skipped": r"(\d
           "xfailed": r"(\d+) xfailed", "xpassed": r"(\d+) xpassed", "errors": r"(\d+) errors?"}
 
 
-def parse_summary(out: str) -> dict:
+def parse_summary(out: str, stack: str = "") -> dict:
+    if stack == "bun":
+        passed = int(m.group(1)) if (m := re.search(r"(\d+)\s+pass\b", out)) else 0
+        failed = int(m.group(1)) if (m := re.search(r"(\d+)\s+fail\b", out)) else 0
+        skipped = int(m.group(1)) if (m := re.search(r"(\d+)\s+skip\b", out)) else 0
+        return {
+            "passed": passed, "failed": failed, "skipped": skipped,
+            "deselected": 0, "xfailed": 0, "xpassed": 0, "errors": 0,
+            "has_summary": passed > 0, "probe": "ok",
+        }
     last = ""
     for ln in reversed(out.splitlines()):
         if re.search(r"\d+ (passed|failed|error)", ln) and re.search(r" in [\d.]+s", ln):
@@ -546,7 +555,7 @@ def run_tests(cfg: dict, entry: dict, abort, timeout: int = TEST_TIMEOUT) -> dic
     if why == "aborted":
         raise Aborted("test run stopped because you came back")
     out = "".join(chunks)
-    res = parse_summary(out)
+    res = parse_summary(out, stack=cfg.get("stack", ""))
     res.update(rc=proc.returncode, timeout=(why == "timeout"), feedback=trim_feedback(out))
     return res
 
@@ -647,7 +656,7 @@ def _attempt(repo_key: str, cfg: dict, task: str, propose, abort, note) -> dict:
             return {"status": "failed", "reason": "no-match", "detail": "the task names no tracked source file"}
         note(f"{repo_key}: baseline tests")
         base = run_tests(cfg, entry, abort)
-        if base["probe"] != "ok":
+        if cfg.get("stack") != "bun" and base["probe"] != "ok":
             return {"status": "needs-you", "reason": "import-escape",
                     "detail": f"tests would not import the worktree (probe {base['probe']})"}
         if not (base["rc"] == 0 and base["has_summary"]):
@@ -952,18 +961,20 @@ def abort_requested() -> bool:
     return (WORKTREES / ABORT_FLAG).exists()
 
 
-def router_propose(model: str):
-    from .router import RouterClient
+def router_propose(model: str, abort=None):
+    from .router import ModelUnavailable, RouterClient
+    from .workflow import Cancelled
     client = RouterClient()
+    stop_cb = abort or abort_requested
 
     def propose(messages: list[dict]) -> str:
         # take the GPU like the runner does for chain steps, and give up (an abort) if you come back while waiting
         from .gpulock import LockTimeout, gpu_lock
         try:
-            with gpu_lock("fix attempt", should_stop=abort_requested):
+            with gpu_lock("fix attempt", should_stop=stop_cb):
                 return client.chat(model, messages, schema=EDIT_SCHEMA, max_tokens=4096).content
-        except LockTimeout as e:
-            raise Aborted(str(e)) from e
+        except (LockTimeout, Cancelled, ModelUnavailable) as e:
+            raise Aborted(str(e) or type(e).__name__) from e
     return propose
 
 
@@ -974,10 +985,11 @@ def fix_attempts(args: dict, ctx=None, propose=None) -> dict:
     max_tasks = int(args.get("max_tasks") or 3)
     note = ctx.note if ctx is not None else (lambda m: None)
     clear_abort()
-    propose = propose or router_propose(model)
 
     def abort() -> bool:
         return abort_requested() or (ctx is not None and ctx.cancelled())
+
+    propose = propose or router_propose(model, abort=abort)
 
     try:
         tasks = [t for t in parse_queue(queue.read_text(encoding="utf-8")) if t["attempts"] < t["max"]]

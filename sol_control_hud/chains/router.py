@@ -22,7 +22,13 @@ ROUTER_URL = os.environ.get("SOL_ROUTER", "http://127.0.0.1:11440")
 LLM_DIR = Path(os.environ.get("SOL_LLM_DIR", r"D:\AI\Cache\llm"))
 STATE_FILE = Path(os.environ.get("SOL_LLM_STATE", str(LLM_DIR / "state.json")))
 ABORT_FLAG = LLM_DIR / "abort_inference.flag"
-DESK_FALLBACK = {"sol-specialist": "sol-smart", "sol-coder": "sol-smart", "sol-coder-next": "sol-smart"}
+DESK_FALLBACK = {
+    "sol-specialist": "sol-smart",
+    "sol-coder": "sol-smart",
+    "sol-coder-next": "sol-smart",
+    "sol-heavy": "sol-smart",
+    "sol-uncensored": "sol-smart",
+}
 REASONING = ("off", "on", "low", "medium", "high")
 ANSWER_ROOM = 2048        # a thinking model needs room to think before it answers
 PER_MESSAGE_TOKENS = 16   # chat template overhead per message
@@ -148,8 +154,13 @@ class RouterClient:
             body["stream_options"] = {"include_usage": True}
         if seed is not None:
             body["seed"] = seed
-        if temperature is not None:
-            body["temperature"] = temperature
+        cfg = self.registry.get(model) or {}
+        temp = temperature if temperature is not None else cfg.get("temperature")
+        if temp is not None:
+            body["temperature"] = temp
+        for k in ("top_p", "top_k"):
+            if cfg.get(k) is not None:
+                body[k] = cfg[k]
         effort = self.reasoning_effort(model, reasoning)
         if effort is not None:
             body["reasoning_effort"] = effort

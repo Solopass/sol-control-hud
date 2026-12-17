@@ -380,10 +380,11 @@ def send_wol(mac: str = POPOS_MAC, broadcast: str = POPOS_BROADCAST) -> None:
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         for target in ("255.255.255.255", broadcast):
-            try:
-                s.sendto(pkt, (target, 9))
-            except OSError:
-                pass
+            for port in (9, 7):
+                try:
+                    s.sendto(pkt, (target, port))
+                except OSError:
+                    pass
 
 
 def _launch_desktop_client(host: str) -> str:
@@ -417,6 +418,31 @@ def _wake_and_open(host: str, mac: str, port: int = 47989, wait_sec: float = 65.
         pass
 
 
+def _restart_sunshine_and_wait(host: str, port: int, wait_sec: float = 6.0) -> bool:
+    """Restart Sunshine over SSH when Pop!_OS is already awake, then wait for its port."""
+    try:
+        r = subprocess.run(
+            [
+                "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=2", "popos",
+                "systemctl --user restart app-dev.lizardbyte.app.Sunshine.service",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=6.0,
+            creationflags=0x08000000,
+        )
+        if r.returncode != 0:
+            return False
+    except Exception:
+        return False
+    deadline = time.monotonic() + wait_sec
+    while time.monotonic() < deadline:
+        if _tcp_up(host, port, timeout=0.35):
+            return True
+        time.sleep(0.5)
+    return False
+
+
 def open_popos_rdp(host: str = POPOS_HOST, mac: str = POPOS_MAC) -> dict:
     """Wake Pop!_OS via WoL if sleeping, auto-unlock LUKS if cold booting, then launch Moonlight."""
     port = 47989 if MOONLIGHT_EXE.exists() else 3389
@@ -424,6 +450,11 @@ def open_popos_rdp(host: str = POPOS_HOST, mac: str = POPOS_MAC) -> dict:
         if _tcp_up(host, port, timeout=0.35):
             client = _launch_desktop_client(host)
             return {"ok": True, "why": f"opened {client} -> {host}"}
+        if port == 47989 and _tcp_up(POPOS_IP, 22, timeout=0.3):
+            if _restart_sunshine_and_wait(host, port):
+                client = _launch_desktop_client(host)
+                return {"ok": True, "why": f"restarted Sunshine & opened {client} -> {host}"}
+            return {"ok": False, "why": f"{host} is awake (SSH up) but Sunshine ({port}) is not responding"}
         if _tcp_up(POPOS_IP, POPOS_DROPBEAR_PORT, timeout=0.25):
             unlock_popos_luks()
             threading.Thread(target=_wake_and_open, args=(host, mac, port), daemon=True).start()

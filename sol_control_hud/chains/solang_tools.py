@@ -685,7 +685,11 @@ def save_takeout_upload(content: str, filename: str = "watch-history.html") -> d
     r"""Saves uploaded Takeout file into D:\Output\Takeout and resets queue state offset."""
     target_dir = Path(r"D:\Output\Takeout")
     target_dir.mkdir(parents=True, exist_ok=True)
-    target_p = target_dir / filename
+    safe_name = Path(filename or "watch-history.html").name
+    if not safe_name or safe_name in (".", ".."):
+        raise ValueError(f"Invalid filename: {filename!r}")
+    target_p = (target_dir / safe_name).resolve()
+    target_p.relative_to(target_dir.resolve())
     target_p.write_text(content, encoding="utf-8")
 
     items = TakeoutParser.parse_file(target_p, filter_music=True)
@@ -946,8 +950,9 @@ def get_queue_status(state_file: Path | str | None = None) -> dict:
     state = StateManager.load(state_p)
     total_found = state.get("total_found", 0)
     offset = state.get("offset", 0)
-    percent = round((offset / total_found * 100), 1) if total_found > 0 else 0.0
     processed = state.get("processed", {})
+    done_count = min(offset, len(processed)) if offset > len(processed) else offset
+    percent = round((done_count / total_found * 100), 1) if total_found > 0 else 0.0
 
     ingested_count = sum(1 for v in processed.values() if v.get("status") == "ingested")
     clustered_count = sum(1 for v in processed.values() if v.get("status") == "clustered_alternate")

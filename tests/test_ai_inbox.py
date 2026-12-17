@@ -154,3 +154,31 @@ def test_page_never_chooses_a_path(tmp_path):
                        ("bughunt", "Bug hunt (result)"), ("chain:Broken", "Broken")):
         assert ai.open_note(good, opener=opened.append, **kw)["ok"] is True
         assert opened[-1].stem == name
+
+
+def test_dismiss_clear_all_chain_and_add_task(tmp_path, monkeypatch):
+    kw = _setup(tmp_path)
+    df = tmp_path / "inbox-dismissed.json"
+    monkeypatch.setattr("sol_control_hud.chains.chain_note.CHAINS_DIR", kw["chains_dir"])
+
+    # Dismissing a section hides it until a newer file arrives
+    assert ai.dismiss_section("digest", dismissed_file=df, **kw)["ok"] is True
+    c1 = ai.collect(**kw, dismissed_file=df)
+    assert "digest" not in c1 and "briefing" in c1
+
+    # clear_all hides remaining read-only sections, keeps tasks & needs
+    res = ai.clear_all(dismissed_file=df, **kw)
+    assert res["ok"] is True
+    c2 = ai.collect(**kw, dismissed_file=df)
+    assert "digest" not in c2 and "briefing" not in c2 and "bughunt" not in c2
+    assert "tasks" in c2 and "needs" in c2
+
+    # clear_chain resets needs-you -> ready (removes from needs)
+    assert ai.clear_chain("Broken", run_now=False, chains_dir=kw["chains_dir"])["ok"] is True
+    c3 = ai.collect(**kw, dismissed_file=df)
+    assert "needs" not in c3
+
+    # add_task appends a new open task
+    assert ai.add_task("check new inbox", tasks=kw["tasks"])["ok"] is True
+    c4 = ai.collect(**kw, dismissed_file=df)
+    assert any(t["text"] == "check new inbox" for t in c4["tasks"]["open"])

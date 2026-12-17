@@ -13,6 +13,22 @@ REVIEWS_DIR = Path(os.environ.get("SOL_REVIEWS", r"D:\OBVLT\1Notebook\Reviews"))
 WORKSPACE_DIR = Path(os.environ.get("SOL_WORKSPACE", r"D:\Workspace"))
 
 
+_CB_LINE = re.compile(r"^([ \t]*(?:[-*]|\d+\.)[ \t]+)\[([ xX])\][ \t]*(.*?)$")
+_SEV_LINE = re.compile(r"^([ \t]*(?:[-*]|\d+\.)[ \t]+)(\*\*\[?(high|medium|low|critical)\]?\*\*.*)$", re.I)
+_FILE_LINE = re.compile(r"^([ \t]*\d+\.[ \t]+)(\*\*File:.*?\*\*.*)$")
+
+
+def _classify_review_line(line: str) -> tuple[str, str, str, bool] | None:
+    """Classify a single review-note finding line as (kind, prefix, body, resolved)."""
+    if m := _CB_LINE.match(line):
+        return ("checkbox", m.group(1), m.group(3).strip(), m.group(2).lower() == "x")
+    if m := _SEV_LINE.match(line):
+        return ("bullet_sev", m.group(1), m.group(2).strip(), False)
+    if m := _FILE_LINE.match(line):
+        return ("numbered_file", m.group(1), m.group(2).strip(), False)
+    return None
+
+
 def parse_review_tasks(file_path: Path) -> dict:
     """Parses actionable findings / task checkboxes in a review note."""
     try:
@@ -30,17 +46,14 @@ def parse_review_tasks(file_path: Path) -> dict:
 
     items = []
     lines = scope_text.splitlines()
-    i = 0
-    while i < len(lines):
-        line = lines[i]
-
-        # Checkbox line: - [ ] or - [x] or * [ ] or 1. [ ]
-        cb_m = re.match(r"^[ \t]*(?:[-*]|\d+\.)[ \t]+\[([ xX])\][ \t]*(.*?)$", line)
-        if cb_m:
-            resolved = cb_m.group(1).lower() == "x"
-            task_text = cb_m.group(2).strip()
-            sev_match = re.search(r"\*\*\[(high|medium|low|critical)\]\*\*", task_text, re.IGNORECASE)
-            severity = sev_match.group(1).lower() if sev_match else None
+    for i, line in enumerate(lines):
+        classified = _classify_review_line(line)
+        if not classified:
+            continue
+        kind, _prefix, task_text, resolved = classified
+        sev_match = re.search(r"\*\*\[(high|medium|low|critical)\]\*\*", task_text, re.IGNORECASE)
+        severity = sev_match.group(1).lower() if sev_match else ("high" if kind == "numbered_file" else None)
+        if kind in ("checkbox", "numbered_file"):
             ctx = []
             j = i + 1
             while j < len(lines) and re.match(r"^[ \t]+(?:[-*]|\*)[ \t]+", lines[j]):
@@ -51,52 +64,10 @@ def parse_review_tasks(file_path: Path) -> dict:
                 j += 1
             if ctx:
                 task_text += " · " + " ".join(ctx)
-            items.append({
-                "text": task_text,
-                "resolved": resolved,
-                "severity": severity,
-                "checkbox": True,
-            })
-            i += 1
-            continue
-
-        # Bullet severity: - **[high]** or * **[high]** or 1. **[high]**
-        sev_m = re.match(r"^[ \t]*(?:[-*]|\d+\.)[ \t]+(\*\*\[?(high|medium|low|critical)\]?\*\*.*?)$", line, re.I)
-        if sev_m:
-            task_text = sev_m.group(1).strip()
-            sev_match = re.search(r"\*\*\[(high|medium|low|critical)\]\*\*", task_text, re.IGNORECASE)
-            severity = sev_match.group(1).lower() if sev_match else None
-            items.append({
-                "text": task_text,
-                "resolved": False,
-                "severity": severity,
-            })
-            i += 1
-            continue
-
-        # Numbered File item: 1.  **File: `...`**
-        file_m = re.match(r"^[ \t]*\d+\.[ \t]+(\*\*File:.*?\*\*)$", line)
-        if file_m:
-            task_text = file_m.group(1).strip()
-            ctx = []
-            j = i + 1
-            while j < len(lines) and re.match(r"^[ \t]+(?:[-*]|\*)[ \t]+", lines[j]):
-                sub = re.sub(r"^[ \t]+(?:[-*]|\*)[ \t]+", "", lines[j]).strip()
-                if sub.lower().startswith("**problem:**") or sub.lower().startswith("problem:"):
-                    clean_p = re.sub(r"^\*\*Problem:\*\*[ \t]*", "", sub, flags=re.I)
-                    ctx.append(clean_p)
-                j += 1
-            if ctx:
-                task_text += " · " + " ".join(ctx)
-            items.append({
-                "text": task_text,
-                "resolved": False,
-                "severity": "high",
-            })
-            i += 1
-            continue
-
-        i += 1
+        item = {"text": task_text, "resolved": resolved, "severity": severity}
+        if kind == "checkbox":
+            item["checkbox"] = True
+        items.append(item)
 
     open_count = sum(1 for it in items if not it["resolved"])
     resolved_count = sum(1 for it in items if it["resolved"])
@@ -157,10 +128,6 @@ def toggle_review_task(file_path: Path, item_index: int, resolved: bool) -> dict
     has_real_issues_scope = bool(sec_match and any(marker in sec_match.group(1) for marker in ("**[", "**File:", "- [", "* [", "1.")))
     in_real_issues = False
 
-    cb_pattern = re.compile(r"^([ \t]*(?:[-*]|\d+\.)[ \t]+)(\[[ xX]\][ \t]*)(.*)$")
-    bullet_pattern = re.compile(r"^([ \t]*(?:[-*]|\d+\.)[ \t]+)(\*\*\[?(?:high|medium|low|critical)\]?\*\*.*)$", re.IGNORECASE)
-    file_pattern = re.compile(r"^([ \t]*\d+\.[ \t]+)(\*\*File:.*?\*\*)$")
-
     for line in lines:
         if line.startswith("## Real issues"):
             in_real_issues = True
@@ -171,30 +138,11 @@ def toggle_review_task(file_path: Path, item_index: int, resolved: bool) -> dict
             new_lines.append(line)
             continue
 
-        m = cb_pattern.match(line)
-        if m:
+        classified = _classify_review_line(line)
+        if classified:
+            _kind, prefix, body, _resolved = classified
             if checkbox_idx == item_index:
-                new_lines.append(f"{m.group(1)}{mark}{m.group(3)}")
-                found = True
-            else:
-                new_lines.append(line)
-            checkbox_idx += 1
-            continue
-
-        bf = bullet_pattern.match(line)
-        if bf:
-            if checkbox_idx == item_index:
-                new_lines.append(f"{bf.group(1)}{mark}{bf.group(2).lstrip()}")
-                found = True
-            else:
-                new_lines.append(line)
-            checkbox_idx += 1
-            continue
-
-        fm = file_pattern.match(line)
-        if fm:
-            if checkbox_idx == item_index:
-                new_lines.append(f"{fm.group(1)}{mark}{fm.group(2).lstrip()}")
+                new_lines.append(f"{prefix}{mark}{body.lstrip()}")
                 found = True
             else:
                 new_lines.append(line)
@@ -273,18 +221,28 @@ def detect_globs_for_project(project_folder: Path) -> str:
     return "*.py,*.js,*.ts,*.go"
 
 
+def _validate_project_name(name: str) -> str:
+    clean = (name or "").strip()
+    if not clean or "/" in clean or "\\" in clean or ".." in clean or Path(clean).name != clean:
+        raise ValueError(f"invalid project name: {name!r}")
+    return clean
+
+
 def ensure_bug_hunt_chain(name: str, chains_dir: Path | None = None, workspace: Path | None = None) -> Path:
     """Returns an existing chain note for the project, or generates a tailored one."""
+    name = _validate_project_name(name)
     existing = find_chain_for_project(name, chains_dir=chains_dir)
     if existing:
         return existing
 
     cdir = chains_dir or CHAINS_DIR
     wdir = workspace or WORKSPACE_DIR
-    proj_folder = wdir / name
+    proj_folder = (wdir / name).resolve()
+    proj_folder.relative_to(wdir.resolve())
 
     globs = detect_globs_for_project(proj_folder)
-    note_path = cdir / f"Bug hunt {name}.md"
+    note_path = (cdir / f"Bug hunt {name}.md").resolve()
+    note_path.relative_to(cdir.resolve())
 
     content = f"""---
 type: chain
@@ -329,8 +287,8 @@ If nothing real is left, reply exactly: No real issues.
 
 def queue_bug_hunt(name: str, chains_dir: Path | None = None, workspace: Path | None = None) -> dict:
     """Queues a bug hunt chain for the project and requests immediate start (skip_wait: true)."""
-    note = ensure_bug_hunt_chain(name, chains_dir=chains_dir, workspace=workspace)
     try:
+        note = ensure_bug_hunt_chain(name, chains_dir=chains_dir, workspace=workspace)
         chain_note.set_chain_status(note, "queued", skip_wait="true")
         return {
             "ok": True,
@@ -392,6 +350,7 @@ REPO_NAME=$(basename -s .git "$(git rev-parse --show-toplevel 2>/dev/null)")
 if [ -n "$REPO_NAME" ]; then
   (curl -s -m 2 -X POST "http://127.0.0.1:7900/api/action" \\
     -H "Content-Type: application/json" \\
+    -H "X-SOL-Control: 1" \\
     -d "{\\"action\\":\\"git_post_commit\\",\\"target\\":\\"$REPO_NAME\\"}" >/dev/null 2>&1 &) &
 fi
 exit 0
@@ -425,7 +384,17 @@ def install_project_hook(repo_path: Path) -> dict:
         except OSError:
             content = ""
         if HOOK_MARKER in content:
-            return {"ok": True, "installed": True, "why": f"Auto-hunt hook already active for {repo_path.name}"}
+            if "X-SOL-Control" in content:
+                return {"ok": True, "installed": True, "why": f"Auto-hunt hook already active for {repo_path.name}"}
+            updated = content.replace(
+                '-H "Content-Type: application/json"',
+                '-H "Content-Type: application/json" \\\n    -H "X-SOL-Control: 1"',
+            )
+            try:
+                hook_file.write_text(updated, encoding="utf-8")
+            except OSError as e:
+                return {"ok": False, "why": f"Could not update hook file: {e}"}
+            return {"ok": True, "installed": True, "why": f"Auto-hunt hook updated for {repo_path.name}"}
         new_content = content.rstrip() + "\n\n" + HOOK_SCRIPT.strip() + "\n"
     else:
         new_content = HOOK_SCRIPT

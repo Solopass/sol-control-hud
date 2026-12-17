@@ -25,6 +25,7 @@ import json
 import os
 import random
 import socket
+import ssl
 import struct
 import threading
 import time
@@ -135,17 +136,29 @@ def is_blocked_answer(rcode: int, answers: list[str]) -> bool:
 
 
 # ---------------------------------------------------------------------------------------------------- Pi-hole status
+_PIHOLE_SSL_CTX = ssl._create_unverified_context()
+
+
 def pihole_info(host: str, timeout: float = 2.0) -> tuple[bool | None, float | None]:
     """Pi-hole v6's public login-info endpoint: (dns service running, ms). (None, None) = no answer at all."""
-    t0 = time.perf_counter()
-    try:
-        with urllib.request.urlopen(f"http://{host}/api/info/login", timeout=timeout) as r:
-            data = json.loads(r.read(2048) or b"{}")
-        if not isinstance(data, dict):
-            return None, None
-        return bool(data.get("dns")), (time.perf_counter() - t0) * 1000
-    except Exception:          # any failure to get a sane answer (HTTPException, bad JSON...) = no answer
-        return None, None
+    attempts = (
+        (f"http://{host}/api/info/login", min(timeout, 0.5), None),
+        (f"https://{host}/api/info/login", timeout, _PIHOLE_SSL_CTX),
+    )
+    for url, attempt_timeout, ctx in attempts:
+        t0 = time.perf_counter()
+        try:
+            kwargs: dict = {"timeout": attempt_timeout}
+            if ctx is not None:
+                kwargs["context"] = ctx
+            with urllib.request.urlopen(url, **kwargs) as r:
+                data = json.loads(r.read(2048) or b"{}")
+            if not isinstance(data, dict):
+                return None, None
+            return bool(data.get("dns")), (time.perf_counter() - t0) * 1000
+        except Exception:          # any failure to get a sane answer (HTTPException, bad JSON...) = try next/no answer
+            continue
+    return None, None
 
 
 def os_resolve(name: str) -> tuple[bool, list[str]]:

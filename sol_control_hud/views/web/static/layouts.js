@@ -62,7 +62,7 @@ function applyPreset(p) {
       ensureChip(el, r);
       cardSizes.observe(el);
     }
-    LGRID.classList.add('masonry', 'dense');
+    LGRID.classList.add('masonry');
     packCards();
     document.body.classList.remove('layout-pending');
     const loaders = new Set(comeBack.map((id) => LOADERS[id]).filter(Boolean));
@@ -287,6 +287,14 @@ const CHIPS = {
     const ls = p?.linux_servers || {};
     return `<b>${ls.online_count ?? 0}/${ls.total ?? 0}</b> online`;
   },
+  'c-torlink': (_s, p) => {
+    const pop = (p?.linux_servers?.servers || []).find((x) => x.id === 'popos');
+    return pop?.online ? '<b style="color:var(--green)">ONLINE</b>' : '<span class="dim">OFFLINE</span>';
+  },
+  'c-virustotal': () => {
+    const pill = lcard('vtPill')?.textContent?.trim() || 'READY';
+    return `<b>${esc(pill)}</b>`;
+  },
   'c-overnight': () => {
     const st = lcard('overnightStatusPill')?.textContent?.trim() || 'idle';
     return `<b>${esc(st)}</b>`;
@@ -368,7 +376,7 @@ const CARD_CATS = {
   hw: ['c-gpu', 'c-vram', 'c-system', 'c-disks'],
   ai: ['c-ai-inbox', 'c-ai', 'c-ai-thinking', 'c-chains', 'c-overnight', 'c-ask', 'c-awayq', 'c-ai-usage'],
   dev: ['c-projects', 'c-ports', 'c-work', 'c-notes', 'c-media', 'c-solang', 'c-review'],
-  sys: ['c-security', 'c-deck', 'c-net', 'c-servers', 'c-pad', 'c-svc', 'c-stab', 'c-health', 'c-week', 'c-activity'],
+  sys: ['c-security', 'c-deck', 'c-net', 'c-servers', 'c-torlink', 'c-virustotal', 'c-pad', 'c-svc', 'c-stab', 'c-health', 'c-week', 'c-activity'],
 };
 let activeQuickCat = 'all';
 let compactAllActive = false;

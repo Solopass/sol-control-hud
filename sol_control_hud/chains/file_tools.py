@@ -447,11 +447,14 @@ def sync_tasks(args: dict, ctx=None, policy: Policy | None = None) -> dict:
     p = check_write(target_file, policy)
 
     existing_text = ""
+    before_mtime: int | None = None
     if p.exists():
         try:
-            existing_text = p.read_text(encoding="utf-8")
-        except OSError:
+            before_mtime = p.stat().st_mtime_ns
+            existing_text = p.read_bytes().decode("utf-8")
+        except (OSError, UnicodeDecodeError):
             pass
+    eol = "\r\n" if "\r\n" in existing_text else "\n"
 
     existing_open = []
     for line in existing_text.splitlines():
@@ -495,9 +498,9 @@ def sync_tasks(args: dict, ctx=None, policy: Policy | None = None) -> dict:
 
     if lines_to_add:
         if not existing_text.strip():
-            new_text = "# Tasks\n\n## Open\n" + "\n".join(lines_to_add) + "\n\n## Completed\n"
+            new_text = f"# Tasks{eol}{eol}## Open{eol}" + eol.join(lines_to_add) + f"{eol}{eol}## Completed{eol}"
         else:
-            lines = existing_text.split("\n")
+            lines = existing_text.replace("\r\n", "\n").split("\n")
             open_idx = -1
             for idx, ln in enumerate(lines):
                 if ln.strip().lower() == "## open":
@@ -505,14 +508,20 @@ def sync_tasks(args: dict, ctx=None, policy: Policy | None = None) -> dict:
                     break
             if open_idx != -1:
                 lines[open_idx + 1:open_idx + 1] = lines_to_add
-                new_text = "\n".join(lines)
+                new_text = eol.join(lines)
             else:
-                new_text = existing_text.rstrip() + "\n\n## Open\n" + "\n".join(lines_to_add) + "\n"
+                new_text = existing_text.rstrip("\r\n") + f"{eol}{eol}## Open{eol}" + eol.join(lines_to_add) + eol
 
         p.parent.mkdir(parents=True, exist_ok=True)
         tmp = p.with_suffix(".tmp")
-        tmp.write_text(new_text, encoding="utf-8")
-        os.replace(tmp, p)
+        try:
+            tmp.write_bytes(new_text.encode("utf-8"))
+            cur_mtime = p.stat().st_mtime_ns if p.exists() else None
+            if cur_mtime != before_mtime:
+                raise FileToolError(f"{p.name} changed on disk during sync_tasks")
+            os.replace(tmp, p)
+        finally:
+            tmp.unlink(missing_ok=True)
 
     total_open = len(existing_open)
     if ctx is not None:

@@ -2,6 +2,10 @@
 'use strict';
 
 let _srvLastOutput = { server: '', label: '', text: '', ok: true };
+let _srvLastPayload = null;
+const _srvOpenLogins = new Set();
+const _srvRevealed = new Set();
+const _srvLoginValues = new Map();
 
 function _srvAction(body, btn) {
   if (btn) btn.disabled = true;
@@ -52,10 +56,37 @@ function _srvContainerHtml(srv, c) {
   return `<div class="srv-citem"><span class="srv-dot" style="background:${dot}"></span>${nameHtml}<span class="dim small">${esc(c.status)}</span><span class="srv-cacts">${actBtn}${rstBtn}</span></div>`;
 }
 
+function _srvLoginsHtml(s) {
+  const logins = s.logins || [];
+  if (!logins.length || !_srvOpenLogins.has(s.id)) return '';
+  const rows = logins.map((item, idx) => {
+    const key = `${s.id}:${idx}`;
+    const hasPw = Boolean(item.password);
+    const revealed = _srvRevealed.has(key);
+    _srvLoginValues.set(`${key}:u`, item.username || '');
+    _srvLoginValues.set(`${key}:p`, item.password || '');
+    const userHtml = item.username
+      ? `<code class="srv-login-val">${esc(item.username)}</code><button class="mini ghost" data-srv-copy="${esc(key)}:u" title="Copy username">📋</button>`
+      : '';
+    const pwHtml = hasPw
+      ? `<code class="srv-login-val">${revealed ? esc(item.password) : '••••••••'}</code>`
+        + `<button class="mini ghost" data-srv-reveal="${esc(key)}" title="${revealed ? 'Hide' : 'Reveal'} password">${revealed ? '🙈' : '👁'}</button>`
+        + `<button class="mini ghost" data-srv-copy="${esc(key)}:p" title="Copy password">📋</button>`
+      : '<span class="dim small">no password</span>';
+    return `<div class="srv-login-row">`
+      + `<span class="srv-login-lbl">${esc(item.label || 'Login')}</span>`
+      + `<span class="srv-login-fields">${userHtml}${pwHtml}</span>`
+      + `</div>`;
+  }).join('');
+  return `<div class="srv-logins">${rows}</div>`;
+}
+
 function renderLinuxServers(p) {
+  if (p) _srvLastPayload = p;
   if (typeof cardShown === 'function' && !cardShown('c-servers')) return;
-  const data = p.linux_servers || {};
+  const data = (_srvLastPayload && _srvLastPayload.linux_servers) || {};
   const servers = data.servers || [];
+  _srvLoginValues.clear();
   const pill = $('srvPill');
   const list = $('srvList');
   if (!pill || !list) return;
@@ -86,12 +117,19 @@ function renderLinuxServers(p) {
     if (s.online && s.ssh_target) {
       hostBtns.push(`<button class="mini ghost" data-srv-act="server_ssh" data-srv="${esc(s.id)}" title="Open SSH terminal">⌘ SSH</button>`);
     }
+    if (s.online && s.can_moonlight) {
+      hostBtns.push(`<button class="mini go" data-srv-act="server_moonlight" data-srv="${esc(s.id)}" title="Connect desktop via Moonlight">🖥 Moonlight</button>`);
+    }
     if (s.online && s.can_sleep) {
       hostBtns.push(`<button class="mini danger ghost" data-srv-act="server_sleep" data-srv="${esc(s.id)}" title="Suspend server">💤</button>`);
     }
     if (s.online && s.ssh_target) {
       hostBtns.push(`<button class="mini ghost" data-srv-act="server_reboot" data-srv="${esc(s.id)}" data-confirm="Reboot ${esc(s.name)}?" title="Reboot">🔄</button>`);
       hostBtns.push(`<button class="mini danger ghost" data-srv-act="server_poweroff" data-srv="${esc(s.id)}" data-confirm="Power off ${esc(s.name)}?" title="Power off">⏻</button>`);
+    }
+    if ((s.logins || []).length) {
+      const open = _srvOpenLogins.has(s.id);
+      hostBtns.push(`<button class="mini ${open ? 'go' : 'ghost'}" data-srv-logins="${esc(s.id)}" title="Admin logins &amp; passwords">🔑</button>`);
     }
 
     const containers = s.containers || [];
@@ -118,6 +156,7 @@ function renderLinuxServers(p) {
       + `</div>`
       + containersHtml
       + cmdsHtml
+      + _srvLoginsHtml(s)
       + `</div>`;
   }).join('');
 
@@ -127,6 +166,31 @@ function renderLinuxServers(p) {
 
 if (typeof document !== 'undefined') {
   document.addEventListener('click', (e) => {
+    const loginBtn = e.target.closest('[data-srv-logins]');
+    if (loginBtn) {
+      const sid = loginBtn.getAttribute('data-srv-logins') || '';
+      if (_srvOpenLogins.has(sid)) _srvOpenLogins.delete(sid);
+      else _srvOpenLogins.add(sid);
+      renderLinuxServers();
+      return;
+    }
+    const revealBtn = e.target.closest('[data-srv-reveal]');
+    if (revealBtn) {
+      const key = revealBtn.getAttribute('data-srv-reveal') || '';
+      if (_srvRevealed.has(key)) _srvRevealed.delete(key);
+      else _srvRevealed.add(key);
+      renderLinuxServers();
+      return;
+    }
+    const copyBtn = e.target.closest('[data-srv-copy]');
+    if (copyBtn) {
+      const key = copyBtn.getAttribute('data-srv-copy') || '';
+      const val = _srvLoginValues.get(key) || '';
+      if (val && navigator.clipboard) {
+        navigator.clipboard.writeText(val).then(() => toast('Copied to clipboard')).catch(() => {});
+      }
+      return;
+    }
     const btn = e.target.closest('[data-srv-act]');
     if (!btn) return;
     const msg = btn.getAttribute('data-confirm');

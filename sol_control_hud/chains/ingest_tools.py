@@ -307,9 +307,10 @@ def _router_chat(model: str, messages: list[dict], schema: dict, abort: Callable
 
 def _chat_with_model(model: str, system: str, user_prompt: str, schema: dict, propose=None,
                      abort: Callable[[], bool] | None = None) -> dict:
+    from .runner import strip_json_fence
     messages = [{"role": "system", "content": system}, {"role": "user", "content": user_prompt}]
     raw = propose(messages) if propose is not None else _router_chat(model, messages, schema, abort or (lambda: False))
-    return raw if isinstance(raw, dict) else json.loads(raw)
+    return raw if isinstance(raw, dict) else json.loads(strip_json_fence(raw))
 
 
 def _write_note(out_dir: Path, title: str, content: str, now: datetime, policy: file_tools.Policy | None) -> Path:
@@ -364,7 +365,7 @@ def ingest_video(args: dict, ctx: ToolContext | None = None, transcribe_fn=None,
     # Summarize with schema check
     system = ("You summarize media transcripts. Extract an overview paragraph, timestamped chapters, "
               "key points with timestamps, and optional action items. Return JSON conforming to the schema.")
-    user_prompt = f"Title: {path.stem}\n\nTranscript:\n{tr.get('timestamped_text') or full_text[:12000]}"
+    user_prompt = f"Title: {path.stem}\n\nTranscript:\n{(tr.get('timestamped_text') or full_text)[:12000]}"
     data = _chat_with_model(model, system, user_prompt, VIDEO_SUMMARY_SCHEMA, propose=propose, abort=abort)
     jsonschema.validate(instance=data, schema=VIDEO_SUMMARY_SCHEMA)
 
@@ -441,7 +442,7 @@ def ingest_pdf(args: dict, ctx: ToolContext | None = None, read_fn=None, propose
     if abort():
         raise Interrupted("aborted before reading")
     c.note(f"reading PDF {path.name}")
-    doc = read_fn(path) if read_fn is not None else file_tools.read_file(path)
+    doc = read_fn(path) if read_fn is not None else file_tools.read_file(path, policy=policy)
 
     text = str(doc.get("text") or "").strip()
     if len(text) < 50:

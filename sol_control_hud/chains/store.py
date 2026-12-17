@@ -73,7 +73,7 @@ def owner_alive(pid: int | None, started: float | None) -> bool:
 
 
 class Store:
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, auto_prune: bool = True):
         self.path = str(path)
         self._lock = threading.Lock()
         self._db = sqlite3.connect(self.path, check_same_thread=False, timeout=30)
@@ -86,10 +86,11 @@ class Store:
             for col, kind in RUN_COLUMNS.items():
                 if col not in have:
                     self._db.execute(f"ALTER TABLE runs ADD COLUMN {col} {kind}")
-        try:
-            self.prune()
-        except Exception:
-            pass
+        if auto_prune:
+            try:
+                self.prune()
+            except Exception:
+                pass
 
     def recover_after_restart(self) -> int:
         """Mark active runs whose owner process is gone as interrupted (resumable). Live runs of other processes are left alone."""

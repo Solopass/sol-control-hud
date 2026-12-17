@@ -30,11 +30,14 @@ def checks(status: dict) -> list[tuple[str, str, str]]:
     v = status.get("vram") or {}
     for m in o.get("loaded") or []:
         pct = m.get("gpu_percent")
+        is_hybrid = vram._alias(m.get("name", "")) not in vram.FULL_GPU_MODELS
         if pct is None and v.get("ai", {}).get("dedicated_gb", 0) > 0.5 and not v.get("evicted"):
             pct = 100
         ctx_str = f", ctx {m.get('context')}" if m.get("context") else ""
         if v.get("available") and v.get("evicted"):
             out.append((f"  model {m['name']}", WARN, f"{pct or 0}% reported by Ollama, but {v['ai']['shared_gb']} GB is evicted to system RAM"))
+        elif is_hybrid and m.get("gpu_percent") is None and v.get("ai", {}).get("dedicated_gb", 0) > 0.5:
+            out.append((f"  model {m['name']}", OK, f"hybrid (VRAM + RAM){ctx_str}"))
         else:
             out.append((f"  model {m['name']}", OK if (pct or 0) >= 60 else WARN, f"{pct or 0}% on GPU{ctx_str}"))
 

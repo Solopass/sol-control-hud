@@ -55,18 +55,15 @@ def _tcp_up(host: str, port: int, timeout: float = 0.25) -> bool:
 
 
 def _pihole_up(ip: str, timeout: float = 0.6) -> bool:
-    try:
-        req = urllib.request.Request(f"http://{ip}/api/info/login", method="GET")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            return bool(data.get("dns"))
-    except Exception:
-        return False
+    from . import network
+
+    return bool(network.pihole_info(ip, timeout=timeout)[0])
 
 
-def _run_ssh(ssh_target: str, remote_cmd: str, timeout: float = 5.0) -> tuple[int, str, str]:
+def _run_ssh(ssh_target: str, remote_cmd: str, timeout: float = 5.0, stdin_text: str | None = None) -> tuple[int, str, str]:
     r = subprocess.run(
         ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=2", ssh_target, remote_cmd],
+        input=stdin_text,
         capture_output=True,
         text=True,
         timeout=timeout,
@@ -117,6 +114,27 @@ def _fetch_ssh_telemetry(ssh_target: str) -> dict:
         return {}
 
 
+def _collect_logins(srv: dict) -> list[dict]:
+    """Normalize configured admin logins and sudo password for the HUD card."""
+    logins: list[dict] = []
+    for item in srv.get("logins") or []:
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get("label") or "").strip()
+        username = str(item.get("username") or "").strip()
+        password = str(item.get("password") or "")
+        if label or username or password:
+            logins.append({
+                "label": label or "Login",
+                "username": username,
+                "password": password,
+            })
+    sudo_pw = str(srv.get("sudo_password") or "")
+    if sudo_pw and not any("sudo" in x["label"].lower() for x in logins):
+        logins.append({"label": "sudo", "username": "", "password": sudo_pw})
+    return logins
+
+
 def _probe_server(srv: dict) -> dict:
     sid = str(srv["id"])
     ip = str(srv.get("ip") or srv.get("host") or "")
@@ -157,6 +175,7 @@ def _probe_server(srv: dict) -> dict:
         "ssh_target": ssh_target,
         "can_wake": bool(srv.get("mac") or dropbear_port),
         "can_sleep": bool(srv.get("can_sleep")),
+        "can_moonlight": bool(srv.get("moonlight")),
         "state": state,
         "online": online,
         "locked": locked,
@@ -167,6 +186,7 @@ def _probe_server(srv: dict) -> dict:
         "containers": telemetry.get("containers", []),
         "links": [lk for lk in (srv.get("links") or []) if isinstance(lk, dict) and lk.get("label")],
         "commands": cmds,
+        "logins": _collect_logins(srv),
     }
 
 
@@ -205,8 +225,11 @@ def wake_server(server_id: str) -> dict:
     if not mac:
         return {"ok": False, "why": f"no MAC address configured for {srv.get('name', server_id)}"}
     from . import sol_pad
+    ip = str(srv.get("ip") or "")
+    default_bcast = f"{ip.rsplit('.', 1)[0]}.255" if ip.count(".") == 3 else "255.255.255.255"
+    broadcast = str(srv.get("broadcast") or default_bcast)
     try:
-        sol_pad.send_wol(mac, broadcast=str(srv.get("broadcast") or "255.255.255.255"))
+        sol_pad.send_wol(mac, broadcast=broadcast)
         return {"ok": True, "why": f"sent Wake-on-LAN to {srv.get('name', server_id)}"}
     except OSError as exc:
         return {"ok": False, "why": f"WoL failed: {exc}"}
@@ -229,8 +252,11 @@ def power_server(server_id: str, op: str) -> dict:
     if not ssh_target:
         return {"ok": False, "why": f"SSH not configured for {srv.get('name', server_id)}"}
     sys_op = "suspend" if op == "sleep" else op
+    sudo_pw = str(srv.get("sudo_password") or "")
+    remote_cmd = f"sudo -S -p '' systemctl {sys_op}" if sudo_pw else f"sudo -n systemctl {sys_op}"
+    stdin_text = f"{sudo_pw}\n" if sudo_pw else None
     try:
-        rc, out, err = _run_ssh(ssh_target, f"sudo -n systemctl {sys_op}", timeout=6.0)
+        rc, out, err = _run_ssh(ssh_target, remote_cmd, timeout=6.0, stdin_text=stdin_text)
         if rc != 0:
             return {"ok": False, "why": f"{srv.get('name', server_id)} {op} failed: {err or out or rc}"}
         invalidate_cache(server_id)
@@ -255,6 +281,42 @@ def open_ssh_terminal(server_id: str) -> dict:
         return {"ok": True, "why": f"opened SSH terminal to {srv.get('name', server_id)}"}
     except OSError as exc:
         return {"ok": False, "why": f"could not open terminal: {exc}"}
+
+
+def open_moonlight(server_id: str) -> dict:
+    """Launch Moonlight Desktop stream to a configured Linux server."""
+    srv = _find_server(server_id)
+    if not srv:
+        return {"ok": False, "why": f"unknown server: {server_id}"}
+    from . import sol_pad
+    if server_id == "popos":
+        return sol_pad.open_popos_rdp()
+    if not sol_pad.MOONLIGHT_EXE.exists():
+        return {"ok": False, "why": f"Moonlight not found at {sol_pad.MOONLIGHT_EXE}"}
+    host = str(srv.get("moonlight_host") or srv.get("ip") or srv.get("host") or "")
+    if not host:
+        return {"ok": False, "why": f"no host/IP configured for {srv.get('name', server_id)}"}
+    port = 47989
+    if not _tcp_up(host, port, timeout=0.35):
+        ssh_target = str(srv.get("ssh_target") or "")
+        service = str(srv.get("sunshine_service") or "app-dev.lizardbyte.app.Sunshine.service")
+        if ssh_target and _CONTAINER_RE.match(service):
+            try:
+                _run_ssh(ssh_target, f"XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user restart {service}", timeout=6.0)
+            except Exception:
+                _swallowed("linux_servers.open_moonlight")
+            deadline = time.monotonic() + 6.0
+            while time.monotonic() < deadline:
+                if _tcp_up(host, port, timeout=0.35):
+                    break
+                time.sleep(0.4)
+        if not _tcp_up(host, port, timeout=0.35):
+            return {"ok": False, "why": f"Sunshine ({host}:{port}) is not responding"}
+    try:
+        client = sol_pad._launch_desktop_client(host)
+        return {"ok": True, "why": f"opened {client} -> {srv.get('name', server_id)} ({host})"}
+    except OSError as exc:
+        return {"ok": False, "why": f"failed to launch Moonlight: {exc}"}
 
 
 def control_container(server_id: str, container: str, op: str) -> dict:

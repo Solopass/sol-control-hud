@@ -48,6 +48,16 @@ def descriptions() -> dict[str, str]:
     return out
 
 
+def _cmd_arg(cmd: list[str], flag: str) -> str | None:
+    prefix = f"{flag}="
+    for i, tok in enumerate(cmd):
+        if tok == flag and i + 1 < len(cmd):
+            return cmd[i + 1]
+        if tok.startswith(prefix):
+            return tok[len(prefix):]
+    return None
+
+
 def model_processes() -> dict[str, dict]:
     """alias -> {pid, port, ram_gb} for the router's model processes (and the embedder)."""
     out = {}
@@ -56,10 +66,12 @@ def model_processes() -> dict[str, dict]:
             continue
         try:
             cmd = p.cmdline()
-            if "--alias" not in cmd:
+            alias_raw = _cmd_arg(cmd, "--alias")
+            if not alias_raw:
                 continue
-            alias = cmd[cmd.index("--alias") + 1].split(",")[0]
-            port = int(cmd[cmd.index("--port") + 1]) if "--port" in cmd else None   # names its lines in router.log
+            alias = alias_raw.split(",")[0]
+            port_raw = _cmd_arg(cmd, "--port")
+            port = int(port_raw) if port_raw is not None else None   # names its lines in router.log
             out[alias] = {"pid": p.pid, "port": port, "ram_gb": round(p.memory_info().rss / 1024**3, 2)}
         except (psutil.Error, IndexError, ValueError):
             continue
@@ -88,7 +100,8 @@ def rows(router: dict, gpu: dict, procs: dict[str, dict], desc: dict[str, str]) 
 
 def _mode() -> str:
     try:
-        return json.loads(Path(r"D:\AI\Cache\llm\state.json").read_text(encoding="utf-8-sig")).get("mode", "desk")
+        state_file = Path(os.environ.get("SOL_LLM_DIR", r"D:\AI\Cache\llm")) / "state.json"
+        return json.loads(state_file.read_text(encoding="utf-8-sig")).get("mode", "desk")
     except (OSError, ValueError):
         return "desk"
 

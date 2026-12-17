@@ -14,6 +14,15 @@
   <div class="brand"><span class="live" id="live"></span>SOL <b>CONTROL</b> HUD</div>
   <div class="mode" id="mode">…</div>
   <button type="button" class="hdr-ts" id="hdrTs" data-jump="c-net" hidden title="Tailscale status"></button>
+  <div class="hdr-slow-wrap" id="hdrAiSlowWrap" hidden>
+    <button type="button" class="hdr-ai-slow" id="hdrAiSlow" data-jump="c-ai" aria-label="AI slowdown warning">
+      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M12 9v4"/><path d="M12 17h.01"/>
+        <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/>
+      </svg>
+    </button>
+    <div class="hdr-slow-pop" id="hdrAiSlowPop" role="tooltip"></div>
+  </div>
   <div class="headline" id="headline"></div>
   <div class="hdr-metrics" id="hdrMetrics" title="Live workstation telemetry — click to jump to card">
     <button class="hdr-chip" data-jump="c-gpu" id="hdrCpu">CPU <b>–</b></button>
@@ -32,44 +41,47 @@
 </header>
 
 <nav class="quickbar" id="quickbar" aria-label="Quick Switcher">
-  <div class="qb-group" title="Switch layout preset (Alt+1…9)">
-    <span class="qb-label">Layout</span>
-    <div class="qb-pills" id="qbPresets"></div>
-    <button class="qb-btn ghost" id="qbEditLayoutBtn" title="Edit current layout cards &amp; sizes (Alt+E)">✎</button>
-  </div>
-  <span class="qb-sep" aria-hidden="true"></span>
-  <div class="qb-group" title="Filter cards by category or jump to any card">
-    <span class="qb-label">View</span>
-    <div class="qb-pills" id="qbCats">
-      <button class="qb-pill on" data-qcat="all">All</button>
-      <button class="qb-pill" data-qcat="hw">⚡ Hardware</button>
-      <button class="qb-pill" data-qcat="ai">🧠 AI &amp; Chains</button>
-      <button class="qb-pill" data-qcat="dev">🛠 Dev &amp; Notes</button>
-      <button class="qb-pill" data-qcat="sys">🛡 System &amp; Net</button>
+  <div class="qb-row">
+    <div class="qb-group" title="Switch layout preset (Alt+1…9)">
+      <span class="qb-label">Layout</span>
+      <div class="qb-pills" id="qbPresets"></div>
+      <button class="qb-btn ghost" id="qbEditLayoutBtn" title="Edit current layout cards &amp; sizes (Alt+E)">✎</button>
     </div>
-    <div class="qb-jump-wrap">
-      <button class="qb-btn ghost" id="qbJumpBtn" title="Jump directly to any card">⤵ Jump ▾</button>
-      <div class="qb-jump-menu" id="qbJumpMenu" hidden></div>
+    <div class="qb-right">
+      <div class="qb-search-wrap">
+        <input type="search" id="qbFilter" class="qb-search" placeholder="Search cards, code &amp; notes  ( / )" autocomplete="off" aria-label="Search cards, code and notes">
+        <div class="qb-search-results" id="qbSearchResults" hidden></div>
+      </div>
+      <button class="qb-btn ghost" id="qbCompactBtn" title="Toggle compact XS strip view across visible cards">▤ Compact</button>
+      <button class="qb-btn ghost" id="qbScratchBtn" title="Quick scratchpad / new note">📝 Scratch</button>
+      <button class="qb-btn ghost" id="qbDoctorBtn" title="Run live SOL Doctor system check">🩺 Doctor</button>
     </div>
   </div>
-  <span class="qb-sep" aria-hidden="true"></span>
-  <div class="qb-group qb-ai-group" title="Quick Local AI power &amp; model switcher">
-    <span class="qb-label">AI</span>
-    <button class="qb-pill qb-ai-power" id="qbAiPowerBtn" title="Toggle Local AI power / wake to Desk mode">● AI</button>
-    <div class="qb-pills" id="qbModels">
-      <button class="qb-pill" data-quick-model="sol-fast" title="Load sol-fast (Gemma 4 12B, fast + vision)">⚡ Fast</button>
-      <button class="qb-pill" data-quick-model="sol-smart" title="Load sol-smart (gpt-oss-20b reasoning)">🧠 Smart</button>
-      <button class="qb-pill" data-quick-model="sol-long" title="Load sol-long (gpt-oss-20b 65k context)">📜 Long</button>
+  <div class="qb-row">
+    <div class="qb-group" title="Filter cards by category or jump to any card">
+      <span class="qb-label">View</span>
+      <div class="qb-pills" id="qbCats">
+        <button class="qb-pill on" data-qcat="all">All</button>
+        <button class="qb-pill" data-qcat="hw">⚡ Hardware</button>
+        <button class="qb-pill" data-qcat="ai">🧠 AI &amp; Chains</button>
+        <button class="qb-pill" data-qcat="dev">🛠 Dev &amp; Notes</button>
+        <button class="qb-pill" data-qcat="sys">🛡 System &amp; Net</button>
+      </div>
+      <div class="qb-jump-wrap">
+        <button class="qb-btn ghost" id="qbJumpBtn" title="Jump directly to any card">⤵ Jump ▾</button>
+        <div class="qb-jump-menu" id="qbJumpMenu" hidden></div>
+      </div>
     </div>
-  </div>
-  <div class="qb-right">
-    <div class="qb-search-wrap">
-      <input type="search" id="qbFilter" class="qb-search" placeholder="Search cards, code &amp; notes  ( / )" autocomplete="off" aria-label="Search cards, code and notes">
-      <div class="qb-search-results" id="qbSearchResults" hidden></div>
+    <span class="qb-sep" aria-hidden="true"></span>
+    <div class="qb-group qb-ai-group" title="Quick Local AI power &amp; model switcher">
+      <span class="qb-label">AI</span>
+      <button class="qb-pill qb-ai-power" id="qbAiPowerBtn" title="Toggle Local AI power / wake to Desk mode">● AI</button>
+      <div class="qb-pills" id="qbModels">
+        <button class="qb-pill" data-quick-model="sol-fast" title="Load sol-fast (Gemma 4 12B, fast + vision)">⚡ Fast</button>
+        <button class="qb-pill" data-quick-model="sol-smart" title="Load sol-smart (gpt-oss-20b reasoning)">🧠 Smart</button>
+        <button class="qb-pill" data-quick-model="sol-long" title="Load sol-long (gpt-oss-20b 65k context)">📜 Long</button>
+      </div>
     </div>
-    <button class="qb-btn ghost" id="qbCompactBtn" title="Toggle compact XS strip view across visible cards">▤ Compact</button>
-    <button class="qb-btn ghost" id="qbScratchBtn" title="Quick scratchpad / new note">📝 Scratch</button>
-    <button class="qb-btn ghost" id="qbDoctorBtn" title="Run live SOL Doctor system check">🩺 Doctor</button>
   </div>
 </nav>
 
@@ -92,7 +104,7 @@
 
 <main class="grid">
   <article class="card wide" id="c-ai-inbox">
-    <h2>From your AI <span class="pill dim" id="inboxPill">…</span></h2>
+    <h2>From your AI <span class="pill dim" id="inboxPill">…</span> <button class="mini ghost" id="inboxClearAllBtn" data-act="ai_inbox_clear_all" title="Clear read digests, summaries, and briefings from this card" style="margin-left:auto">✕ Clear old</button></h2>
     <div id="inboxBody"><div class="empty">loading…</div></div>
   </article>
 
@@ -483,6 +495,7 @@
     <h2>
       <span>📊 Process Radar <span class="dim" id="procSummary">top resource users</span></span>
       <div class="notes-controls">
+        <button class="mini ghost" id="procFilterMine" title="Show only your projects, APIs, dev tools, and WSL processes (scrollable)">My Work</button>
         <button class="mini active" id="procSortCpu" data-sort="cpu">CPU%</button>
         <button class="mini ghost" id="procSortMem" data-sort="mem">RAM</button>
         <button class="mini ghost" id="procSortGpu" data-sort="gpu">GPU</button>
@@ -671,6 +684,37 @@
       <div class="srv-out-hdr"><span class="dim small" id="srvOutTitle">output</span><button class="mini ghost" id="srvOutClear" title="Clear output">✕</button></div>
       <pre class="srv-pre" id="srvOutPre"></pre>
     </div>
+  </article>
+
+  <article class="card" id="c-torlink">
+    <h2>Tor Link · Pop!_OS <span class="pill" id="torlinkPill">…</span> <button class="mini ghost" id="torlinkRefreshBtn" title="Refresh downloads now" style="margin-left:auto">⟳</button> <button class="mini go" id="torlinkOpenBtn" title="Open Tor Link on Pop!_OS">▶ Open</button></h2>
+    <div class="torlink-drop" id="torlinkDrop" tabindex="0" role="button" aria-label="Drop .torrent or .magnet file, or click to browse">
+      <div class="torlink-drop-title">Drop <b>.torrent</b> or <b>.magnet</b> file here</div>
+      <div class="dim small">or click to browse · opens Tor Link on Pop!_OS and starts download</div>
+      <input type="file" id="torlinkFile" accept=".torrent,.magnet,.txt" hidden>
+    </div>
+    <div class="torlink-row">
+      <input id="torlinkMagnet" placeholder="Paste magnet:?xt=... or info hash" autocomplete="off">
+      <button class="mini go" id="torlinkSendBtn">Send</button>
+    </div>
+    <div class="torlink-status small dim" id="torlinkStatus"></div>
+    <div class="torlink-dl-list" id="torlinkDownloads"></div>
+  </article>
+
+  <article class="card" id="c-virustotal">
+    <h2>VirusTotal <span class="pill dim" id="vtPill">READY</span> <button class="mini warn" id="vtUploadBtn" hidden style="margin-left:auto" title="Upload file to VirusTotal (public, <= 32 MB)">⬆ Upload</button></h2>
+    <div class="vt-drop" id="vtDrop" tabindex="0" role="button" aria-label="Drop a file to check on VirusTotal, or click to browse">
+      <div class="vt-drop-title">Drop file to check <b>SHA-256</b> on VirusTotal</div>
+      <div class="dim small">or click to browse · hash-first (no upload unless requested)</div>
+      <input type="file" id="vtFile" hidden>
+    </div>
+    <div class="vt-row">
+      <input id="vtInput" placeholder="Paste file path (D:\...) or SHA-256 hash" autocomplete="off">
+      <button class="mini go" id="vtCheckBtn">Check</button>
+    </div>
+    <label class="vt-opt small dim"><input type="checkbox" id="vtAutoUpload"> Upload automatically if unseen (≤ 32 MB, public on VT)</label>
+    <div class="vt-result small dim" id="vtResult"></div>
+    <div class="vt-quota small dim" id="vtQuota"></div>
   </article>
 
   <article class="card" id="c-deck">
@@ -889,6 +933,8 @@
 <script src="/static/app/media-deck.js"></script>
 <script src="/static/app/quicksearch.js"></script>
 <script src="/static/app/servers.js"></script>
+<script src="/static/app/torlink.js"></script>
+<script src="/static/app/virustotal.js"></script>
 <script src="/static/app/boot.js"></script>
 <script src="/static/launchpad.js"></script>
 <script src="/static/settings.js"></script>

@@ -736,7 +736,7 @@ def test_autostart_survives_a_start_that_raises():
 def test_launchpad_yaml_autostart_and_sol_projects():
     reg = projects.load_registry(user_file=Path("nonexistent.json"))
     p = reg["projects"]
-    assert p["sol-deck"]["autostart"] and p["sol-cs2"]["autostart"] and not p["sol-control-hud"].get("autostart")
+    assert p["sol-deck"]["autostart"] and not p["sol-cs2"].get("autostart") and not p["sol-control-hud"].get("autostart")
     assert p["sol-deck"]["start"]["cmd"][-1].endswith("run-deck.ps1") and p["sol-cs2"]["stop"]["cmd"][-1] == "-Stop"
     assert p["sol-cs2"]["port"] == 5010
 
@@ -796,3 +796,177 @@ def test_a_project_outside_the_workspace_is_listed_by_path(tmp_path):
     assert launcher._folder(reg, "Meta Scrub") == elsewhere
     with pytest.raises(launcher.LaunchError):
         launcher._folder(reg, "Gone")
+
+
+def test_pack_project_writes_desktop_md_copies_clipboard_and_makes_shortcut(tmp_path):
+    ws = make_ws(tmp_path)
+    reg = make_reg(ws)
+    desktop = tmp_path / "Desktop"
+    calls = []
+
+    class FakeProc:
+        returncode = 0
+        stdout = "ok"
+        stderr = ""
+
+    def fake_run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        if "--config" in cmd:
+            cfg = json.loads(Path(cmd[cmd.index("--config") + 1]).read_text(encoding="utf-8"))
+            assert cfg["output"]["style"] == "markdown"
+            assert cfg["output"]["showLineNumbers"] is True
+            assert cfg["output"]["removeComments"] is False
+            assert cfg["security"]["enableSecurityCheck"] is True
+            out = Path(cfg["output"]["filePath"])
+            out.write_text("# Repomix\n\nhello", encoding="utf-8")
+        return FakeProc()
+
+    r = launcher.pack_project(reg, "alpha", run=fake_run, desktop_dir=desktop)
+    assert r["ok"] is True
+    assert Path(r["file"]) == desktop / "Repomix" / "alpha.md"
+    assert Path(r["shortcut"]) == desktop / "Copy alpha Context.lnk"
+    assert "copied to clipboard" in r["why"]
+    assert len(calls) == 3  # repomix, Set-Clipboard, CreateShortcut
+
+
+def test_pack_project_reports_repomix_error(tmp_path):
+    ws = make_ws(tmp_path)
+    reg = make_reg(ws)
+
+    class FailProc:
+        returncode = 1
+        stdout = ""
+        stderr = "Secret detected"
+
+    r = launcher.pack_project(reg, "alpha", run=lambda *a, **kw: FailProc(), desktop_dir=tmp_path / "Desktop")
+    assert r["ok"] is False
+    assert "Secret detected" in r["why"]
+
+
+def test_pack_project_compressed_passes_flag_and_writes_compressed_outputs(tmp_path):
+    ws = make_ws(tmp_path)
+    reg = make_reg(ws)
+    desktop = tmp_path / "Desktop"
+    seen_cmds = []
+
+    class FakeProc:
+        returncode = 0
+        stdout = "ok"
+        stderr = ""
+
+    def fake_run(cmd, **kwargs):
+        seen_cmds.append(cmd)
+        if "--config" in cmd:
+            assert "--compress" in cmd
+            cfg = json.loads(Path(cmd[cmd.index("--config") + 1]).read_text(encoding="utf-8"))
+            Path(cfg["output"]["filePath"]).write_text("# Compressed", encoding="utf-8")
+        return FakeProc()
+
+    r = launcher.pack_project(reg, "alpha", compress=True, run=fake_run, desktop_dir=desktop)
+    assert r["ok"] is True
+    assert Path(r["file"]) == desktop / "Repomix" / "alpha-compressed.md"
+    assert Path(r["shortcut"]) == desktop / "Copy alpha Context (Compressed).lnk"
+    assert "(compressed)" in r["why"]
+
+
+def test_pack_project_split_groups_by_feature_and_embeds_index(tmp_path):
+    ws = make_ws(tmp_path)
+    reg = make_reg(ws)
+    desktop = tmp_path / "Desktop"
+
+    def fake_run(cmd, **kwargs):
+        if "--config" in cmd:
+            cfg = json.loads(Path(cmd[cmd.index("--config") + 1]).read_text(encoding="utf-8"))
+            out = Path(cfg["output"]["filePath"])
+            out.write_text(
+                "# File Summary\n\n# Files\n\n"
+                "## File: package.json\n```json\n{}\n```\n\n"
+                "## File: src/engine/calc.ts\n```ts\nexport const x = 1;\n```\n\n"
+                "## File: tests/calc.test.ts\n```ts\nexpect(1).toBe(1);\n```\n",
+                encoding="utf-8",
+            )
+        return type("P", (), {"returncode": 0, "stdout": "ok", "stderr": ""})()
+
+    r = launcher.pack_project(reg, "alpha", split=True, run=fake_run, desktop_dir=desktop)
+    assert r["ok"] is True
+    names = [Path(f).name for f in r["files"]]
+    assert names == ["root.md", "src-engine.md", "tests.md"]
+    engine_text = Path(r["files"][1]).read_text(encoding="utf-8")
+    assert "## Repomix Split Index (All Parts)" in engine_text
+    assert "**root.md**" in engine_text and "**tests.md**" in engine_text
+    assert Path(r["shortcut"]) == desktop / "alpha Parts.lnk"
+    assert "3 part(s)" in r["why"]
+    assert r["security"]["safe"] == ["root.md", "src-engine.md", "tests.md"]
+    assert Path(r["report"]) == desktop / "Repomix" / "alpha-parts" / "00-SECURITY-REPORT.md"
+
+
+def test_pack_project_split_flags_risk_and_review_parts_with_redaction(tmp_path):
+    ws = make_ws(tmp_path)
+    reg = make_reg(ws)
+    desktop = tmp_path / "Desktop"
+    fake_key = "AIza" + "SyDummyKey1234567890ABCDEF"
+
+    def fake_run(cmd, **kwargs):
+        if "--config" in cmd:
+            cfg = json.loads(Path(cmd[cmd.index("--config") + 1]).read_text(encoding="utf-8"))
+            out = Path(cfg["output"]["filePath"])
+            out.write_text(
+                "# File Summary\n\n# Files\n\n"
+                f"## File: src/auth/keys.ts\n```ts\nconst k = \"{fake_key}\";\n```\n\n"
+                "## File: src/utils/paths.ts\n```ts\nconst p = \"C:\\\\Users\\\\alice\\\\notes\";\n```\n\n"
+                "## File: src/engine/math.ts\n```ts\nexport const add = (a: number, b: number) => a + b;\n```\n",
+                encoding="utf-8",
+            )
+        return type("P", (), {"returncode": 0, "stdout": "ok", "stderr": ""})()
+
+    r = launcher.pack_project(reg, "alpha", split=True, run=fake_run, desktop_dir=desktop)
+    assert r["ok"] is True
+    assert r["security"]["risk"] == ["src-auth.md"]
+    assert r["security"]["review"] == ["src-utils.md"]
+    assert r["security"]["safe"] == ["src-engine.md"]
+    q_dir = desktop / "Repomix" / "alpha-parts" / "_QUARANTINE"
+    assert (q_dir / "src-auth.md").is_file()
+    assert (q_dir / "src-utils.md").is_file()
+    assert not (desktop / "Repomix" / "alpha-parts" / "src-auth.md").exists()
+    assert (desktop / "Repomix" / "alpha-parts" / "src-engine.md").is_file()
+    report = Path(r["report"]).read_text(encoding="utf-8")
+    assert fake_key not in report  # secret must be redacted
+    assert "AIza…CDEF" in report
+    assert "## SAFE Files" in report and "`src-engine.md`" in report
+
+
+def test_pack_project_separates_test_hits_and_auto_redacts(tmp_path):
+    ws = make_ws(tmp_path)
+    reg = make_reg(ws)
+    desktop = tmp_path / "Desktop"
+    fake_key = "AIza" + "SyDummyKey1234567890ABCDEF"
+
+    def fake_run(cmd, **kwargs):
+        if "--config" in cmd:
+            cfg = json.loads(Path(cmd[cmd.index("--config") + 1]).read_text(encoding="utf-8"))
+            out = Path(cfg["output"]["filePath"])
+            out.write_text(
+                "# File Summary\n\n# Files\n\n"
+                f"## File: src/auth/keys.ts\n```ts\nconst k = \"{fake_key}\";\n```\n\n"
+                "## File: src/engine/__tests__/net.test.ts\n```ts\nconst ip = \"192.168.1.20\";\n```\n",
+                encoding="utf-8",
+            )
+        return type("P", (), {"returncode": 0, "stdout": "ok", "stderr": ""})()
+
+    # Without redact: test LAN IP goes to 'test' bucket, not 'review'
+    r1 = launcher.pack_project(reg, "alpha", split=True, redact=False, run=fake_run, desktop_dir=desktop)
+    assert r1["security"]["test"] == ["src-engine.md"]
+    assert r1["security"]["review"] == []
+
+    # With redact=True: secrets and LAN IPs are replaced in the generated .md files,
+    # while the security report still records what was caught and redacted.
+    r2 = launcher.pack_project(reg, "alpha", split=True, redact=True, run=fake_run, desktop_dir=desktop)
+    assert r2["security"]["redacted"] >= 2
+    assert r2["security"]["risk"] == ["src-auth.md"]
+    assert r2["security"]["test"] == ["src-engine.md"]
+    auth_md = (desktop / "Repomix" / "alpha-parts" / "_QUARANTINE" / "src-auth.md").read_text(encoding="utf-8")
+    assert fake_key not in auth_md
+    assert "[REDACTED_SECRET]" in auth_md
+    eng_md = (desktop / "Repomix" / "alpha-parts" / "src-engine.md").read_text(encoding="utf-8")
+    assert "192.168.1.20" not in eng_md
+    assert "[REDACTED_PRIVATE_LAN_IP]" in eng_md

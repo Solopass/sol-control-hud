@@ -8,11 +8,13 @@ and the server maps it to a file here. Ticking a task rewrites that one exact li
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import time
 from pathlib import Path
 
+from ...paths import DATA_DIR
 from ...swallow import note as _swallowed
 
 DIGESTS_DIR = Path(r"D:\OBVLT\1Notebook\Digests")
@@ -197,24 +199,53 @@ def needs_chains(chains_dir: Path | None = None) -> tuple[list[dict], float]:
     return out, newest
 
 
+DISMISSABLE_SECTIONS = ("digest", "work_summary", "briefing", "bughunt")
+
+
+def _dismissed_path(dismissed_file: Path | None = None) -> Path:
+    return dismissed_file if dismissed_file is not None else (DATA_DIR / "inbox-dismissed.json")
+
+
+def _load_dismissed(path: Path) -> dict[str, float]:
+    try:
+        if path.is_file():
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return {str(k): float(v) for k, v in raw.items() if isinstance(v, (int, float))}
+    except (OSError, ValueError, TypeError):
+        _swallowed("ai_inbox._load_dismissed")
+    return {}
+
+
+def _save_dismissed(path: Path, data: dict[str, float]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def collect(digests: Path | None = None, tasks: Path | None = None, briefings: Path | None = None,
-            bughunt: Path | None = None, chains_dir: Path | None = None, now: float | None = None) -> dict:
+            bughunt: Path | None = None, chains_dir: Path | None = None, now: float | None = None,
+            dismissed_file: Path | None = None) -> dict:
     digests, tasks, briefings = digests or DIGESTS_DIR, tasks or TASKS_FILE, briefings or BRIEFINGS_DIR
     bughunt = bughunt or BUGHUNT_FILE
     now = time.time() if now is None else now
+    dismissed = _load_dismissed(_dismissed_path(dismissed_file))
     out: dict = {"available": True}
 
     dp = newest_digest(digests)
-    text = _read(dp) if dp else None
+    dm = _mtime(dp) if dp else None
+    text = _read(dp) if (dp and (dm or 0.0) > dismissed.get("digest", 0.0)) else None
     if dp and text is not None:
         d = parse_digest(text)
-        out["digest"] = {**d, "name": dp.stem, "mtime": _mtime(dp), "date": d["date"] or time.strftime("%Y-%m-%d", time.localtime(_mtime(dp) or now))}
+        out["digest"] = {**d, "name": dp.stem, "mtime": dm, "date": d["date"] or time.strftime("%Y-%m-%d", time.localtime(dm or now))}
 
     wp = newest_work_summary(digests)
-    wtext = _read(wp) if wp else None
+    wm = _mtime(wp) if wp else None
+    wtext = _read(wp) if (wp and (wm or 0.0) > dismissed.get("work_summary", 0.0)) else None
     if wp and wtext is not None:
         w = parse_work_summary(wtext)
-        out["work_summary"] = {**w, "name": wp.stem, "mtime": _mtime(wp), "date": w["date"] or wp.stem[:-5]}
+        out["work_summary"] = {**w, "name": wp.stem, "mtime": wm, "date": w["date"] or wp.stem[:-5]}
 
     text = _read(tasks)
     if text is not None:
@@ -222,18 +253,19 @@ def collect(digests: Path | None = None, tasks: Path | None = None, briefings: P
         out["tasks"] = {"open": allt[:MAX_TASKS], "more": max(0, len(allt) - MAX_TASKS), "mtime": _mtime(tasks)}
 
     bp = newest_briefing(briefings)
-    text = _read(bp) if bp else None
+    bm = _mtime(bp) if bp else None
+    text = _read(bp) if (bp and (bm or 0.0) > dismissed.get("briefing", 0.0)) else None
     if bp and text is not None:
         b = parse_briefing(text)
         if b["focus"] or b["attention"]:
-            out["briefing"] = {**b, "name": bp.stem, "mtime": _mtime(bp)}
+            out["briefing"] = {**b, "name": bp.stem, "mtime": bm}
 
     chains, ctime = needs_chains(chains_dir)
     if chains:
         out["needs"] = {"chains": chains, "mtime": ctime}
 
     bt = _mtime(bughunt)
-    if bt is not None and now - bt <= BUGHUNT_FRESH_DAYS * 86400:
+    if bt is not None and now - bt <= BUGHUNT_FRESH_DAYS * 86400 and bt > dismissed.get("bughunt", 0.0):
         text = _read(bughunt)
         items = parse_bug_hunt(text) if text is not None else []
         if items:
@@ -315,6 +347,78 @@ def tick_task(text: str, line: int, tasks: Path | None = None) -> dict:
             pass
         return {"ok": False, "why": f"could not write Tasks.md: {e}"}
     return {"ok": True, "why": "ticked off"}
+
+
+def dismiss_section(section: str, mtime: float | None = None, dismissed_file: Path | None = None, **paths) -> dict:
+    """Hide a digest/work_summary/briefing/bughunt section until a newer file arrives."""
+    if section not in DISMISSABLE_SECTIONS:
+        return {"ok": False, "why": f"cannot dismiss {section}"}
+    if mtime is None:
+        p = resolve(section, **paths)
+        mtime = (_mtime(p) or time.time()) if p else time.time()
+    dpath = _dismissed_path(dismissed_file)
+    data = _load_dismissed(dpath)
+    data[section] = max(float(mtime), data.get(section, 0.0))
+    _save_dismissed(dpath, data)
+    return {"ok": True, "why": f"cleared {section}"}
+
+
+def clear_all(dismissed_file: Path | None = None, **paths) -> dict:
+    """Dismiss all currently visible read-only inbox sections (digest, work_summary, briefing, bughunt)."""
+    dpath = _dismissed_path(dismissed_file)
+    data = _load_dismissed(dpath)
+    cleared = 0
+    for sec in DISMISSABLE_SECTIONS:
+        p = resolve(sec, **paths)
+        mt = _mtime(p) if p else None
+        if mt is not None and mt > data.get(sec, 0.0):
+            data[sec] = float(mt)
+            cleared += 1
+    if cleared:
+        _save_dismissed(dpath, data)
+    return {"ok": True, "why": f"cleared {cleared} section(s)" if cleared else "inbox already clear"}
+
+
+def clear_chain(name: str, run_now: bool = False, chains_dir: Path | None = None) -> dict:
+    """Reset a needs-you/failed chain back to 'ready' or queue it to run now."""
+    p = resolve(f"chain:{name}", chains_dir=chains_dir)
+    if p is None:
+        return {"ok": False, "why": f"chain '{name}' not found"}
+    from ...chains import chain_note
+    new_status = "queued" if run_now else "ready"
+    try:
+        chain_note.set_chain_status(p, new_status)
+    except Exception as e:
+        _swallowed("ai_inbox.clear_chain")
+        return {"ok": False, "why": f"could not update {name}: {e}"}
+    return {"ok": True, "why": f"queued {name} to run" if run_now else f"cleared {name} status"}
+
+
+def add_task(text: str, tasks: Path | None = None) -> dict:
+    """Append a new `- [ ] <text>` line to Tasks.md atomically."""
+    clean = " ".join(str(text or "").splitlines()).strip()
+    if not clean:
+        return {"ok": False, "why": "task text is empty"}
+    path = tasks or TASKS_FILE
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        before = os.stat(path).st_mtime_ns if path.is_file() else None
+        raw = path.read_bytes().decode("utf-8") if path.is_file() else ""
+        eol = "\r\n" if "\r\n" in raw else "\n"
+        prefix = "" if (not raw or raw.endswith(("\n", "\r"))) else eol
+        updated = f"{raw}{prefix}- [ ] {clean}{eol}"
+        tmp.write_bytes(updated.encode("utf-8"))
+        after = os.stat(path).st_mtime_ns if path.is_file() else None
+        if after != before:
+            return {"ok": False, "why": "Tasks.md changed while writing; retry"}
+        os.replace(tmp, path)
+    except (OSError, UnicodeDecodeError) as e:
+        _swallowed("ai_inbox.add_task")
+        return {"ok": False, "why": f"could not write Tasks.md: {e}"}
+    finally:
+        tmp.unlink(missing_ok=True)
+    return {"ok": True, "why": f"added task: {clean}"}
 
 
 def digest_notice_key(payload: dict) -> str:
