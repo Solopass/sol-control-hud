@@ -260,7 +260,9 @@ def sample_ai_ops(procs: dict | None = None, router_log: Path = ROUTER_LOG, thou
         "phase": phase,
         "model": active_model or thought.get("model"),
         "port": active_port,
-        "task": thought.get("task") or (f"task #{cur.get('task')}" if cur.get("task") else None),
+        # the thought's task only while it runs: a finished one kept showing as "Active task" for days
+        "task": (thought.get("task") if thought.get("active") else None)
+                or (f"task #{cur.get('task')}" if cur.get("task") else None),
         "history": history,
         "speed": {
             "tg_tps": cur.get("tg_tps") or last.get("eval_tps"),

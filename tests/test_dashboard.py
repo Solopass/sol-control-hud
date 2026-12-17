@@ -242,27 +242,26 @@ def test_playground_gemini_error_never_shows_the_key(app_hub, monkeypatch):
     assert r["ok"] is False and "SECRETKEY123" not in json.dumps(r)
 
 
-class _FakeResp:
-    def __init__(self, payload):
-        self._b = json.dumps(payload).encode()
-
-    def read(self):
-        return self._b
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *a):
-        return False
-
-
 def _fake_router(monkeypatch, seen):
-    import urllib.request
+    from sol_control_hud.chains import router
+    from sol_control_hud.chains.llm import ChatResult
 
-    def fake_urlopen(req, timeout=None):
-        seen.append(json.loads(req.data.decode()))
-        return _FakeResp({"choices": [{"message": {"content": "ok"}}], "usage": {"completion_tokens": 1}})
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    def fake_chat(self, model, messages, **kw):
+        seen.append({"model": model, "messages": messages, **kw})
+        return ChatResult(content="ok", finish_reason="stop", completion_tokens=1, thinking="hm", model=model)
+    monkeypatch.setattr(router.RouterClient, "__init__", lambda self, *a, **k: None)
+    monkeypatch.setattr(router.RouterClient, "chat", fake_chat)
+
+
+def test_playground_local_model_streams_through_the_live_thought_client(app_hub, monkeypatch):
+    # The console goes through RouterClient.chat (streaming), the call that feeds the Live AI Thinking card
+    h, c = app_hub
+    seen = []
+    _fake_router(monkeypatch, seen)
+    r = _pg(c, model="sol-smart", prompt="why", use_context=False)
+    assert r["ok"] is True and r["text"] == "ok" and r["thought"] == "hm"
+    assert r["usage"] == {"completion_tokens": 1}
+    assert seen[0]["model"] == "sol-smart" and "AI console" in seen[0]["task"]
 
 
 def test_playground_local_model_adds_context(app_hub, monkeypatch):

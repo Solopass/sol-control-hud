@@ -98,6 +98,14 @@ def test_stale_live_thought_becomes_inactive(tmp_path):
     assert res["phase"] == "idle"
 
 
+def test_finished_thought_is_not_the_active_task(tmp_path):
+    thought_file = tmp_path / "live_thought.json"
+    ai_ops.write_live_thought({"active": False, "phase": "done", "task": "chain: old", "updated_at": time.time() - 3 * 86400},
+                              path=thought_file)
+    ops = ai_ops.sample_ai_ops({}, router_log=tmp_path / "none.log", thought_file=thought_file)
+    assert ops["task"] is None
+
+
 def test_sample_ai_ops_aggregate(tmp_path):
     log_file = tmp_path / "router.log"
     thought_file = tmp_path / "live_thought.json"

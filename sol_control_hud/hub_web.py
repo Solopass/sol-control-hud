@@ -430,7 +430,6 @@ def build_app(self):
 
     @app.post("/api/playground")
     def playground_run(body: dict = Body(default={})) -> dict:
-        import urllib.request
         b = body or {}
         model = str(b.get("model", "sol-fast")).strip()
         prompt = str(b.get("prompt", "")).strip()
@@ -487,34 +486,26 @@ def build_app(self):
             except gemini_solver.GeminiError as e:
                 return {"ok": False, "why": f"Gemini error: {gemini_solver._scrub(str(e), key)}"}
         else:
-            # Local llama router
+            # Local llama router. Streamed through RouterClient.chat, which writes the live thought file the
+            # Live AI Thinking card reads (a one-shot request showed nothing there until it was over, 2026-12-17).
             from .chains.gpulock import gpu_lock
-            from .chains.router import ROUTER_URL, RouterClient
-            from .data.collectors.engines import _client as _engines_client
+            from .chains.router import RouterClient
             messages = []
             if system:
                 messages.append({"role": "system", "content": system})
             messages.append({"role": "user", "content": augmented_prompt})
 
-            rc = RouterClient(http=_engines_client(), timeout=300.0)
             temp = float(b["temperature"]) if b.get("temperature") is not None else None
             max_tok = int(b.get("max_tokens", 2048))
-            payload = rc.build_body(model, messages, max_tokens=max_tok, temperature=temp, stream=False)
-            req = urllib.request.Request(
-                f"{ROUTER_URL.rstrip('/')}/v1/chat/completions",
-                data=_hub.json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-            )
             try:
+                rc = RouterClient(timeout=300.0)   # its own client: the shared one has a 5 s read timeout
                 with gpu_lock(f"playground: {model}", timeout=300.0):
-                    with urllib.request.urlopen(req, timeout=300.0) as resp:
-                        data = _hub.json.loads(resp.read().decode("utf-8"))
+                    res = rc.chat(model, messages, max_tokens=max_tok, temperature=temp, task=f"AI console · {model}")
                 dt = _hub.time.monotonic() - t0
-                choice = (data.get("choices") or [{}])[0]
-                msg = choice.get("message") or {}
-                content = msg.get("content") or ""
-                thought = msg.get("reasoning_content") or ""
-                usage = data.get("usage") or {}
+                content = res.content or ""
+                thought = res.thinking or ""
+                usage = {k: v for k, v in (("prompt_tokens", res.prompt_tokens),
+                                           ("completion_tokens", res.completion_tokens)) if v is not None}
                 out_tokens = usage.get("completion_tokens") or (len(content) // 4)
                 return {
                     "ok": True,
