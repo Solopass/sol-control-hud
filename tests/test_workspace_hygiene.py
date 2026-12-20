@@ -380,6 +380,8 @@ def test_list_chronological_and_push_all_ready(tmp_path: Path) -> None:
     # Make older/newer files have distinct mtimes after making dirty file newest
     (dirty / "wip.txt").write_text("wip\n", encoding="utf-8")
     os.utime(dirty / "wip.txt", (2_000_000_000, 2_000_000_000))
+    # Untracked .gitignore alone must NOT block push readiness
+    (newer / ".gitignore").write_text("*.log\n", encoding="utf-8")
 
     real_details = wh.get_repo_git_details
     real_git = wh._git

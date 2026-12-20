@@ -1539,7 +1539,13 @@ def run_safe_push_cmds(workspace: Path, emit: EmitFn, stop: threading.Event, app
             continue
         reasons: list[str] = []
         if info["dirty"]:
-            reasons.append(f"{info['dirty']} dirty file(s)")
+            details = get_repo_git_details(folder)
+            blocking_dirty = [
+                (code, rel) for code, rel in details["files"]
+                if not _is_ignored_untracked_gitignore(code, rel)
+            ]
+            if blocking_dirty:
+                reasons.append(f"{len(blocking_dirty)} dirty file(s)")
         if info["behind"]:
             reasons.append(f"behind {info['behind']}")
         ls = _git(folder, "ls-files")
@@ -1793,6 +1799,11 @@ def get_repo_git_details(repo: Path) -> dict:
     return out
 
 
+def _is_ignored_untracked_gitignore(code: str, rel: str) -> bool:
+    """Untracked `.gitignore` files should not hold back a repo from being pushed."""
+    return code == "??" and Path(rel).name.lower() == ".gitignore"
+
+
 def list_git_repos_chronological(workspace: Path) -> list[dict]:
     """Return top-level Git repos sorted most-recently-edited first with sync metadata."""
     items: list[dict] = []
@@ -1801,7 +1812,11 @@ def list_git_repos_chronological(workspace: Path) -> list[dict]:
         if not has_git or err:
             continue
         details = get_repo_git_details(folder)
-        dirty = len(details["files"])
+        blocking_files = [
+            (code, rel) for code, rel in details["files"]
+            if not _is_ignored_untracked_gitignore(code, rel)
+        ]
+        dirty = len(blocking_files)
         safe_remote, remote_reason = (False, details["error"]) if details["error"] else _safe_push_target_check(folder)
         hold_reason = ""
         if details["error"]:
