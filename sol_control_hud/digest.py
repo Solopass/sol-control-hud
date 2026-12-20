@@ -41,15 +41,11 @@ def load_state(path: Path | None = None) -> dict:
 
 
 def save_state(state: dict, path: Path | None = None) -> None:
-    path = path or STATE_FILE
-    tmp = path.with_suffix(".tmp")
+    from .paths import atomic_write_json
     try:
-        tmp.write_text(json.dumps(state), encoding="utf-8")
-        tmp.replace(path)
+        atomic_write_json(path or STATE_FILE, state)
     except OSError:
         pass
-    finally:
-        tmp.unlink(missing_ok=True)
 
 
 def due(now: datetime, state: dict) -> datetime | None:
@@ -144,15 +140,10 @@ def build(db: Path, end: datetime, disks_now: list[dict] | None = None) -> str:
 
 
 def write(text: str, end: datetime, notes_dir: Path | None = None) -> Path:
+    from .paths import atomic_write_text
     notes_dir = notes_dir or NOTES_DIR
-    notes_dir.mkdir(parents=True, exist_ok=True)
     path = notes_dir / f"{week_name(end)} machine.md"
-    tmp = path.with_suffix(".tmp")
-    try:
-        tmp.write_text(text, encoding="utf-8")
-        tmp.replace(path)
-    finally:
-        tmp.unlink(missing_ok=True)
+    atomic_write_text(path, text)
     return path
 
 

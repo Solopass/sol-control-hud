@@ -136,10 +136,8 @@ def read_ledger(path: Path = LEDGER_FILE) -> dict:
 
 
 def write_ledger(data: dict, path: Path = LEDGER_FILE) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    from ..paths import atomic_write_json
+    atomic_write_json(path, data, indent=2)
 
 
 def file_key(path: Path) -> str:

@@ -301,13 +301,11 @@ def load(path: Path | None = None) -> dict:
 
 
 def save(data: dict, path: Path | None = None) -> dict:
+    from .paths import atomic_write_json
     path = path or FILE
     data = merge(data)
     data["rev"] = data.get("rev", 0) + 1
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-    tmp.replace(path)
+    atomic_write_json(path, data, ensure_ascii=False, indent=1)
     return data
 
 

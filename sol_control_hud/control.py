@@ -353,7 +353,8 @@ def chain_op(name: str, op: str, chains_dir: Path | None = None) -> str:
                     if loaded:
                         models_ctl.unload_all(loaded)
             except Exception:
-                pass
+                from .swallow import note
+                note("control.chain_op.unload")
         meta = _front(paths[name])
         if str(meta.get("status") or "").lower() == "running":
             chain_note.set_note_props(paths[name], {"skip_wait": "true"})
@@ -399,7 +400,8 @@ def chain_details(name: str, chains_dir: Path | None = None) -> dict:
                     "events": events[-10:],
                 }
         except Exception:
-            pass
+            from .swallow import note
+            note("control.chain_details.store")
         finally:
             if st is not None:
                 st.close()
@@ -418,7 +420,8 @@ def chain_details(name: str, chains_dir: Path | None = None) -> dict:
                     log_tail.append(line.strip())
             log_tail = log_tail[-12:]
         except Exception:
-            pass
+            from .swallow import note
+            note("control.chain_details.log")
 
     return {
         "ok": True,

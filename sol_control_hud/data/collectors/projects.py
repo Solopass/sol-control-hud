@@ -559,7 +559,8 @@ def project_rows(reg: dict, listening: list[dict] | None = None, wsl_ports: dict
                     "tasks": r_info.get("tasks") or {"total": 0, "open": 0, "resolved": 0},
                 }
         except Exception:
-            pass
+            from ...swallow import note
+            note("projects.project_rows.latest_review")
 
         auto_hunt = False
         if is_repo:
@@ -567,7 +568,8 @@ def project_rows(reg: dict, listening: list[dict] | None = None, wsl_ports: dict
                 from ...chains.project_chains import is_project_hook_installed
                 auto_hunt = is_project_hook_installed(folder)
             except Exception:
-                pass
+                from ...swallow import note
+                note("projects.project_rows.hook_installed")
 
         mine = (reg.get("user") or {}).get(name) or {}
         hidden = mine["hidden"] if isinstance(mine.get("hidden"), bool) else (name in reg["hidden"] or loose)

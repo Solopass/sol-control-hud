@@ -90,7 +90,8 @@ class Store:
             try:
                 self.prune()
             except Exception:
-                pass
+                from .. import swallow
+                swallow.note("store.prune")
 
     def recover_after_restart(self) -> int:
         """Mark active runs whose owner process is gone as interrupted (resumable). Live runs of other processes are left alone."""

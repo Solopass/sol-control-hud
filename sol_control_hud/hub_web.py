@@ -212,10 +212,10 @@ def build_app(self):
         if vault == "OBVLT":
             try:
                 from .chains import file_tools
-                stale = file_tools.scan_stale_notes({"older_than_days": 30, "limit": 100})
-                stale_count = len(stale)
+                stale = file_tools.scan_stale_notes({"days": 30, "limit": 100})
+                stale_count = int(stale.get("count", 0)) if isinstance(stale, dict) else len(stale)
             except Exception:
-                pass
+                _hub._swallowed("hub.notes_list")
         return {"ok": True, "vault": vault, "count": len(items), "stale_count": stale_count, "notes": items}
 
     @app.get("/api/note-content")
@@ -368,11 +368,7 @@ def build_app(self):
     @app.get("/api/media-session")
     def get_media_session() -> dict:
         from .data.collectors import media
-        info = None
-        if hasattr(self, "collectors") and "media" in self.collectors:
-            info = getattr(self.collectors["media"], "_media", None)
-        if info is None:
-            info = media.MediaInfo()
+        info = media.get_media_info()
         target = media.get_media_target()
         menu = media.media_keys_menu(info, target)
         return {
@@ -495,12 +491,15 @@ def build_app(self):
                 messages.append({"role": "system", "content": system})
             messages.append({"role": "user", "content": augmented_prompt})
 
-            temp = float(b["temperature"]) if b.get("temperature") is not None else None
-            max_tok = int(b.get("max_tokens", 2048))
             try:
-                rc = RouterClient(timeout=300.0)   # its own client: the shared one has a 5 s read timeout
+                temp = float(b["temperature"]) if b.get("temperature") not in (None, "") else None
+                max_tok = int(b.get("max_tokens", 2048)) if b.get("max_tokens") not in (None, "") else 2048
+            except (TypeError, ValueError):
+                return {"ok": False, "why": "Invalid temperature or max_tokens"}
+            try:
                 with gpu_lock(f"playground: {model}", timeout=300.0):
-                    res = rc.chat(model, messages, max_tokens=max_tok, temperature=temp, task=f"AI console · {model}")
+                    with RouterClient(timeout=300.0) as rc:   # its own client: the shared one has a 5 s read timeout
+                        res = rc.chat(model, messages, max_tokens=max_tok, temperature=temp, task=f"AI console · {model}")
                 dt = _hub.time.monotonic() - t0
                 content = res.content or ""
                 thought = res.thinking or ""

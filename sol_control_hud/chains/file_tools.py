@@ -347,7 +347,12 @@ def scan_stale_notes(args: dict, ctx=None, policy: Policy | None = None) -> dict
                 continue
 
             try:
-                head = p.read_text(encoding="utf-8-sig", errors="replace")[:2000]
+                checked = check_read(p, policy)
+            except FileToolError:
+                continue
+
+            try:
+                head = checked.read_text(encoding="utf-8-sig", errors="replace")[:2000]
                 fm_m = re.match(r"^---\r?\n(.*?)\r?\n---", head, re.S)
                 fm = yaml.safe_load(fm_m.group(1)) if fm_m else {}
                 if not isinstance(fm, dict):
@@ -358,7 +363,10 @@ def scan_stale_notes(args: dict, ctx=None, policy: Policy | None = None) -> dict
             if fm.get("archive") is False or fm.get("keep") is True or str(fm.get("status", "")).lower() in ("permanent", "active"):
                 continue
 
-            text = read_file(p, policy).get("text", "")
+            try:
+                text = read_file(checked, policy).get("text", "")
+            except FileToolError:
+                continue
             month = mtime.strftime("%Y-%m")
             delta = datetime.now() - mtime
             days_old = int(delta.total_seconds() / 86400)
@@ -405,9 +413,8 @@ def archive_note(args: dict, ctx=None, policy: Policy | None = None) -> dict:
     else:
         new_content = banner + content
 
-    tmp = target.with_suffix(".tmp")
-    tmp.write_text(new_content, encoding="utf-8")
-    os.replace(tmp, target)
+    from ..paths import atomic_write_text
+    atomic_write_text(target, new_content)
     src.unlink()
 
     manifest = dest_dir / "_archived.md"
@@ -512,8 +519,9 @@ def sync_tasks(args: dict, ctx=None, policy: Policy | None = None) -> dict:
             else:
                 new_text = existing_text.rstrip("\r\n") + f"{eol}{eol}## Open{eol}" + eol.join(lines_to_add) + eol
 
+        import threading
         p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(".tmp")
+        tmp = p.with_name(f"{p.stem}.{os.getpid()}.{threading.get_ident()}.tmp")
         try:
             tmp.write_bytes(new_text.encode("utf-8"))
             cur_mtime = p.stat().st_mtime_ns if p.exists() else None

@@ -398,8 +398,8 @@ def _group_name(rel_path: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "-", raw).strip("-") or "root"
 
 
-def _split_repomix_markdown(md_text: str, project_name: str, max_bytes: int = 500_000) -> list[tuple[str, str]]:
-    """Split Repomix markdown into feature-grouped ~500KB files, embedding the full part index in every file."""
+def _split_repomix_markdown(md_text: str, project_name: str, max_bytes: int = 300_000) -> list[tuple[str, str]]:
+    """Split Repomix markdown into feature-grouped ~300KB files, embedding the full part index in every file."""
     m_files = re.search(r"^# Files\r?\n", md_text, re.MULTILINE)
     if not m_files:
         return [(f"{project_name}.md", md_text)]
@@ -494,6 +494,9 @@ def _redact_match(s: str) -> str:
     return f"{s[:4]}…{s[-4:]}"
 
 
+_NON_REDACT_RULES = frozenset({"Dynamic code / shell execution"})
+
+
 def _redact_markdown_content(text: str) -> tuple[str, int]:
     """Replace matched secrets, user paths, LAN IPs, and emails inside '# Files' with [REDACTED_<RULE>]."""
     m_files = re.search(r"^# Files(?: \(in this part\))?\s*$", text, re.MULTILINE)
@@ -508,6 +511,8 @@ def _redact_markdown_content(text: str) -> tuple[str, int]:
             out_lines.append(line)
             continue
         for level, rule, pat in _SECURITY_RULES:
+            if rule in _NON_REDACT_RULES:
+                continue
             tag = "[REDACTED_SECRET]" if level == "RISK" else f"[REDACTED_{rule.upper().replace(' ', '_')}]"
             line, n = pat.subn(tag, line)
             count += n
@@ -619,7 +624,7 @@ def _write_security_report(report_path: Path, project_name: str, scan: dict, red
 
 def pack_project(reg: dict, name: str, compress: bool = False, split: bool = False, redact: bool = False,
                  run=subprocess.run, desktop_dir: Path | None = None) -> dict:
-    """Pack a project with Repomix into Desktop\\Repomix\\<name>.md (or feature-grouped ~500KB parts), copy to clipboard, and create a shortcut."""
+    """Pack a project with Repomix into Desktop\\Repomix\\<name>.md (or feature-grouped ~300KB parts), copy to clipboard, and create a shortcut."""
     try:
         folder = _folder(reg, name)
         cmd = _repomix_cmd()

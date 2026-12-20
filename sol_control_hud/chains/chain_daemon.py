@@ -216,10 +216,8 @@ class Daemon:
             return {"chains": {}, "pending": []}
 
     def _save_state(self) -> None:
-        self.state_file.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.state_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.state, indent=1), encoding="utf-8")
-        os.replace(tmp, self.state_file)
+        from ..paths import atomic_write_json
+        atomic_write_json(self.state_file, self.state, indent=1)
 
     def _file_log(self, msg: str) -> None:
         LLM_DIR.mkdir(parents=True, exist_ok=True)
@@ -632,10 +630,8 @@ class Daemon:
                   "scheduled": sorted(getattr(self, "_scheduled", []), key=lambda s: (s["next"] == "on away", s["next"])),
                   "scoreboard": getattr(self, "_scoreboard", [])}
         try:
-            self.status_file.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.status_file.with_suffix(".tmp")
-            tmp.write_text(json.dumps(status, indent=1), encoding="utf-8")
-            os.replace(tmp, self.status_file)
+            from ..paths import atomic_write_json
+            atomic_write_json(self.status_file, status, indent=1)
         except OSError:
             pass
 

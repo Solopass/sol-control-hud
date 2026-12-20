@@ -471,7 +471,8 @@ class Runner:
                         "updated_at": time.time(),
                     })
                 except Exception:
-                    pass
+                    from ..swallow import note
+                    note("runner._fit_model.write_live_thought")
                 return step.long_model
             ctx = max(ctx or 0, ctx2 or 0)
         raise StepFailure(f"step '{step.id}': the prompt is ~{tokens} tokens but {model} holds {ctx}; split the input "

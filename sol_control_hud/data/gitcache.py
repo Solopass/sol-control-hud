@@ -65,14 +65,17 @@ def porcelain_paths(porcelain: str) -> tuple[str, ...]:
 class RepoCache:
     """folder -> (fingerprint, paths, taken_at, value)."""
 
-    def __init__(self, max_age: float = MAX_AGE_S, clock: Callable[[], float] = time.monotonic, background: bool = False):
+    def __init__(self, max_age: float = MAX_AGE_S, clock: Callable[[], float] = time.monotonic, background: bool = False,
+                 fail_cooldown: float = 300.0):
         """`background`: when an entry is only too old (the repo looks unchanged), return it at once and re-run git on
         one worker thread. Without it every entry taken in the same pass expires together, and the request that finds
         them (a dashboard poll, or the Start / Stop click that forces a fresh list) waited for git in all ~45 repos:
         7-9 s, every 5 minutes (2026-11-19)."""
         self.max_age = max_age
+        self.fail_cooldown = fail_cooldown
         self._clock = clock
         self._items: dict[str, tuple[tuple, tuple, float, object]] = {}
+        self._cooldowns: dict[str, float] = {}
         self._lock = threading.Lock()
         self.background = background
         self._queue: list[tuple[str, Path, Callable, Callable, Callable]] = []
@@ -95,6 +98,9 @@ class RepoCache:
         self._maybe_save()
         with self._lock:
             hit = self._items.get(key)
+            cooling_until = self._cooldowns.get(key, -1e9)
+        if now < cooling_until:
+            return hit[3] if hit else None
         if hit and fingerprint(folder, hit[1]) == hit[0]:
             if now - hit[2] < self.max_age:
                 return hit[3]
@@ -105,13 +111,19 @@ class RepoCache:
 
     def _run(self, key: str, folder: Path, compute, paths, keep, now: float):
         before = fingerprint(folder)                  # taken before running git: a change during it re-runs next time
-        value = compute()
+        try:
+            value = compute()
+        except Exception:
+            with self._lock:
+                self._cooldowns[key] = self._clock() + self.fail_cooldown
+            raise
         if before is not None and keep(value):
             extra = paths(value)
             fp = fingerprint(folder, extra)
             if fp is not None and fp[:_BASE] == before:
                 with self._lock:
                     self._items[key] = (fp, extra, now, value)
+                    self._cooldowns.pop(key, None)
                 self._unsaved = True
                 self._maybe_save()
         return value
@@ -140,9 +152,8 @@ class RepoCache:
             rows = [{"key": k, "fp": list(v[0]), "extra": list(v[1]), "at": now_w - (now_m - v[2]), "value": v[3]}
                     for k, v in self._items.items()]
         try:
-            tmp = self.persist.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"version": 1, "items": rows}), encoding="utf-8")
-            tmp.replace(self.persist)
+            from ..paths import atomic_write_json
+            atomic_write_json(self.persist, {"version": 1, "items": rows})
             self._saved_at, self._unsaved = now_m, False
         except (OSError, TypeError, ValueError):
             from ..swallow import note
@@ -205,9 +216,13 @@ class RepoCache:
         with self._lock:
             if suffix is None:
                 self._items.clear()
+                self._cooldowns.clear()
             else:
-                for k in [k for k in self._items if k.endswith("\\" + suffix.lower())]:
+                suf = "\\" + suffix.lower()
+                for k in [k for k in self._items if k.endswith(suf)]:
                     self._items.pop(k, None)
+                for k in [k for k in self._cooldowns if k.endswith(suf)]:
+                    self._cooldowns.pop(k, None)
 
 
 PORCELAIN = RepoCache()       # `git status --porcelain` text per repo (the ticker's dirty check)

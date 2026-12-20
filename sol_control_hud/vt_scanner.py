@@ -42,7 +42,8 @@ def _load_json(path: Path, default):
         if path.exists():
             return json.loads(path.read_text(encoding="utf-8"))
     except Exception:
-        pass
+        from .swallow import note
+        note("vt_scanner._load_json")
     return default
 
 

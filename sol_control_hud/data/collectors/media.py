@@ -78,10 +78,8 @@ def get_media_target(path: Path | None = None) -> str:
 
 
 def set_media_target(target: str, path: Path | None = None) -> None:
-    p = path or TARGET_FILE
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"target": target}), encoding="utf-8")
-    os.replace(tmp, p)
+    from ...paths import atomic_write_json
+    atomic_write_json(path or TARGET_FILE, {"target": target})
 NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 

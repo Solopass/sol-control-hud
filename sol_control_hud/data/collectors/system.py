@@ -76,7 +76,8 @@ def stability(since: datetime | None = None) -> dict:
         from ...views.crash_dialog import parse_unacknowledged_crashes
         cw_new = len(parse_unacknowledged_crashes())
     except Exception:
-        pass
+        from ...swallow import note
+        note("system.stability.crash_watch")
     return {"available": True, "since": since.isoformat(), "acknowledged": note if ack and since == ack else "",
             "whea": whea, "unexpected_reboots": kp41, "gpu_driver_resets": tdr, "crash_watch_new": cw_new}
 

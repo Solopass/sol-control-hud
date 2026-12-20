@@ -436,9 +436,8 @@ class AwayScreen:
         data = {"pid": os.getpid(), "updated": datetime.fromtimestamp(now).isoformat(timespec="seconds"),
                 "phase": self.view.phase, "guarding": self.guarding and not self.panel, "panel": self.panel}
         try:
-            tmp = HEARTBEAT_F.with_suffix(".tmp")
-            tmp.write_text(json.dumps(data), encoding="utf-8")
-            os.replace(tmp, HEARTBEAT_F)
+            from ..paths import atomic_write_json
+            atomic_write_json(HEARTBEAT_F, data)
         except OSError:
             pass
 

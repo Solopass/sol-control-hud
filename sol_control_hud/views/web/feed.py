@@ -154,7 +154,8 @@ def activity(away_log: Path = LLM_DIR / "away.jsonl", chains_log: Path = LLM_DIR
                 desc_str = f" ({act['desc']})" if act.get("desc") else ""
                 items.append({"time": act["started"][:19], "text": f"task: {act['task']}{desc_str} running", "color": CYAN})
         except Exception:
-            pass
+            from ...swallow import note
+            note("feed.activity.tasks_json")
 
     items = [i for i in items if len(i["time"]) >= 16]
     items.sort(key=lambda i: i["time"], reverse=True)

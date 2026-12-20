@@ -173,10 +173,8 @@ def mark_reviewed(args: dict, ctx=None) -> dict:
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
     for repo, head in done.items():
         markers[repo] = {"commit": head, "reviewed": stamp}
-    MARKERS.parent.mkdir(parents=True, exist_ok=True)
-    tmp = MARKERS.with_suffix(".tmp")
-    tmp.write_text(json.dumps(markers, indent=1), encoding="utf-8")
-    os.replace(tmp, MARKERS)
+    from ..paths import atomic_write_json
+    atomic_write_json(MARKERS, markers, indent=1)
     if ctx is not None:
         ctx.note(f"marked {len(done)} repo(s) as reviewed")
     return {"marked": sorted(Path(r).name for r in done)}

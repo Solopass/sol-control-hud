@@ -402,9 +402,8 @@ class LanInventory:
 
     def _save(self) -> None:
         try:
-            tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self.devices, indent=1), encoding="utf-8")
-            os.replace(tmp, self.path)
+            from ...paths import atomic_write_json
+            atomic_write_json(self.path, self.devices, indent=1)
         except OSError:
             _swallowed("network.LanInventory._save")
 
@@ -548,10 +547,8 @@ def _write_ts_deadline(until: float | None) -> None:
         if until is None:
             TAILSCALE_TIMER_FILE.unlink(missing_ok=True)
             return
-        TAILSCALE_TIMER_FILE.parent.mkdir(parents=True, exist_ok=True)
-        tmp = TAILSCALE_TIMER_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"up_until": until}), encoding="utf-8")
-        os.replace(tmp, TAILSCALE_TIMER_FILE)
+        from ...paths import atomic_write_json
+        atomic_write_json(TAILSCALE_TIMER_FILE, {"up_until": until})
     except OSError:
         _swallowed("network.tailscale.timer_write")
 
@@ -574,7 +571,8 @@ def _tailscale_backend_up(force: bool = False) -> bool:
             if r.returncode == 0 and r.stdout.strip():
                 up = json.loads(r.stdout).get("BackendState") == "Running"
         except Exception:
-            pass
+            from ...swallow import note
+            note("network._tailscale_backend_up")
     with _ts_lock:
         _ts_backend_cache["at"] = now
         _ts_backend_cache["up"] = up
@@ -697,7 +695,8 @@ def tailscale_auto_close() -> dict:
         try:
             subprocess.run([str(TAILSCALE_EXE), "down"], capture_output=True, timeout=10, creationflags=flags)
         except Exception:
-            pass
+            from ...swallow import note
+            note("network.tailscale_auto_close.down")
     try:
         import psutil
         for p in psutil.process_iter(["name"]):

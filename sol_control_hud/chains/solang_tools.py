@@ -307,7 +307,8 @@ class StateManager:
             if path.exists():
                 return json.loads(path.read_text(encoding="utf-8"))
         except Exception:
-            pass
+            from ..swallow import note
+            note("solang_tools.load")
         return {"offset": 0, "processed": {}, "runs": []}
 
     @staticmethod
@@ -360,7 +361,8 @@ def ensure_solang_running(base_url: str = SOLANG_DEFAULT_URL) -> bool:
         try:
             subprocess.Popen([bun_exe, "server.ts"], cwd=str(SOLANG_DIR), creationflags=flags)
         except Exception:
-            pass
+            from ..swallow import note
+            note("solang_tools.ensure_solang_running")
 
         # Wait up to 6 seconds
         for _ in range(12):

@@ -268,8 +268,9 @@ def solve_with_gemini(
             try:
                 resp = local_client.post(url, json=payload)
                 if resp.status_code == 429:
-                    raise GeminiRateLimitError(f"Rate limited (429): {resp.text}")
-                resp.raise_for_status()
+                    raise GeminiRateLimitError(_scrub(f"Rate limited (429): {resp.text}", key))
+                if resp.status_code >= 400:
+                    raise GeminiError(_scrub(f"HTTP {resp.status_code}: {resp.text[:300]}", key))
                 data = resp.json()
                 candidates = data.get("candidates") or []
                 if not candidates:

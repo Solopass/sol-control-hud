@@ -50,7 +50,8 @@ def get_overnight_state() -> dict:
                 st.setdefault("selected_chains", [])
                 return st
         except Exception:
-            pass
+            from ..swallow import note
+            note("overnight.get_overnight_state")
     return {
         "active": False,
         "queue": [],
@@ -228,7 +229,8 @@ def _check_and_advance_locked(chains_dir: Path | None = None) -> dict:
                 if current in pending:
                     is_current_done = False
         except Exception:
-            pass
+            from ..swallow import note
+            note("overnight._check_and_advance_locked.chains_json")
 
     if not is_current_done:
         return state
@@ -284,7 +286,8 @@ def _check_and_advance_locked(chains_dir: Path | None = None) -> dict:
             try:
                 subprocess.Popen(["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"])
             except Exception:
-                pass
+                from ..swallow import note
+                note("overnight._check_and_advance_locked.sleep")
 
     return state
 

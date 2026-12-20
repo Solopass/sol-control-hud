@@ -184,10 +184,13 @@ def series(path: Path, hours: float, now: float | None = None, max_points: int =
         return {"t": [], **{c: [] for c in COLS}}
     span = hours * 3600
     bucket = max(60, int(span / max_points // 60 * 60))          # 24 h -> 2-min buckets, 7 d -> 15-min buckets
-    with _connect(path) as con:
+    con = _connect(path)
+    try:
         rows = con.execute(
             f"SELECT (t / {bucket}) * {bucket} AS b, AVG(gpu), AVG(vram), AVG(ram), AVG(cpu), AVG(temp), AVG(hotspot), "
             f"AVG(down), AVG(up) FROM minutes WHERE t >= ? GROUP BY b ORDER BY b", (now - span,)).fetchall()
+    finally:
+        con.close()
     out = {"t": [r[0] + bucket / 2 for r in rows]}
     for i, c in enumerate(COLS, start=1):
         out[c] = [None if r[i] is None else round(r[i], 2) for r in rows]
@@ -202,11 +205,14 @@ def week(path: Path, now: float | None = None, days: int = 7) -> dict:
              "crashes": 0, "spills": 0, "spills_slow": 0, "hotspot_max": None, "vram_max": None, "gpu_avg": None, "disks": {}, "covered_hours": 0.0}
     if not path.exists():
         return empty
-    with _connect(path) as con:
+    con = _connect(path)
+    try:
         ev = con.execute("SELECT t, kind, name, detail FROM events WHERE t >= ? ORDER BY t", (since,)).fetchall()
         peaks = con.execute("SELECT MAX(hotspot_max), MAX(vram_max), AVG(gpu), COUNT(*) FROM minutes WHERE t >= ?", (since,)).fetchone()
         first = con.execute("SELECT disks FROM minutes WHERE t >= ? AND disks IS NOT NULL ORDER BY t LIMIT 1", (since,)).fetchone()
         last = con.execute("SELECT disks FROM minutes WHERE t >= ? AND disks IS NOT NULL ORDER BY t DESC LIMIT 1", (since,)).fetchone()
+    finally:
+        con.close()
     out = dict(empty)
     start = None
     for t, kind, name, detail in ev:

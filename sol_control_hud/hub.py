@@ -704,7 +704,8 @@ class Hub:
                 overnight.check_and_advance()
                 overnight.check_monitor_off_trigger()
             except Exception:
-                pass
+                from .swallow import note
+                note("hub._pump.overnight")
 
         self.root.after(250, self._pump)
 

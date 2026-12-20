@@ -65,8 +65,19 @@ class RouterClient:
         self.base_url = base_url.rstrip("/")
         self.registry = load_registry() if registry is None else registry
         self.allow_fallback = allow_fallback
+        self._owns_http = http is None
         self.http = http or httpx.Client(timeout=httpx.Timeout(timeout, connect=10.0))
         self._models: tuple[float, dict[str, dict]] | None = None
+
+    def close(self) -> None:
+        if getattr(self, "_owns_http", False) and getattr(self, "http", None) is not None:
+            self.http.close()
+
+    def __enter__(self) -> "RouterClient":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
 
     # ---- what the router serves
     def models(self, max_age: float = 15.0) -> dict[str, dict]:
@@ -224,9 +235,11 @@ class RouterClient:
                     "thinking_s": thinking_s,
                 })
             except Exception:
-                pass
+                from .. import swallow
+                swallow.note("router._publish_thought")
 
         _publish_thought(True, "thinking" if reasoning != "off" else "generating")
+        final_phase = "done"
         retries_50x = 3
         try:
             while True:
@@ -247,7 +260,7 @@ class RouterClient:
                                 ABORT_FLAG.unlink(missing_ok=True)
                             except OSError:
                                 pass
-                            _publish_thought(False, "aborted")
+                            final_phase = "aborted"
                             from .workflow import Cancelled
                             raise Cancelled("inference aborted by user")
                         if not line.startswith("data:"):
@@ -273,13 +286,20 @@ class RouterClient:
                 break
         except (httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError, httpx.WriteError) as e:
             # the router restarted mid-answer (Away <-> Desk switch, game guard, wake): the step runs again later
+            final_phase = "error"
             raise ModelUnavailable(f"the engine stopped mid-answer ({type(e).__name__}); the step runs again when it's back") from e
         except httpx.HTTPError as e:
+            final_phase = "error"
             raise LLMError(f"{type(e).__name__}: {e}") from e
         except ValueError as e:
+            final_phase = "error"
             raise LLMError(f"bad reply from the router: {e}") from e
+        except BaseException:
+            if final_phase == "done":
+                final_phase = "error"
+            raise
         finally:
-            _publish_thought(False, "done")
+            _publish_thought(False, final_phase)
         final_th, final_cnt, _ = _get_thinking_and_content()
         return ChatResult(content=final_cnt, finish_reason=finish, prompt_tokens=usage.get("prompt_tokens"),
                           completion_tokens=usage.get("completion_tokens"), thinking=final_th, model=engine_model)

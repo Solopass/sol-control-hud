@@ -197,10 +197,12 @@ def _embed_one(client: httpx.Client, text: str, max_retries: int = 5) -> bytes:
     while attempts < 4:
         try:
             r = client.post(EMBED_URL, json={"model": EMBED_MODEL, "input": text})
-            if r.status_code >= 500 and len(text) > 200:
-                text, err = text[:len(text) // 2], r.text[:200]
-                attempts += 1
-                continue
+            if r.status_code in (400, 413) or r.status_code >= 500:
+                if len(text) > 200:
+                    text, err = text[:len(text) // 2], r.text[:200]
+                    attempts += 1
+                    continue
+                raise IndexError_(f"embedder at {EMBED_URL} failed (HTTP {r.status_code}): {r.text[:200]}")
             r.raise_for_status()
             return _unit(r.json()["data"][0]["embedding"])
         except (httpx.TransportError, ConnectionError) as e:

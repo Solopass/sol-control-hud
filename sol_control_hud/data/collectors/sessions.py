@@ -100,17 +100,19 @@ def _read_sessions(
         uri = f"file:///{ag_db.resolve().as_posix().lstrip('/')}?mode=ro"
         try:
             conn = sqlite3.connect(uri, uri=True, timeout=1.5)
-            conn.row_factory = sqlite3.Row
-            rows = conn.execute(
-                """
-                SELECT title, workspace_uris, status, last_modified_time
-                FROM conversation_summaries
-                WHERE COALESCE(parent_conversation_id, '') = ''
-                ORDER BY last_modified_time DESC
-                LIMIT 40
-                """
-            ).fetchall()
-            conn.close()
+            try:
+                conn.row_factory = sqlite3.Row
+                rows = conn.execute(
+                    """
+                    SELECT title, workspace_uris, status, last_modified_time
+                    FROM conversation_summaries
+                    WHERE COALESCE(parent_conversation_id, '') = ''
+                    ORDER BY last_modified_time DESC
+                    LIMIT 40
+                    """
+                ).fetchall()
+            finally:
+                conn.close()
             for r in rows:
                 running = r["status"] == "CASCADE_RUN_STATUS_RUNNING"
                 for proj in _project_from_uri(r["workspace_uris"] or "", workspace_root):

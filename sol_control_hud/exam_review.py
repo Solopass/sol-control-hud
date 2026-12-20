@@ -786,7 +786,8 @@ class ReviewWatcher:
                     self._last_png_bytes = png
                     images.append(png)
                 except Exception:
-                    pass
+                    from .swallow import note
+                    note("exam_review.retry_gemini.grab_png")
             images.extend(self._additional_snips)
         if not images:
             return {"ok": False, "why": "No screenshot in memory"}
@@ -871,7 +872,8 @@ class ReviewWatcher:
                 try:
                     self._on_item(revised_item)
                 except Exception:
-                    pass
+                    from .swallow import note
+                    note("exam_review.retry_gemini.on_item")
             return {"ok": True, "why": done_text, "item": revised_item}
         except Exception as e:
             err_msg = f"Gemini retry failed: {type(e).__name__}: {str(e)[:160]}"
@@ -1068,7 +1070,8 @@ class ReviewWatcher:
                 try:
                     self._on_item(item)
                 except Exception:
-                    pass
+                    from .swallow import note
+                    note("exam_review._process.on_item")
             return True
         except LockTimeout:
             return False

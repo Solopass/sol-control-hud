@@ -192,13 +192,16 @@ def read_live_thought(path: Path = THOUGHT_FILE, max_age_s: float = 45.0) -> dic
 
 def write_live_thought(data: dict, path: Path = THOUGHT_FILE) -> None:
     """Write thought stream chunk atomically."""
+    tmp = path.with_name(f"{path.stem}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         tmp.replace(path)
     except OSError:
-        pass
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 _parsed: dict[str, tuple[tuple, dict]] = {}     # log path -> ((size, mtime_ns), parse of its tail)

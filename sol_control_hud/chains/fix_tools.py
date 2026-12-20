@@ -296,10 +296,8 @@ def ledger_read() -> list[dict]:
 
 
 def ledger_write(entries: list[dict]) -> None:
-    WORKTREES.mkdir(parents=True, exist_ok=True)
-    tmp = _ledger_path().with_suffix(".tmp")
-    tmp.write_text(json.dumps(entries, indent=1), encoding="utf-8")
-    os.replace(tmp, _ledger_path())
+    from ..paths import atomic_write_json
+    atomic_write_json(_ledger_path(), entries, indent=1)
 
 
 def ledger_update(path: str, **fields) -> None:
@@ -480,7 +478,7 @@ def parse_summary(out: str, stack: str = "") -> dict:
         return {
             "passed": passed, "failed": failed, "skipped": skipped,
             "deselected": 0, "xfailed": 0, "xpassed": 0, "errors": 0,
-            "has_summary": passed > 0, "probe": "ok",
+            "has_summary": (passed + failed) > 0, "probe": "ok",
         }
     last = ""
     for ln in reversed(out.splitlines()):
@@ -488,7 +486,7 @@ def parse_summary(out: str, stack: str = "") -> dict:
             last = ln
             break
     res = {k: (int(m.group(1)) if (m := re.search(rx, last)) else 0) for k, rx in _COUNT.items()}
-    res["has_summary"] = bool(last) and res["passed"] > 0
+    res["has_summary"] = bool(last) and (res["passed"] + res["failed"] + res["errors"]) > 0
     probe = re.search(r"SOL_FIX_PROBE (OK|MISSING|BAD)", out)
     res["probe"] = probe.group(1).lower() if probe else "missing"
     return res
@@ -514,8 +512,10 @@ def run_tests(cfg: dict, entry: dict, abort, timeout: int = TEST_TIMEOUT) -> dic
             import win32api
             import win32job
             handle = win32api.OpenProcess(0x1F0FFF, False, proc.pid)
-            win32job.AssignProcessToJobObject(job, handle)
-            win32api.CloseHandle(handle)
+            try:
+                win32job.AssignProcessToJobObject(job, handle)
+            finally:
+                win32api.CloseHandle(handle)
         except Exception:  # noqa: BLE001 - taskkill /T is the fallback
             pass
     created = None
@@ -541,10 +541,14 @@ def run_tests(cfg: dict, entry: dict, abort, timeout: int = TEST_TIMEOUT) -> dic
                 break
             time.sleep(1)
         reader.join(10)
-        proc.stdout.close()
     finally:
         if proc.poll() is None:
             _kill_tree(proc, job, {"stack": cfg["stack"]}, runid)
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
         ledger_update(entry["path"], test_pid=None, test_pid_created=None)
         if job is not None:
             try:
@@ -755,7 +759,8 @@ def edit_queue(path: Path, mutate, retries: int = 3) -> bool:
         new = mutate(text)
         if new == text:
             return True
-        tmp = path.with_suffix(".tmp")
+        import threading
+        tmp = path.with_name(f"{path.stem}.{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text(new, encoding="utf-8", newline="")
         if os.stat(path).st_mtime_ns == before:
             os.replace(tmp, path)
