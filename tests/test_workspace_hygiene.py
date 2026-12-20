@@ -303,6 +303,10 @@ def test_parse_porcelain_branch_and_quoted_spaces(tmp_path: Path) -> None:
     assert wh._parse_porcelain_branch("## No commits yet on main") == ("main", 0, 0)
     assert wh._parse_porcelain_branch("## HEAD (no branch)") == ("HEAD (detached)", 0, 0)
     assert wh._parse_porcelain_branch("## main...origin/main [ahead 3, behind 1]") == ("main", 3, 1)
+    assert wh._parse_porcelain_upstream("## main...origin/main [ahead 3, behind 1]") == ("origin", "main")
+    assert wh._parse_porcelain_upstream("## main...upstream/feature/x [ahead 1]") == ("upstream", "feature/x")
+    assert wh._parse_porcelain_upstream("## main") is None
+    assert wh._parse_porcelain_upstream("## HEAD (no branch)") is None
 
     repo = tmp_path / "space-repo"
     subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
@@ -387,8 +391,8 @@ def test_list_chronological_and_push_all_ready(tmp_path: Path) -> None:
     real_git = wh._git
     pushed: list[str] = []
 
-    def _fake_details(r: Path) -> dict:
-        d = real_details(r)
+    def _fake_details(r: Path, **_kw: object) -> dict:
+        d = real_details(r, **_kw)
         if r == newer:
             d["ahead"] = 2
             d["last_ts"] = 1_900_000_000.0
@@ -414,6 +418,25 @@ def test_list_chronological_and_push_all_ready(tmp_path: Path) -> None:
         results = wh.git_push_all_ready(tmp_path)
         assert pushed == ["newer-repo", "older-repo"]
         assert [(n, ok) for n, ok, _ in results] == [("newer-repo", True), ("older-repo", True)]
+
+        # Passing ready_repos skips re-scanning the workspace
+        pushed.clear()
+        calls: list[Path] = []
+        real_list = wh.list_git_repos_chronological
+
+        def _fail_if_called(ws: Path) -> list[dict]:
+            calls.append(ws)
+            return real_list(ws)
+
+        wh.list_git_repos_chronological = _fail_if_called  # type: ignore[assignment]
+        try:
+            ready_subset = [x for x in ordered if x["safe_to_push"]]
+            results2 = wh.git_push_all_ready(tmp_path, ready_repos=ready_subset)
+            assert calls == []
+            assert pushed == ["newer-repo", "older-repo"]
+            assert [(n, ok) for n, ok, _ in results2] == [("newer-repo", True), ("older-repo", True)]
+        finally:
+            wh.list_git_repos_chronological = real_list  # type: ignore[assignment]
     finally:
         wh.get_repo_git_details = real_details  # type: ignore[assignment]
         wh._git = real_git  # type: ignore[assignment]
