@@ -2137,6 +2137,106 @@ def git_commit_selected(repo: Path, paths_to_commit: list[str], message: str) ->
     return True, summary
 
 
+def get_file_diff_preview(repo: Path, rel_path: str, code: str = "", max_lines: int = 120) -> str:
+    """Return a compact diff (or untracked file preview) for display in Git Actions."""
+    fp = repo / rel_path
+    if code == "??":
+        try:
+            if not fp.is_file():
+                return f"(not a regular file: {rel_path})"
+            if fp.suffix.lower() in BINARY_SUFFIXES:
+                return f"(binary file: {rel_path}, {_fmt_bytes(fp.stat().st_size)})"
+            raw = fp.read_bytes()[:64 * 1024]
+            if b"\0" in raw:
+                return f"(binary file: {rel_path})"
+            text = raw.decode("utf-8", errors="replace")
+            lines = text.splitlines()
+            hdr = f"=== New untracked file: {rel_path} ==="
+            body = lines[:max_lines]
+            if len(lines) > max_lines:
+                body.append(f"… ({len(lines) - max_lines} more lines truncated)")
+            return "\n".join([hdr, *(f"+{ln}" for ln in body)])
+        except OSError as exc:
+            return f"(could not read {rel_path}: {exc})"
+
+    try:
+        res = _git(repo, "diff", "HEAD", "--", rel_path, timeout=8.0)
+        text = res.stdout if res.returncode == 0 else ""
+        if not text.strip():
+            res2 = _git(repo, "diff", "--cached", "--", rel_path, timeout=8.0)
+            text = res2.stdout if res2.returncode == 0 else ""
+        if not text.strip():
+            res3 = _git(repo, "diff", "--", rel_path, timeout=8.0)
+            text = res3.stdout if res3.returncode == 0 else ""
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return f"(git diff failed: {exc})"
+    if not text.strip():
+        return f"(no text diff available for {rel_path})"
+    lines = text.splitlines()
+    if len(lines) > max_lines:
+        extra = len(lines) - max_lines
+        lines = lines[:max_lines] + [f"… ({extra} more lines truncated)"]
+    return "\n".join(lines)
+
+
+def find_gitignore_only_repos(workspace: Path) -> list[dict]:
+    """Find top-level Git repos where the ONLY changed/untracked file is root `.gitignore`."""
+    git_folders: list[Path] = []
+    for folder in _iter_project_dirs(workspace):
+        has_git, err = _has_git(folder)
+        if has_git and not err:
+            git_folders.append(folder)
+    if not git_folders:
+        return []
+
+    def _check(folder: Path) -> dict | None:
+        details = get_repo_git_details(folder, include_branches=False)
+        if details["error"] or len(details["files"]) != 1:
+            return None
+        code, rel = details["files"][0]
+        if rel.replace("\\", "/") != ".gitignore":
+            return None
+        return {
+            "name": folder.name,
+            "path": folder,
+            "code": code,
+            "rel": rel,
+            "branch": details["branch"],
+            "last_ts": details["last_ts"],
+            "last_label": _fmt_short_ts(details["last_ts"]),
+        }
+
+    if len(git_folders) <= 1:
+        rows = [_check(f) for f in git_folders]
+    else:
+        with ThreadPoolExecutor(max_workers=min(8, len(git_folders))) as pool:
+            rows = list(pool.map(_check, git_folders))
+    out = [r for r in rows if r is not None]
+    out.sort(key=lambda r: (r["last_ts"], r["name"].lower()), reverse=True)
+    return out
+
+
+def batch_commit_gitignore(
+    repos: list[dict],
+    message: str = "chore: update .gitignore",
+    emit: EmitFn | None = None,
+    stop: threading.Event | None = None,
+) -> list[tuple[str, bool, str]]:
+    """Commit only `.gitignore` in each repo returned by `find_gitignore_only_repos`."""
+    results: list[tuple[str, bool, str]] = []
+    for item in repos:
+        if stop and stop.is_set():
+            if emit:
+                emit("[WARN] Batch .gitignore commit cancelled by user.", "warn")
+            break
+        name = item["name"]
+        ok, msg = git_commit_selected(item["path"], [item["rel"]], message)
+        results.append((name, ok, msg))
+        if emit:
+            emit(f"[{'OK' if ok else 'FAIL'}] {name}: {msg}", "ok" if ok else "fail")
+    return results
+
+
 def git_safe_push(repo: Path) -> tuple[bool, str]:
     """Run risky-filename, secret, and remote checks before pushing (never --force)."""
     try:
@@ -2348,15 +2448,18 @@ def launch_gui(workspace: Path) -> int:
             return f"{info['name']}  [{' · '.join(tags)} | {info['last_label']}]"
 
         label_to_name: dict[str, str] = {}
+        all_entries_ref: dict[str, list[dict]] = {"items": []}
 
         win = tk.Toplevel(root)
         win.title("SOL Git Actions — Chronological Workbench")
-        win.geometry("820x640")
-        win.minsize(680, 520)
+        win.geometry("920x740")
+        win.minsize(740, 580)
         win.configure(bg=BG)
         win.transient(root)
 
         repo_var = tk.StringVar(value="Scanning workspace repos…")
+        filter_mode_var = tk.StringVar(value="Needs Attention")
+        filter_count_var = tk.StringVar(value="")
         branch_var = tk.StringVar(value="")
         new_branch_var = tk.StringVar(value="")
         merge_branch_var = tk.StringVar(value="")
@@ -2366,6 +2469,7 @@ def launch_gui(workspace: Path) -> int:
         file_vars: list[tuple[tk.BooleanVar, str]] = []
         busy = {"flag": False}
         refresh_seq = {"n": 0}
+        diff_seq = {"n": 0}
 
         def _safe_after(fn: Callable[[], None]) -> None:
             try:
@@ -2385,8 +2489,15 @@ def launch_gui(workspace: Path) -> int:
 
         hdr = tk.Frame(win, bg=PANEL, highlightthickness=1, highlightbackground=BORDER)
         hdr.pack(fill="x", padx=12, pady=(12, 8))
-        tk.Label(hdr, text="Repository (newest first):", bg=PANEL, fg=DIM, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(12, 6), pady=10)
-        repo_cb = ttk.Combobox(hdr, textvariable=repo_var, values=["Scanning workspace repos…"], state="disabled", width=44)
+        tk.Label(hdr, text="Filter:", bg=PANEL, fg=DIM, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(10, 4), pady=10)
+        filter_cb = ttk.Combobox(
+            hdr, textvariable=filter_mode_var,
+            values=["Needs Attention", "Ahead", "Dirty", "All"],
+            state="readonly", width=15,
+        )
+        filter_cb.pack(side="left", padx=(0, 4), pady=8)
+        tk.Label(hdr, textvariable=filter_count_var, bg=PANEL, fg=CYAN, font=("Consolas", 8)).pack(side="left", padx=(0, 8))
+        repo_cb = ttk.Combobox(hdr, textvariable=repo_var, values=["Scanning workspace repos…"], state="disabled", width=36)
         repo_cb.pack(side="left", padx=(0, 8), pady=8)
 
         # Status line
@@ -2473,14 +2584,60 @@ def launch_gui(workspace: Path) -> int:
         tk.Button(cm_hdr, text="None", command=lambda: toggle_all(False), bg=PANEL, fg=DIM, relief="flat", font=("Segoe UI", 8), padx=6).pack(side="right", padx=(4, 0))
         tk.Button(cm_hdr, text="All", command=lambda: toggle_all(True), bg=PANEL, fg=FG, relief="flat", font=("Segoe UI", 8), padx=6).pack(side="right")
 
-        f_canvas = tk.Canvas(cm_card, bg=BG, highlightthickness=0, height=180)
+        f_canvas = tk.Canvas(cm_card, bg=BG, highlightthickness=0, height=150)
         f_scroll = ttk.Scrollbar(cm_card, orient="vertical", command=f_canvas.yview)
         f_inner = tk.Frame(f_canvas, bg=BG)
         f_inner.bind("<Configure>", lambda _e: f_canvas.configure(scrollregion=f_canvas.bbox("all")))
         f_canvas.create_window((0, 0), window=f_inner, anchor="nw")
         f_canvas.configure(yscrollcommand=f_scroll.set)
-        f_canvas.pack(side="top", fill="both", expand=True, padx=10, pady=(0, 8))
+        f_canvas.pack(side="top", fill="both", expand=True, padx=10, pady=(0, 6))
         f_scroll.place(in_=f_canvas, relx=1.0, rely=0.0, relheight=1.0, anchor="ne")
+
+        # Inline diff preview
+        diff_hdr = tk.Label(cm_card, text="DIFF PREVIEW (click 'Diff' on any file above)", bg=CARD, fg=DIM, font=("Segoe UI", 8, "bold"), anchor="w")
+        diff_hdr.pack(fill="x", padx=10, pady=(2, 2))
+        diff_box = scrolledtext.ScrolledText(
+            cm_card, bg="#0a0f14", fg=FG, font=("Consolas", 8),
+            relief="flat", height=8, wrap="none", state="disabled", padx=8, pady=4,
+        )
+        diff_box.pack(fill="x", padx=10, pady=(0, 8))
+        diff_box.tag_config("add", foreground=GREEN)
+        diff_box.tag_config("del", foreground=RED)
+        diff_box.tag_config("hunk", foreground=CYAN)
+        diff_box.tag_config("hdr", foreground=DIM)
+
+        def _set_diff_text(content: str, title: str = "DIFF PREVIEW") -> None:
+            diff_hdr.config(text=title)
+            diff_box.configure(state="normal")
+            diff_box.delete("1.0", "end")
+            for ln in content.splitlines():
+                if ln.startswith("+++") or ln.startswith("---") or ln.startswith("diff ") or ln.startswith("index ") or ln.startswith("==="):
+                    tag = "hdr"
+                elif ln.startswith("@@"):
+                    tag = "hunk"
+                elif ln.startswith("+"):
+                    tag = "add"
+                elif ln.startswith("-"):
+                    tag = "del"
+                else:
+                    tag = ""
+                diff_box.insert("end", ln + "\n", tag if tag else ())
+            diff_box.configure(state="disabled")
+
+        def show_file_diff(rel_path: str, code: str) -> None:
+            rname = _cur_repo_name()
+            if not rname:
+                return
+            rpath = ws_path / rname
+            diff_seq["n"] += 1
+            seq = diff_seq["n"]
+            _set_diff_text("Loading diff…", f"DIFF PREVIEW — {rel_path}")
+
+            def _worker() -> None:
+                text = get_file_diff_preview(rpath, rel_path, code=code)
+                _safe_after(lambda: _set_diff_text(text, f"DIFF PREVIEW — {rel_path}") if seq == diff_seq["n"] else None)
+
+            threading.Thread(target=_worker, daemon=True).start()
 
         msg_row = tk.Frame(cm_card, bg=CARD)
         msg_row.pack(fill="x", padx=10, pady=(0, 10))
@@ -2514,31 +2671,51 @@ def launch_gui(workspace: Path) -> int:
             cb_state = "disabled" if (state or not label_to_name) else "readonly"
             repo_cb.configure(state=cb_state)
             push_btn.configure(state=btn_state if label_to_name else "disabled")
+            commit_push_btn.configure(state=btn_state if label_to_name else "disabled")
             push_all_btn.configure(state=btn_state if label_to_name else "disabled")
+            gi_batch_btn.configure(state=btn_state if label_to_name else "disabled")
             commit_btn.configure(state=btn_state if label_to_name else "disabled")
             refresh_btn.configure(state=btn_state)
             if text:
                 info_var.set(text)
 
-        def _apply_repo_list(entries: list[dict], keep_name: str | None = None) -> None:
+        def _filtered_entries(entries: list[dict]) -> list[dict]:
+            mode = filter_mode_var.get()
+            if mode == "Ahead":
+                return [e for e in entries if e["ahead"] > 0]
+            if mode == "Dirty":
+                return [e for e in entries if e["dirty"] > 0]
+            if mode == "Needs Attention":
+                return [e for e in entries if e["ahead"] > 0 or e["behind"] > 0 or e["dirty"] > 0]
+            return list(entries)
+
+        def _apply_repo_list(entries: list[dict], keep_name: str | None = None, *, allow_fallback: bool = True) -> None:
+            all_entries_ref["items"] = list(entries)
+            shown = _filtered_entries(entries)
+            if not shown and entries and allow_fallback and filter_mode_var.get() != "All":
+                filter_mode_var.set("All")
+                shown = list(entries)
+            filter_count_var.set(f"{len(shown)}/{len(entries)}")
             label_to_name.clear()
             new_values: list[str] = []
             selected_lbl = ""
-            for entry in entries:
+            for entry in shown:
                 lbl = _format_repo_label(entry)
                 label_to_name[lbl] = entry["name"]
                 new_values.append(lbl)
                 if keep_name and entry["name"] == keep_name:
                     selected_lbl = lbl
             if not new_values:
-                repo_cb["values"] = ["(no Git repos found)"]
-                repo_var.set("(no Git repos found)")
-                info_var.set(f"No Git repositories found in: {ws_path}")
+                msg = f"(no repos match '{filter_mode_var.get()}')" if entries else "(no Git repos found)"
+                repo_cb["values"] = [msg]
+                repo_var.set(msg)
+                info_var.set(f"No matching repositories for filter '{filter_mode_var.get()}'.")
                 _set_busy(False)
                 for w in f_inner.winfo_children():
                     w.destroy()
                 file_vars.clear()
-                tk.Label(f_inner, text=f"No Git repositories found in {ws_path}", bg=BG, fg=AMBER, font=("Consolas", 9)).pack(anchor="w", padx=8, pady=8)
+                _set_diff_text("", "DIFF PREVIEW")
+                tk.Label(f_inner, text=msg, bg=BG, fg=AMBER, font=("Consolas", 9)).pack(anchor="w", padx=8, pady=8)
                 return
             repo_cb["values"] = new_values
             if selected_lbl:
@@ -2546,6 +2723,118 @@ def launch_gui(workspace: Path) -> int:
             else:
                 repo_var.set(new_values[0])
             _set_busy(False)
+
+        def _on_filter_changed(*_args: object) -> None:
+            if not all_entries_ref["items"]:
+                return
+            _apply_repo_list(all_entries_ref["items"], keep_name=_cur_repo_name(), allow_fallback=False)
+            if label_to_name:
+                refresh_repo()
+
+        def do_commit_and_push() -> None:
+            if busy["flag"]:
+                return
+            rname = _cur_repo_name()
+            if not rname:
+                return
+            chosen = [p for v, p in file_vars if v.get()]
+            msg = msg_var.get().strip()
+            if not chosen:
+                messagebox.showwarning("Commit & Push", "Check at least one file to commit.", parent=win)
+                return
+            if not msg:
+                messagebox.showwarning("Commit & Push", "Enter a commit message.", parent=win)
+                return
+            preview = "\n".join(chosen[:10]) + ("\n…" if len(chosen) > 10 else "")
+            if not messagebox.askyesno(
+                "Confirm Commit & Push",
+                f"Commit {len(chosen)} file(s) and Safe Push {rname}? (never --force)\n\n{preview}\n\nMessage: {msg}",
+                parent=win,
+            ):
+                return
+            rpath = _cur_repo()
+            _set_busy(True, f"Committing & pushing {rname}…")
+
+            def _worker() -> None:
+                ok_c, out_c = git_commit_selected(rpath, chosen, msg)
+                if not ok_c:
+                    def _fail_c() -> None:
+                        _set_busy(False)
+                        _log(f"{rname} commit failed: {out_c}", "fail")
+                        status_var.set(out_c)
+                        messagebox.showerror("Commit Failed", out_c, parent=win)
+                        refresh_repo()
+                    _safe_after(_fail_c)
+                    return
+                ok_p, out_p = git_safe_push(rpath)
+
+                def _done() -> None:
+                    _set_busy(False)
+                    msg_var.set("")
+                    _log(f"{rname}: {out_c}", "ok")
+                    _log(f"{rname}: {out_p}", "ok" if ok_p else "fail")
+                    status_var.set(out_p if ok_p else f"Committed, push blocked: {out_p}")
+                    if not ok_p:
+                        messagebox.showwarning("Committed — Push Blocked / Failed", f"Commit succeeded:\n{out_c}\n\nPush failed:\n{out_p}", parent=win)
+                    _reload_repo_list_async(keep_name=rname)
+
+                _safe_after(_done)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        def do_batch_gitignore() -> None:
+            if busy["flag"]:
+                return
+            _set_busy(True, "Scanning for .gitignore-only repos…")
+
+            def _scan_worker() -> None:
+                gi_repos = find_gitignore_only_repos(ws_path)
+
+                def _confirm() -> None:
+                    if not gi_repos:
+                        _set_busy(False)
+                        messagebox.showinfo("Commit .gitignore", "No repos found where .gitignore is the ONLY changed file.", parent=win)
+                        refresh_repo()
+                        return
+                    lines = [f"Commit ONLY .gitignore in {len(gi_repos)} repo(s) with message:\n  \"chore: update .gitignore\"\n"]
+                    for r in gi_repos[:15]:
+                        lines.append(f"  • {r['name']} ([{r['code']}] {r['rel']})")
+                    if len(gi_repos) > 15:
+                        lines.append(f"  … and {len(gi_repos) - 15} more")
+                    if not messagebox.askyesno("Confirm Batch .gitignore Commit", "\n".join(lines), parent=win):
+                        _set_busy(False)
+                        refresh_repo()
+                        return
+                    _set_busy(True, f"Committing .gitignore in {len(gi_repos)} repo(s)…")
+
+                    def _apply_worker() -> None:
+                        results = batch_commit_gitignore(
+                            gi_repos,
+                            emit=lambda text, tag="info": msg_queue.put((tag, f"[gitignore-batch] {text}")),
+                        )
+
+                        def _finish() -> None:
+                            _set_busy(False)
+                            ok_n = sum(1 for _, ok, _ in results if ok)
+                            fail_n = len(results) - ok_n
+                            summary = [f"Committed .gitignore in {ok_n}/{len(results)} repo(s)."]
+                            if fail_n:
+                                summary.append("\nFailed:")
+                                for name, ok, m in results:
+                                    if not ok:
+                                        summary.append(f"  • {name}: {m}")
+                            else:
+                                summary.append("\nThey are now clean & ready for 'Push All Ready'.")
+                            messagebox.showinfo("Batch .gitignore Complete", "\n".join(summary), parent=win)
+                            _reload_repo_list_async(keep_name=_cur_repo_name())
+
+                        _safe_after(_finish)
+
+                    threading.Thread(target=_apply_worker, daemon=True).start()
+
+                _safe_after(_confirm)
+
+            threading.Thread(target=_scan_worker, daemon=True).start()
 
         def _reload_repo_list_async(keep_name: str | None = None) -> None:
             if busy["flag"]:
@@ -2653,9 +2942,11 @@ def launch_gui(workspace: Path) -> int:
 
             threading.Thread(target=_scan_worker, daemon=True).start()
 
-        commit_btn = tk.Button(msg_row, text="Commit Selected", command=do_commit, bg="#0284c7", fg="white", relief="flat", font=("Segoe UI", 9, "bold"), padx=12, pady=4, state="disabled")
+        commit_btn = tk.Button(msg_row, text="Commit Selected", command=do_commit, bg="#0284c7", fg="white", relief="flat", font=("Segoe UI", 9, "bold"), padx=10, pady=4, state="disabled")
         commit_btn.pack(side="left", padx=(0, 6))
-        push_btn = tk.Button(msg_row, text="⬆ Safe Push", command=do_push, bg="#0f766e", fg="white", relief="flat", font=("Segoe UI", 9, "bold"), padx=12, pady=4, state="disabled")
+        commit_push_btn = tk.Button(msg_row, text="Commit & Push", command=do_commit_and_push, bg="#0369a1", fg="white", relief="flat", font=("Segoe UI", 9, "bold"), padx=10, pady=4, state="disabled")
+        commit_push_btn.pack(side="left", padx=(0, 6))
+        push_btn = tk.Button(msg_row, text="⬆ Safe Push", command=do_push, bg="#0f766e", fg="white", relief="flat", font=("Segoe UI", 9, "bold"), padx=10, pady=4, state="disabled")
         push_btn.pack(side="left")
 
         def refresh_repo(*_args: object) -> None:
@@ -2689,26 +2980,37 @@ def launch_gui(workspace: Path) -> int:
                         merge_branch_var.set("")
                     sync = f"↑{details['ahead']} ↓{details['behind']}"
                     info_var.set(f"Branch: {br}   |   {sync}   |   {len(details['files'])} changed file(s)")
+                    _set_diff_text("", "DIFF PREVIEW (click 'Diff' on any file above)")
                     if not details["files"]:
                         tk.Label(f_inner, text="Working tree clean.", bg=BG, fg=GREEN, font=("Consolas", 9)).pack(anchor="w", padx=8, pady=8)
                         return
                     for code, rel in details["files"]:
                         var = tk.BooleanVar(value=False)
                         file_vars.append((var, rel))
+                        row = tk.Frame(f_inner, bg=BG)
+                        row.pack(fill="x", padx=6, pady=1)
                         tk.Checkbutton(
-                            f_inner, text=f"[{code}] {rel}", variable=var,
+                            row, text=f"[{code}] {rel}", variable=var,
                             bg=BG, fg=FG, selectcolor=CARD, activebackground=BG, activeforeground=CYAN,
                             font=("Consolas", 9), anchor="w",
-                        ).pack(fill="x", padx=6, pady=1)
+                        ).pack(side="left", fill="x", expand=True)
+                        tk.Button(
+                            row, text="Diff", command=lambda r=rel, c=code: show_file_diff(r, c),
+                            bg=PANEL, fg=DIM, activebackground=BORDER, activeforeground=FG,
+                            relief="flat", font=("Segoe UI", 7), padx=6, pady=0, cursor="hand2",
+                        ).pack(side="right", padx=(6, 2))
 
                 _safe_after(_render)
 
             threading.Thread(target=_worker, daemon=True).start()
 
-        refresh_btn = tk.Button(hdr, text="⟳ Refresh", command=lambda: _reload_repo_list_async(keep_name=_cur_repo_name()), bg=CARD, fg=FG, relief="flat", padx=10, pady=4, state="disabled")
-        refresh_btn.pack(side="left", padx=(0, 8))
-        push_all_btn = tk.Button(hdr, text="⬆ Push All Ready", command=do_push_all, bg="#0f766e", fg="white", relief="flat", font=("Segoe UI", 9, "bold"), padx=10, pady=4, cursor="hand2", state="disabled")
+        refresh_btn = tk.Button(hdr, text="⟳ Refresh", command=lambda: _reload_repo_list_async(keep_name=_cur_repo_name()), bg=CARD, fg=FG, relief="flat", padx=8, pady=4, state="disabled")
+        refresh_btn.pack(side="left", padx=(0, 6))
+        gi_batch_btn = tk.Button(hdr, text="Commit .gitignore", command=do_batch_gitignore, bg="#334155", fg=FG, relief="flat", font=("Segoe UI", 8, "bold"), padx=8, pady=4, cursor="hand2", state="disabled")
+        gi_batch_btn.pack(side="left", padx=(0, 6))
+        push_all_btn = tk.Button(hdr, text="⬆ Push All Ready", command=do_push_all, bg="#0f766e", fg="white", relief="flat", font=("Segoe UI", 8, "bold"), padx=8, pady=4, cursor="hand2", state="disabled")
         push_all_btn.pack(side="left")
+        filter_cb.bind("<<ComboboxSelected>>", _on_filter_changed)
         repo_cb.bind("<<ComboboxSelected>>", refresh_repo)
         _reload_repo_list_async()
 

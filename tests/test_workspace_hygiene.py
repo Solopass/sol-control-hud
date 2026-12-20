@@ -498,3 +498,43 @@ def test_allowlist_applies_to_pre_push_and_history_and_suite_writes_snapshot(tmp
     assert "Stack-Aware .gitignore Repair" in joined_all
     assert (wh.paths.DATA_DIR / wh.LATEST_REPORT_JSON).is_file()
     assert (wh.paths.DATA_DIR / wh.LATEST_REPORT_MD).is_file()
+
+
+def test_file_diff_preview_and_batch_commit_gitignore(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    # Repo 1: ONLY untracked .gitignore -> eligible
+    gi_only = ws / "gi-only"
+    _init_repo(gi_only)
+    (gi_only / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(gi_only), "add", "README.md"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(gi_only), "commit", "-m", "init"], check=True, capture_output=True)
+    (gi_only / ".gitignore").write_text("*.log\n", encoding="utf-8")
+
+    # Repo 2: modified .gitignore + extra dirty file -> NOT eligible
+    mixed = ws / "mixed"
+    _init_repo(mixed)
+    (mixed / ".gitignore").write_text("*.tmp\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(mixed), "add", ".gitignore"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(mixed), "commit", "-m", "init"], check=True, capture_output=True)
+    (mixed / ".gitignore").write_text("*.tmp\n*.log\n", encoding="utf-8")
+    (mixed / "wip.txt").write_text("wip\n", encoding="utf-8")
+
+    # Diff preview for untracked and tracked modified files
+    untracked_diff = wh.get_file_diff_preview(gi_only, ".gitignore", code="??")
+    assert "New untracked file: .gitignore" in untracked_diff
+    assert "+*.log" in untracked_diff
+
+    tracked_diff = wh.get_file_diff_preview(mixed, ".gitignore", code="M")
+    assert "+*.log" in tracked_diff
+
+    # find_gitignore_only_repos + batch_commit_gitignore
+    found = wh.find_gitignore_only_repos(ws)
+    assert [r["name"] for r in found] == ["gi-only"]
+
+    results = wh.batch_commit_gitignore(found)
+    assert [(n, ok) for n, ok, _ in results] == [("gi-only", True)]
+    assert wh.get_repo_git_details(gi_only)["files"] == []
+    # mixed repo was untouched
+    assert len(wh.get_repo_git_details(mixed)["files"]) == 2
