@@ -98,6 +98,7 @@ SECRET_CONTENT_PATTERNS = (
     ("Slack token", re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{10,}\b")),
     ("Private key block", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----")),
 )
+_COMBINED_SECRET_RX = re.compile("|".join(f"(?:{rx.pattern})" for _lbl, rx in SECRET_CONTENT_PATTERNS))
 
 # Stack-aware .gitignore recommendations (inspired by repo-hygiene-cli)
 STACK_GITIGNORE_RULES: dict[str, list[str]] = {
@@ -384,46 +385,38 @@ def _compute_hygiene_data(
         summary["deductions"].append("Workspace folder not found or empty (-100)")
         return summary
 
-    for folder in dirs:
+    def _inspect_scorecard_folder(folder: Path) -> dict:
         if stop and stop.is_set():
-            break
+            return {"kind": "stopped"}
         if folder.name in al["ignore_repos"]:
-            summary["ignored_count"] += 1
-            continue
+            return {"kind": "ignored_repo"}
         has_git, git_err = _has_git(folder)
         if git_err == "access_denied":
-            summary["access_denied"].append(folder.name)
-            continue
+            return {"kind": "access_denied", "name": folder.name}
         if not has_git:
-            summary["no_git"].append(folder.name)
-            continue
+            return {"kind": "no_git", "name": folder.name}
 
         info = _repo_status_snapshot(folder)
         if info["dubious"]:
-            summary["dubious"].append(folder.name)
-            continue
+            return {"kind": "dubious", "name": folder.name}
         if info["access_denied"]:
-            summary["access_denied"].append(folder.name)
-            continue
+            return {"kind": "access_denied", "name": folder.name}
         if info["error"]:
-            continue
+            return {"kind": "error", "name": folder.name}
 
-        if info["has_remote"]:
-            summary["repos_with_remote"] += 1
-        elif folder.name in al["ignore_local_only"]:
-            summary["ignored_count"] += 1
-        else:
-            summary["local_only"].append(folder.name)
-        if info["dirty"]:
-            summary["dirty"].append({"repo": folder.name, "count": info["dirty"]})
-        if info["ahead"]:
-            summary["ahead"].append({"repo": folder.name, "count": info["ahead"], "branch": info["branch"]})
-        if info["behind"]:
-            summary["behind"].append({"repo": folder.name, "count": info["behind"], "branch": info["branch"]})
-
-        if not (folder / ".gitignore").is_file():
-            summary["missing_gitignore"].append(folder.name)
-
+        res: dict = {
+            "kind": "ok",
+            "name": folder.name,
+            "has_remote": info["has_remote"],
+            "ignored_local_only": not info["has_remote"] and folder.name in al["ignore_local_only"],
+            "dirty": info["dirty"],
+            "ahead": info["ahead"],
+            "behind": info["behind"],
+            "branch": info["branch"],
+            "missing_gitignore": not (folder / ".gitignore").is_file(),
+            "risky": [],
+            "ignored_risky": 0,
+        }
         ls = _git(folder, "ls-files")
         if ls.returncode == 0:
             for rel in ls.stdout.splitlines():
@@ -431,11 +424,51 @@ def _compute_hygiene_data(
                 key = f"{folder.name}/{rp}"
                 if any(p.search(rp) for p in SUSPICIOUS_NAME_PATTERNS):
                     if key in al["ignore_risky_files"]:
-                        summary["ignored_count"] += 1
+                        res["ignored_risky"] += 1
                         continue
-                    summary["risky_tracked_files"].append(key)
-                    if len(summary["risky_tracked_files"]) >= 30:
+                    res["risky"].append(key)
+                    if len(res["risky"]) >= 30:
                         break
+        return res
+
+    if len(dirs) <= 1:
+        inspected = [_inspect_scorecard_folder(f) for f in dirs]
+    else:
+        with ThreadPoolExecutor(max_workers=min(8, len(dirs))) as pool:
+            inspected = list(pool.map(_inspect_scorecard_folder, dirs))
+
+    for item in inspected:
+        kind = item["kind"]
+        if kind == "stopped":
+            break
+        if kind == "ignored_repo":
+            summary["ignored_count"] += 1
+        elif kind == "access_denied":
+            summary["access_denied"].append(item["name"])
+        elif kind == "no_git":
+            summary["no_git"].append(item["name"])
+        elif kind == "dubious":
+            summary["dubious"].append(item["name"])
+        elif kind == "ok":
+            name = item["name"]
+            if item["has_remote"]:
+                summary["repos_with_remote"] += 1
+            elif item["ignored_local_only"]:
+                summary["ignored_count"] += 1
+            else:
+                summary["local_only"].append(name)
+            if item["dirty"]:
+                summary["dirty"].append({"repo": name, "count": item["dirty"]})
+            if item["ahead"]:
+                summary["ahead"].append({"repo": name, "count": item["ahead"], "branch": item["branch"]})
+            if item["behind"]:
+                summary["behind"].append({"repo": name, "count": item["behind"], "branch": item["branch"]})
+            if item["missing_gitignore"]:
+                summary["missing_gitignore"].append(name)
+            summary["ignored_count"] += item["ignored_risky"]
+            for key in item["risky"]:
+                if len(summary["risky_tracked_files"]) < 30:
+                    summary["risky_tracked_files"].append(key)
 
     # AI instruction docs (root + projects)
     doc_paths: list[Path] = [workspace / n for n in AI_DOC_NAMES if (workspace / n).is_file()]
@@ -574,6 +607,31 @@ def run_git_health(workspace: Path, emit: EmitFn, stop: threading.Event, apply: 
         emit(f"[FAIL] Workspace folder not found or empty: {workspace}", "fail")
         return 1
 
+    def _check_one(folder: Path) -> dict:
+        if stop.is_set():
+            return {"kind": "stopped"}
+        has_git, git_err = _has_git(folder)
+        if git_err == "access_denied":
+            return {"kind": "denied", "name": folder.name}
+        if git_err:
+            return {"kind": "other", "name": folder.name, "err": git_err}
+        if not has_git:
+            return {"kind": "no_git", "name": folder.name}
+        info = _repo_status_snapshot(folder)
+        if info["dubious"]:
+            return {"kind": "dubious", "name": folder.name}
+        if info["access_denied"]:
+            return {"kind": "denied", "name": folder.name}
+        if info["error"]:
+            return {"kind": "other", "name": folder.name, "err": info["error"]}
+        return {"kind": "ok", "name": folder.name, "info": info}
+
+    if len(dirs) <= 1:
+        checked = [_check_one(f) for f in dirs]
+    else:
+        with ThreadPoolExecutor(max_workers=min(8, len(dirs))) as pool:
+            checked = list(pool.map(_check_one, dirs))
+
     with_remote = 0
     local_only: list[str] = []
     no_git: list[str] = []
@@ -583,47 +641,38 @@ def run_git_health(workspace: Path, emit: EmitFn, stop: threading.Event, apply: 
     denied_repos: list[str] = []
     other_errors: list[tuple[str, str]] = []
 
-    for folder in dirs:
-        if stop.is_set():
+    for item in checked:
+        kind = item["kind"]
+        if kind == "stopped":
             emit("[WARN] Scan cancelled by user.", "warn")
             return 130
-        has_git, git_err = _has_git(folder)
-        if git_err == "access_denied":
-            denied_repos.append(folder.name)
-            emit(f"[FAIL] {folder.name}: .git access denied", "fail")
+        if kind == "no_git":
+            no_git.append(item["name"])
             continue
-        if git_err:
-            other_errors.append((folder.name, git_err))
-            emit(f"[WARN] {folder.name}: {git_err}", "warn")
+        if kind == "denied":
+            denied_repos.append(item["name"])
+            emit(f"[FAIL] {item['name']}: access denied", "fail")
             continue
-        if not has_git:
-            no_git.append(folder.name)
+        if kind == "dubious":
+            dubious_repos.append(item["name"])
+            emit(f"[WARN] {item['name']}: dubious ownership (Windows SID mismatch)", "warn")
             continue
-
-        info = _repo_status_snapshot(folder)
-        if info["dubious"]:
-            dubious_repos.append(folder.name)
-            emit(f"[WARN] {folder.name}: dubious ownership (Windows SID mismatch)", "warn")
-            continue
-        if info["access_denied"]:
-            denied_repos.append(folder.name)
-            emit(f"[FAIL] {folder.name}: access denied", "fail")
-            continue
-        if info["error"]:
-            other_errors.append((folder.name, info["error"]))
-            emit(f"[WARN] {folder.name}: {info['error']}", "warn")
+        if kind == "other":
+            other_errors.append((item["name"], item["err"]))
+            emit(f"[WARN] {item['name']}: {item['err']}", "warn")
             continue
 
+        info = item["info"]
+        name = item["name"]
         if info["has_remote"]:
             with_remote += 1
         else:
-            local_only.append(folder.name)
+            local_only.append(name)
         if info["dirty"]:
-            dirty_repos.append((folder.name, info["dirty"]))
+            dirty_repos.append((name, info["dirty"]))
         if info["ahead"] or info["behind"]:
-            ahead_repos.append((folder.name, info["ahead"], info["behind"], info["branch"]))
+            ahead_repos.append((name, info["ahead"], info["behind"], info["branch"]))
 
-        # Compact multi-git-status style badges: ok / ↑N / ↓N / *N / no-remote
         badges: list[str] = []
         if not info["has_remote"]:
             badges.append("no-remote")
@@ -635,7 +684,7 @@ def run_git_health(workspace: Path, emit: EmitFn, stop: threading.Event, apply: 
             badges.append(f"*{info['dirty']}")
         tag = "ok" if not badges else ("warn" if info["dirty"] or info["ahead"] or not info["has_remote"] else "info")
         label = " ".join(badges) if badges else "ok"
-        emit(f"  {folder.name:<30} [{label:<14}]  {info['branch']}", tag)
+        emit(f"  {name:<30} [{label:<14}]  {info['branch']}", tag)
 
     emit("", "info")
     emit("--- Summary ---", "header")
@@ -673,37 +722,40 @@ def run_pre_push_scan(workspace: Path, emit: EmitFn, stop: threading.Event, appl
         emit(f"[FAIL] Workspace folder not found or empty: {workspace}", "fail")
         return 1
 
-    flagged_files = 0
-    secret_hits = 0
-    large_files = 0
-    repos_scanned = 0
+    al = load_allowlist()
 
-    for folder in dirs:
+    def _scan_one(folder: Path) -> dict:
         if stop.is_set():
-            emit("[WARN] Scan cancelled by user.", "warn")
-            return 130
+            return {"kind": "stopped"}
+        if folder.name in al["ignore_repos"]:
+            return {"kind": "ignored_repo", "name": folder.name}
         has_git, _ = _has_git(folder)
         if not has_git:
-            continue
+            return {"kind": "skip"}
         ls = _git(folder, "ls-files")
         if ls.returncode != 0:
-            emit(f"[WARN] Skipped {folder.name}: {(ls.stderr or 'git error').strip().splitlines()[0]}", "warn")
-            continue
+            msg = (ls.stderr or "git error").strip().splitlines()[0]
+            return {"kind": "git_error", "name": folder.name, "msg": msg}
 
-        repos_scanned += 1
-        repo_issues = 0
+        msgs: list[tuple[str, str]] = []
+        flagged = 0
+        secrets = 0
+        large = 0
+        ignored_files = 0
         for rel in ls.stdout.splitlines():
             if stop.is_set():
-                emit("[WARN] Scan cancelled by user.", "warn")
-                return 130
+                return {"kind": "stopped"}
             if not rel:
                 continue
             rel_posix = rel.replace("\\", "/")
+            key = f"{folder.name}/{rel_posix}"
+            if key in al["ignore_risky_files"]:
+                ignored_files += 1
+                continue
             for pat in SUSPICIOUS_NAME_PATTERNS:
                 if pat.search(rel_posix):
-                    emit(f"[WARN] {folder.name}: risky filename -> {rel_posix}", "warn")
-                    flagged_files += 1
-                    repo_issues += 1
+                    msgs.append(("warn", f"[WARN] {folder.name}: risky filename -> {rel_posix}"))
+                    flagged += 1
                     break
 
             full = folder / rel
@@ -715,9 +767,8 @@ def run_pre_push_scan(workspace: Path, emit: EmitFn, stop: threading.Event, appl
             if size >= 10 * 1024 * 1024:
                 sev = "fail" if size >= 25 * 1024 * 1024 else "warn"
                 tag = "[FAIL]" if sev == "fail" else "[WARN]"
-                emit(f"{tag} {folder.name}: large file ({_fmt_bytes(size)}) -> {rel_posix}", sev)
-                large_files += 1
-                repo_issues += 1
+                msgs.append((sev, f"{tag} {folder.name}: large file ({_fmt_bytes(size)}) -> {rel_posix}"))
+                large += 1
                 continue
 
             if size <= 1024 * 1024 and full.suffix.lower() not in BINARY_SUFFIXES:
@@ -725,15 +776,56 @@ def run_pre_push_scan(workspace: Path, emit: EmitFn, stop: threading.Event, appl
                     text = full.read_text(encoding="utf-8", errors="ignore")
                 except OSError:
                     continue
-                for label, rx in SECRET_CONTENT_PATTERNS:
-                    if rx.search(text):
-                        emit(f"[FAIL] {folder.name}: possible {label} -> {rel_posix}", "fail")
-                        secret_hits += 1
-                        repo_issues += 1
-                        break
+                if _COMBINED_SECRET_RX.search(text):
+                    for label, rx in SECRET_CONTENT_PATTERNS:
+                        if rx.search(text):
+                            msgs.append(("fail", f"[FAIL] {folder.name}: possible {label} -> {rel_posix}"))
+                            secrets += 1
+                            break
 
-        if repo_issues == 0:
-            emit(f"[OK] {folder.name}: clean", "ok")
+        return {
+            "kind": "ok",
+            "name": folder.name,
+            "msgs": msgs,
+            "flagged": flagged,
+            "secrets": secrets,
+            "large": large,
+            "ignored_files": ignored_files,
+        }
+
+    if len(dirs) <= 1:
+        results = [_scan_one(f) for f in dirs]
+    else:
+        with ThreadPoolExecutor(max_workers=min(8, len(dirs))) as pool:
+            results = list(pool.map(_scan_one, dirs))
+
+    flagged_files = 0
+    secret_hits = 0
+    large_files = 0
+    repos_scanned = 0
+    ignored_total = 0
+
+    for item in results:
+        kind = item["kind"]
+        if kind == "stopped":
+            emit("[WARN] Scan cancelled by user.", "warn")
+            return 130
+        if kind == "ignored_repo":
+            ignored_total += 1
+            emit(f"[SKIP] {item['name']}: allowlisted", "info")
+        elif kind == "git_error":
+            emit(f"[WARN] Skipped {item['name']}: {item['msg']}", "warn")
+        elif kind == "ok":
+            repos_scanned += 1
+            flagged_files += item["flagged"]
+            secret_hits += item["secrets"]
+            large_files += item["large"]
+            ignored_total += item["ignored_files"]
+            if item["msgs"]:
+                for sev, msg in item["msgs"]:
+                    emit(msg, sev)
+            else:
+                emit(f"[OK] {item['name']}: clean", "ok")
 
     emit("", "info")
     emit("--- Summary ---", "header")
@@ -741,6 +833,8 @@ def run_pre_push_scan(workspace: Path, emit: EmitFn, stop: threading.Event, appl
     emit(f"Risky filenames       : {flagged_files}", "warn" if flagged_files else "ok")
     emit(f"Large files (>=10 MB) : {large_files}", "warn" if large_files else "ok")
     emit(f"Possible secrets      : {secret_hits}", "fail" if secret_hits else "ok")
+    if ignored_total:
+        emit(f"Allowlisted (skipped) : {ignored_total}", "info")
     return 0 if secret_hits == 0 else 2
 
 
@@ -753,44 +847,74 @@ def run_history_forensics(workspace: Path, emit: EmitFn, stop: threading.Event, 
         emit(f"[FAIL] Workspace folder not found or empty: {workspace}", "fail")
         return 1
 
-    repos_scanned = 0
-    hits_total = 0
-    for folder in dirs:
+    al = load_allowlist()
+
+    def _scan_one(folder: Path) -> dict:
         if stop.is_set():
-            emit("[WARN] Scan cancelled by user.", "warn")
-            return 130
+            return {"kind": "stopped"}
+        if folder.name in al["ignore_repos"]:
+            return {"kind": "ignored_repo", "name": folder.name}
         has_git, _ = _has_git(folder)
         if not has_git:
-            continue
+            return {"kind": "skip"}
         try:
             proc = _git(folder, "log", "--all", "--diff-filter=A", "--name-only", "--pretty=format:", timeout=20.0)
         except subprocess.TimeoutExpired:
-            emit(f"[WARN] {folder.name}: history scan timed out (>20s)", "warn")
-            continue
+            return {"kind": "timeout", "name": folder.name}
         if proc.returncode != 0:
-            continue
-        repos_scanned += 1
+            return {"kind": "skip"}
         found: set[str] = set()
+        ignored_hits = 0
         for raw in proc.stdout.splitlines():
             p = raw.strip().replace("\\", "/")
             if not p:
                 continue
             if any(rx.search(p) for rx in SUSPICIOUS_NAME_PATTERNS):
+                if f"{folder.name}/{p}" in al["ignore_risky_files"]:
+                    ignored_hits += 1
+                    continue
                 found.add(p)
-        if found:
-            hits_total += len(found)
-            emit(f"[WARN] {folder.name}: {len(found)} risky file(s) in Git history:", "warn")
-            for f in sorted(found)[:10]:
-                emit(f"    - {f}", "warn")
-            if len(found) > 10:
-                emit(f"    … and {len(found) - 10} more", "warn")
-        else:
-            emit(f"[OK] {folder.name}: history clean", "ok")
+        return {"kind": "ok", "name": folder.name, "found": sorted(found), "ignored_hits": ignored_hits}
+
+    if len(dirs) <= 1:
+        results = [_scan_one(f) for f in dirs]
+    else:
+        with ThreadPoolExecutor(max_workers=min(8, len(dirs))) as pool:
+            results = list(pool.map(_scan_one, dirs))
+
+    repos_scanned = 0
+    hits_total = 0
+    ignored_total = 0
+    for item in results:
+        kind = item["kind"]
+        if kind == "stopped":
+            emit("[WARN] Scan cancelled by user.", "warn")
+            return 130
+        if kind == "ignored_repo":
+            ignored_total += 1
+            emit(f"[SKIP] {item['name']}: allowlisted", "info")
+        elif kind == "timeout":
+            emit(f"[WARN] {item['name']}: history scan timed out (>20s)", "warn")
+        elif kind == "ok":
+            repos_scanned += 1
+            ignored_total += item["ignored_hits"]
+            found = item["found"]
+            if found:
+                hits_total += len(found)
+                emit(f"[WARN] {item['name']}: {len(found)} risky file(s) in Git history:", "warn")
+                for f in found[:10]:
+                    emit(f"    - {f}", "warn")
+                if len(found) > 10:
+                    emit(f"    … and {len(found) - 10} more", "warn")
+            else:
+                emit(f"[OK] {item['name']}: history clean", "ok")
 
     emit("", "info")
     emit("--- Summary ---", "header")
     emit(f"Repos scanned          : {repos_scanned}", "info")
     emit(f"Historical risky files : {hits_total}", "warn" if hits_total else "ok")
+    if ignored_total:
+        emit(f"Allowlisted (skipped)  : {ignored_total}", "info")
     return 0
 
 
@@ -1108,7 +1232,7 @@ def run_backup_status(workspace: Path, emit: EmitFn, stop: threading.Event, appl
         [
             "powershell", "-NoProfile", "-Command",
             "Get-ScheduledTask -ErrorAction SilentlyContinue | "
-            "Where-Object { $_.TaskName -match 'backup|sync|git|workspace|onedrive|robocopy|restic|borg' } | "
+            "Where-Object { $_.TaskPath -notlike '\\Microsoft\\Windows\\*' -and $_.TaskName -match 'backup|sync|git|workspace|onedrive|robocopy|restic|borg' } | "
             "ForEach-Object { \"$($_.TaskName) [$($_.State)]\" }",
         ],
         capture_output=True, text=True, timeout=12.0, creationflags=_NO_WINDOW,
@@ -1455,14 +1579,19 @@ LATEST_REPORT_MD = "hygiene-latest.md"
 SCHEDULE_TASK_NAME = "SOL-Workspace-Hygiene"
 
 
-def save_hygiene_snapshot(workspace: Path, data_dir: Path | None = None) -> tuple[Path, Path, dict]:
+def _write_hygiene_snapshot(data: dict, data_dir: Path | None = None) -> tuple[Path, Path]:
     target_dir = data_dir or paths.DATA_DIR
     target_dir.mkdir(parents=True, exist_ok=True)
-    data = _compute_hygiene_data(workspace)
     json_path = target_dir / LATEST_REPORT_JSON
     md_path = target_dir / LATEST_REPORT_MD
     json_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     md_path.write_text(format_markdown_report(data), encoding="utf-8")
+    return json_path, md_path
+
+
+def save_hygiene_snapshot(workspace: Path, data_dir: Path | None = None) -> tuple[Path, Path, dict]:
+    data = _compute_hygiene_data(workspace)
+    json_path, md_path = _write_hygiene_snapshot(data, data_dir=data_dir)
     return json_path, md_path, data
 
 
@@ -1622,20 +1751,86 @@ def run_cleanup_leftovers(workspace: Path, emit: EmitFn, stop: threading.Event, 
     return 0
 
 
+def _emit_next_actions(workspace: Path, data: dict, results: list[tuple[str, int]], emit: EmitFn) -> None:
+    actions: list[tuple[str, str]] = []
+    pre_push_rc = next((rc for name, rc in results if "Pre-Push Safety Gate" in name), 0)
+    if pre_push_rc != 0:
+        actions.append(("fail", "Verify flagged secret/key hit(s) above — add verified false positives to Allowlist… (data/hygiene-ignore.json)."))
+    elif data.get("risky_tracked_files"):
+        actions.append(("warn", f"Review {len(data['risky_tracked_files'])} risky tracked filename(s) or add verified false positives to Allowlist…."))
+    if data.get("dubious"):
+        actions.append(("warn", f"Run 'safe.directory & SID Fix' for {len(data['dubious'])} dubious-ownership repo(s)."))
+    if data.get("ahead"):
+        names = ", ".join(item["repo"] for item in data["ahead"][:5])
+        extra = f" (+{len(data['ahead']) - 5} more)" if len(data["ahead"]) > 5 else ""
+        actions.append(("warn", f"Open Git Actions… to review/push {len(data['ahead'])} ahead repo(s): {names}{extra}."))
+    if data.get("missing_gitignore"):
+        actions.append(("warn", f"Run 'Stack-Aware .gitignore Repair' (preview → Apply Fix…) for {len(data['missing_gitignore'])} repo(s)."))
+    if workspace.is_dir():
+        leftovers = [
+            e.name for e in workspace.iterdir()
+            if e.is_file() and re.match(r"^(push_.*\.ps1|.*\.bak|.*\.tmp)$", e.name, re.IGNORECASE)
+        ]
+        if leftovers:
+            actions.append(("warn", f"Run 'Clean Up Leftover Temp Scripts' (preview → Apply Fix…) to remove {len(leftovers)} root leftover file(s)."))
+    if data.get("bloated_ai_docs"):
+        top_doc = max(data["bloated_ai_docs"], key=lambda d: d.get("bytes", 0))
+        actions.append(("info", f"Trim {len(data['bloated_ai_docs'])} oversized AI doc(s) (largest: {top_doc['file']}, {_fmt_bytes(top_doc['bytes'])})."))
+
+    emit("", "info")
+    emit("=== Next Actions ===", "header")
+    if not actions:
+        emit("  [OK] Nothing urgent — workspace looks healthy!", "ok")
+    else:
+        for sev, msg in actions:
+            emit(f"  - {msg}", sev)
+
+
 def run_all_audits(workspace: Path, emit: EmitFn, stop: threading.Event, apply: bool = False) -> int:
     _ = apply
     emit(f"=== Full Read-Only Audit Suite ({len(ALL_AUDIT_IDS)} checks): {workspace} ===", "header")
     results: list[tuple[str, int]] = []
+    score_data: dict | None = None
     for sid in ALL_AUDIT_IDS:
         if stop.is_set():
             emit("[WARN] Audit suite cancelled by user.", "warn")
             return 130
         s = SCRIPT_MAP[sid]
         emit("", "info")
-        rc = s.fn(workspace, emit, stop, False)
+        if sid == "hygiene_score":
+            emit(f"=== Workspace Hygiene Scorecard: {workspace} ===", "header")
+            score_data = _compute_hygiene_data(workspace, stop)
+            if stop.is_set():
+                emit("[WARN] Scan cancelled by user.", "warn")
+                return 130
+            tag = "ok" if score_data["score"] >= 85 else ("warn" if score_data["score"] >= 70 else "fail")
+            emit(f"Hygiene Score : {score_data['score']}/100  (Grade: {score_data['grade']})", tag)
+            emit(f"Folders       : {score_data['total_folders']} total | {score_data['repos_with_remote']} w/ remote | {len(score_data['local_only'])} local-only | {len(score_data['no_git'])} no-.git", "info")
+            emit(f"Dirty repos   : {len(score_data['dirty'])}", "warn" if score_data["dirty"] else "ok")
+            emit(f"Ahead repos   : {len(score_data['ahead'])}", "warn" if score_data["ahead"] else "ok")
+            emit(f"Risky files   : {len(score_data['risky_tracked_files'])}", "fail" if score_data["risky_tracked_files"] else "ok")
+            emit(f"Bloated docs  : {len(score_data['bloated_ai_docs'])}", "warn" if score_data["bloated_ai_docs"] else "ok")
+            emit("", "info")
+            if score_data["deductions"]:
+                emit("--- Score Deductions ---", "header")
+                for d in score_data["deductions"]:
+                    emit(f"  - {d}", "warn")
+            else:
+                emit("[OK] Zero deductions — spotless workspace!", "ok")
+            rc = 0
+        else:
+            rc = s.fn(workspace, emit, stop, False)
         results.append((s.name, rc))
         if rc == 130:
             return 130
+    if score_data is not None:
+        try:
+            _write_hygiene_snapshot(score_data)
+            emit("", "info")
+            emit(f"[OK] Updated latest snapshot ({score_data['score']}/100, {score_data['grade']}).", "ok")
+        except OSError:
+            swallow.note("workspace_hygiene.run_all_audits.snapshot")
+        _emit_next_actions(workspace, score_data, results, emit)
     emit("", "info")
     emit("=== Audit Suite Summary ===", "header")
     worst = 0

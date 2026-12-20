@@ -440,3 +440,61 @@ def test_list_chronological_and_push_all_ready(tmp_path: Path) -> None:
     finally:
         wh.get_repo_git_details = real_details  # type: ignore[assignment]
         wh._git = real_git  # type: ignore[assignment]
+
+
+def test_allowlist_applies_to_pre_push_and_history_and_suite_writes_snapshot(tmp_path: Path, monkeypatch) -> None:
+    import json
+
+    monkeypatch.setattr(wh.paths, "DATA_DIR", tmp_path / "_data")
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    # Repo with a risky file + fake secret key
+    noisy = ws / "noisy"
+    _init_repo(noisy)
+    (noisy / "gm.key").write_text("syntax spec\n", encoding="utf-8")
+    (noisy / "cfg.json").write_text('{"k":"' + "AIza" + "B" * 35 + '"}\n', encoding="utf-8")
+    subprocess.run(["git", "-C", str(noisy), "add", "gm.key", "cfg.json"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(noisy), "commit", "-m", "seed"], check=True, capture_output=True)
+
+    # Repo ignored completely
+    ignored_repo = ws / "portal-mock"
+    _init_repo(ignored_repo)
+    (ignored_repo / "secret.key").write_text("dummy\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(ignored_repo), "add", "secret.key"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(ignored_repo), "commit", "-m", "seed"], check=True, capture_output=True)
+
+    # Allowlist both the repo and the two specific files in `noisy`
+    al_path = wh.allowlist_path()
+    al_path.parent.mkdir(parents=True, exist_ok=True)
+    al_path.write_text(
+        json.dumps({
+            "ignore_repos": ["portal-mock"],
+            "ignore_local_only": [],
+            "ignore_risky_files": ["noisy/gm.key", "noisy/cfg.json"],
+            "ignore_ai_docs": [],
+        }),
+        encoding="utf-8",
+    )
+
+    rc_pp, out_pp = _collect(wh.run_pre_push_scan, ws)
+    joined_pp = "\n".join(t for _, t in out_pp)
+    assert rc_pp == 0, joined_pp
+    assert "[SKIP] portal-mock: allowlisted" in joined_pp
+    assert "Allowlisted (skipped)" in joined_pp
+
+    rc_hist, out_hist = _collect(wh.run_history_forensics, ws)
+    joined_hist = "\n".join(t for _, t in out_hist)
+    assert rc_hist == 0, joined_hist
+    assert "Historical risky files : 0" in joined_hist
+
+    # Also verify run_all_audits emits Next Actions and refreshes hygiene-latest.json
+    (ws / "push_temp.ps1").write_text("# leftover\n", encoding="utf-8")
+    rc_all, out_all = _collect(wh.run_all_audits, ws)
+    joined_all = "\n".join(t for _, t in out_all)
+    assert rc_all == 0, joined_all
+    assert "=== Next Actions ===" in joined_all
+    assert "Clean Up Leftover Temp Scripts" in joined_all
+    assert "Stack-Aware .gitignore Repair" in joined_all
+    assert (wh.paths.DATA_DIR / wh.LATEST_REPORT_JSON).is_file()
+    assert (wh.paths.DATA_DIR / wh.LATEST_REPORT_MD).is_file()
