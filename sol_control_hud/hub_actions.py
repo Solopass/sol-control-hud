@@ -364,6 +364,23 @@ def do_action(self, action: str, target: str = "", body: dict | None = None) -> 
         r = notes.open_folder(vault, file_path)
         _hub.log(f"open folder: {vault}/{file_path} -> {r.get('ok')}")
         return r
+    if action == "open_hygiene":
+        import subprocess
+        import sys
+        b = body or {}
+        cli_mode = str(b.get("mode") or target).lower() == "cli"
+        repo_root = _hub.Path(__file__).resolve().parents[1]
+        venv_py = repo_root / ".venv" / "Scripts" / ("python.exe" if cli_mode else "pythonw.exe")
+        exe = str(venv_py) if venv_py.is_file() else sys.executable
+        cmd = [exe, "-m", "sol_control_hud.workspace_hygiene"] + (["--cli"] if cli_mode else [])
+        flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0) if cli_mode else getattr(subprocess, "DETACHED_PROCESS", 0)
+        try:
+            subprocess.Popen(cmd, cwd=str(repo_root), creationflags=flags)
+            label = "CLI menu" if cli_mode else "GUI menu"
+            _hub.log(f"open_hygiene: launched {label}")
+            return {"ok": True, "why": f"Opened Workspace Hygiene {label}"}
+        except OSError as e:
+            return {"ok": False, "why": f"Could not launch Hygiene menu: {e}"}
     if action == "digest_now":                # Settings: the machine's week so far, as the Sunday note would say it
         from datetime import datetime
         from . import digest
@@ -387,7 +404,8 @@ def do_action(self, action: str, target: str = "", body: dict | None = None) -> 
                     capture_output=True, timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
             except Exception:
-                pass
+                from .swallow import note
+                note("hub_actions.ack_crashes.crash_watch")
         if getattr(self, "collector", None) is not None:
             self.collector._last_stability = 0.0
         _hub.log("crashes acknowledged via web dashboard")

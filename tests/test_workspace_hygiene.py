@@ -1,0 +1,299 @@
+"""Tests for Workspace Backup & Git Hygiene CLI/GUI runner (never touches live D:\\Workspace)."""
+from __future__ import annotations
+
+import subprocess
+import threading
+from pathlib import Path
+
+from sol_control_hud import workspace_hygiene as wh
+
+
+def _init_repo(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-b", "main", str(path)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(path), "config", "user.email", "test@example.com"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(path), "config", "user.name", "Test"], check=True, capture_output=True)
+
+
+def _collect(fn, ws: Path, apply: bool = False) -> tuple[int, list[tuple[str, str]]]:
+    out: list[tuple[str, str]] = []
+    rc = fn(ws, lambda text, tag: out.append((tag, text)), threading.Event(), apply)
+    return rc, out
+
+
+def test_scripts_metadata_complete() -> None:
+    assert len(wh.SCRIPTS) >= 12
+    ids = [s.id for s in wh.SCRIPTS]
+    assert len(ids) == len(set(ids))
+    for s in wh.SCRIPTS:
+        assert s.name and s.summary and s.details and s.category
+        assert s.safety in ("READ-ONLY", "CONFIRM")
+        assert callable(s.fn)
+
+
+def test_git_health_and_nogit_profiler(tmp_path: Path) -> None:
+    repo = tmp_path / "alpha"
+    _init_repo(repo)
+    (repo / "README.md").write_text("# Alpha\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+
+    nogit = tmp_path / "notes-bundle"
+    nogit.mkdir()
+    (nogit / "doc.txt").write_text("hello world", encoding="utf-8")
+
+    rc, out = _collect(wh.run_git_health, tmp_path)
+    assert rc == 0
+    joined = "\n".join(t for _, t in out)
+    assert "alpha" in joined
+    assert "no-remote" in joined
+    assert "No-.git folders       : 1" in joined
+
+    rc2, out2 = _collect(wh.run_nogit_profiler, tmp_path)
+    assert rc2 == 0
+    joined2 = "\n".join(t for _, t in out2)
+    assert "notes-bundle" in joined2
+    assert ".txt(1)" in joined2
+
+
+def test_pre_push_scan_and_history_forensics(tmp_path: Path) -> None:
+    repo = tmp_path / "leaky"
+    _init_repo(repo)
+    (repo / "config.env").write_text("FOO=bar\n", encoding="utf-8")
+    fake_tok = "sk-" + ("A" * 24)
+    (repo / "app.py").write_text(f"KEY = '{fake_tok}'\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "config.env", "app.py"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "seed"], check=True, capture_output=True)
+
+    # Delete config.env in a second commit to verify history forensics still catches it
+    subprocess.run(["git", "-C", str(repo), "rm", "config.env"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "remove env"], check=True, capture_output=True)
+
+    rc, out = _collect(wh.run_pre_push_scan, tmp_path)
+    assert rc == 2
+    assert "possible OpenAI/API key" in "\n".join(t for _, t in out)
+
+    rc_hist, out_hist = _collect(wh.run_history_forensics, tmp_path)
+    assert rc_hist == 0
+    assert "config.env" in "\n".join(t for _, t in out_hist)
+
+
+def test_hygiene_score_and_markdown_export(tmp_path: Path) -> None:
+    repo = tmp_path / "pyproj"
+    _init_repo(repo)
+    (repo / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
+    (repo / "AGENTS.md").write_text("line\n" * 220, encoding="utf-8")
+
+    data = wh._compute_hygiene_data(tmp_path)
+    assert 0 <= data["score"] < 100
+    assert data["grade"] in ("A+", "A", "A-", "B+", "B", "B-", "C+", "C", "D", "F")
+    assert "pyproj" in data["missing_gitignore"]
+    assert data["bloated_ai_docs"]
+
+    md = wh.format_markdown_report(data)
+    assert "# Workspace Hygiene Report" in md
+    assert "pyproj" in md
+
+
+def test_gitignore_repair_dry_run_then_apply(tmp_path: Path) -> None:
+    repo = tmp_path / "pyapp"
+    _init_repo(repo)
+    (repo / "pyproject.toml").write_text("[project]\nname='pyapp'\n", encoding="utf-8")
+    gi = repo / ".gitignore"
+    gi.write_text("custom.tmp\n", encoding="utf-8")
+
+    rc_dry, _ = _collect(wh.run_gitignore_repair, tmp_path, apply=False)
+    assert rc_dry == 0
+    assert gi.read_text(encoding="utf-8") == "custom.tmp\n"
+
+    rc_apply, _ = _collect(wh.run_gitignore_repair, tmp_path, apply=True)
+    assert rc_apply == 0
+    content = gi.read_text(encoding="utf-8")
+    assert "custom.tmp" in content
+    assert "__pycache__/" in content
+    assert ".env" in content
+
+
+def test_ai_docs_audit_flags_bloated_file(tmp_path: Path) -> None:
+    repo = tmp_path / "docs-repo"
+    repo.mkdir()
+    (repo / "AGENTS.md").write_text("line\n" * 220, encoding="utf-8")
+    (repo / "CLAUDE.md").write_text("# Small\n", encoding="utf-8")
+
+    rc, out = _collect(wh.run_ai_docs_audit, tmp_path)
+    assert rc == 0
+    joined = "\n".join(t for _, t in out)
+    assert "[TRIM]" in joined and "AGENTS.md" in joined
+    assert "[OK  ]" in joined and "CLAUDE.md" in joined
+
+
+def test_gitignore_audit_and_cli_list(tmp_path: Path) -> None:
+    (tmp_path / "push_temp.ps1").write_text("# temp\n", encoding="utf-8")
+    repo = tmp_path / "no-gi"
+    _init_repo(repo)
+
+    rc, out = _collect(wh.run_gitignore_audit, tmp_path)
+    assert rc == 0
+    joined = "\n".join(t for _, t in out)
+    assert "push_temp.ps1" in joined
+    assert "no-gi: missing .gitignore" in joined
+
+    assert wh.main(["--list"]) == 0
+
+
+def test_install_secret_hook_skips_existing_and_custom_path(tmp_path: Path) -> None:
+    clean_repo = tmp_path / "clean"
+    _init_repo(clean_repo)
+
+    custom_repo = tmp_path / "custom"
+    _init_repo(custom_repo)
+    subprocess.run(["git", "-C", str(custom_repo), "config", "--local", "core.hooksPath", ".githooks"], check=True, capture_output=True)
+
+    existing_repo = tmp_path / "existing"
+    _init_repo(existing_repo)
+    h = existing_repo / ".git" / "hooks" / "pre-commit"
+    h.parent.mkdir(parents=True, exist_ok=True)
+    h.write_text("#!/bin/sh\necho custom\n", encoding="utf-8")
+
+    rc_dry, _ = _collect(wh.run_install_secret_hook, tmp_path, apply=False)
+    assert rc_dry == 0
+    assert not (clean_repo / ".git" / "hooks" / "pre-commit").exists()
+
+    rc_apply, _ = _collect(wh.run_install_secret_hook, tmp_path, apply=True)
+    assert rc_apply == 0
+    assert (clean_repo / ".git" / "hooks" / "pre-commit").is_file()
+    assert not (custom_repo / ".git" / "hooks" / "pre-commit").exists()
+    assert "echo custom" in h.read_text(encoding="utf-8")
+    assert wh.main(["--run", "install_secret_hook", "--dry-run", "--workspace", str(tmp_path)]) == 0
+
+
+def test_allowlist_filters_scorecard_and_init_ignore(tmp_path: Path) -> None:
+    local_repo = tmp_path / "intentionally-local"
+    _init_repo(local_repo)
+    (local_repo / ".gitignore").write_text(".env\n", encoding="utf-8")
+    (local_repo / "AGENTS.md").write_text("line\n" * 220, encoding="utf-8")
+
+    cfg = tmp_path / "hygiene-ignore.json"
+    p, created = wh.init_allowlist_file(cfg)
+    assert created and p == cfg
+    _, created_again = wh.init_allowlist_file(cfg)
+    assert not created_again
+
+    al = {
+        "ignore_repos": set(),
+        "ignore_local_only": {"intentionally-local"},
+        "ignore_risky_files": set(),
+        "ignore_ai_docs": {"intentionally-local/AGENTS.md"},
+    }
+    data_with = wh._compute_hygiene_data(tmp_path, allowlist=al)
+    assert "intentionally-local" not in data_with["local_only"]
+    assert not data_with["bloated_ai_docs"]
+    assert data_with["ignored_count"] == 2
+    assert data_with["score"] == 100
+
+
+def test_run_all_audits_executes_suite(tmp_path: Path) -> None:
+    repo = tmp_path / "sample"
+    _init_repo(repo)
+    (repo / ".gitignore").write_text(".env\n", encoding="utf-8")
+    rc, out = _collect(wh.run_all_audits, tmp_path)
+    assert rc == 0
+    joined = "\n".join(t for _, t in out)
+    assert "Audit Suite Summary" in joined
+    assert "Workspace Hygiene Scorecard" in joined
+
+
+def test_cleanup_leftovers_dry_run_and_apply(tmp_path: Path) -> None:
+    tmp_script = tmp_path / "push_old_batch.ps1"
+    tmp_script.write_text("# leftover\n", encoding="utf-8")
+    keep_file = tmp_path / "README.md"
+    keep_file.write_text("# keep\n", encoding="utf-8")
+    sub = tmp_path / "project"
+    sub.mkdir()
+    sub_bak = sub / "keep_inside.bak"
+    sub_bak.write_text("do not delete", encoding="utf-8")
+
+    rc_dry, out_dry = _collect(wh.run_cleanup_leftovers, tmp_path, apply=False)
+    assert rc_dry == 0
+    assert tmp_script.exists()
+    assert "push_old_batch.ps1" in "\n".join(t for _, t in out_dry)
+
+    rc_apply, _ = _collect(wh.run_cleanup_leftovers, tmp_path, apply=True)
+    assert rc_apply == 0
+    assert not tmp_script.exists()
+    assert keep_file.exists()
+    assert sub_bak.exists()
+
+
+def test_safe_push_cmds_runs_cleanly(tmp_path: Path) -> None:
+    repo = tmp_path / "clean-repo"
+    _init_repo(repo)
+    rc, out = _collect(wh.run_safe_push_cmds, tmp_path)
+    assert rc == 0
+    assert "Safe Push Command Generator" in "\n".join(t for _, t in out)
+
+
+def test_git_actions_branch_commit_merge_and_safe_push(tmp_path: Path) -> None:
+    bare = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+
+    repo = tmp_path / "workbench"
+    _init_repo(repo)
+    subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", str(bare)], check=True, capture_output=True)
+    (repo / "app.txt").write_text("v1\n", encoding="utf-8")
+
+    assert wh.list_git_repos(tmp_path) == ["workbench"]
+    ok, _ = wh.git_commit_selected(repo, ["app.txt"], "initial commit")
+    assert ok
+
+    ok, _ = wh.git_create_or_switch_branch(repo, "feat/demo", create=True)
+    assert ok
+    (repo / "feature.txt").write_text("feat\n", encoding="utf-8")
+    ok, _ = wh.git_commit_selected(repo, ["feature.txt"], "add feature")
+    assert ok
+
+    ok, _ = wh.git_create_or_switch_branch(repo, "main", create=False)
+    assert ok
+    ok, _ = wh.git_merge_branch(repo, "feat/demo", no_ff=True)
+    assert ok
+    assert (repo / "feature.txt").is_file()
+
+    # Safe push passes pre-push checks and invokes git push (mocked here: MSYS sh is blocked in sandbox)
+    real_git = wh._git
+    push_calls: list[tuple[str, ...]] = []
+
+    def _fake_git(r: Path, *args: str, timeout: float = 12.0):
+        if args and args[0] == "push":
+            push_calls.append(args)
+            return subprocess.CompletedProcess(["git", *args], 0, stdout="", stderr="To remote\n * [new branch] main -> main\n")
+        return real_git(r, *args, timeout=timeout)
+
+    wh._git = _fake_git  # type: ignore[assignment]
+    try:
+        ok, out = wh.git_safe_push(repo)
+        assert ok, out
+        assert push_calls and push_calls[0][0] == "push" and "--force" not in push_calls[0]
+    finally:
+        wh._git = real_git  # type: ignore[assignment]
+
+    # Safe push blocks risky tracked file
+    (repo / "secret.env").write_text("TOKEN=123\n", encoding="utf-8")
+    ok, _ = wh.git_commit_selected(repo, ["secret.env"], "oops env")
+    assert ok
+    ok, out = wh.git_safe_push(repo)
+    assert not ok and "risky tracked filename" in out
+
+    # Details reflect branch & branches list
+    details = wh.get_repo_git_details(repo)
+    assert details["branch"] == "main"
+    assert "feat/demo" in details["branches"]
+
+
+def test_hygiene_button_wired_in_hud_static() -> None:
+    root = Path(__file__).resolve().parents[1]
+    html = (root / "sol_control_hud" / "views" / "web" / "static" / "index.html").read_text(encoding="utf-8")
+    header_js = (root / "sol_control_hud" / "views" / "web" / "static" / "app" / "header.js").read_text(encoding="utf-8")
+    hub_actions = (root / "sol_control_hud" / "hub_actions.py").read_text(encoding="utf-8")
+    assert 'id="qbHygieneBtn"' in html
+    assert "open_hygiene" in header_js
+    assert 'action == "open_hygiene"' in hub_actions

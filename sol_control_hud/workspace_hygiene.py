@@ -1,0 +1,2383 @@
+"""Workspace Backup & Git Hygiene CLI + Tkinter GUI menu.
+
+Launch GUI:
+    python -m sol_control_hud.workspace_hygiene
+
+Launch interactive CLI:
+    python -m sol_control_hud.workspace_hygiene --cli
+
+Run one check directly:
+    python -m sol_control_hud.workspace_hygiene --run git_health --workspace D:\\Workspace
+    python -m sol_control_hud.workspace_hygiene --run hygiene_score --format json
+
+Safety model:
+- Read-only checks never modify files, git index, or remotes.
+- Confirm-gated fixes (`CONFIRM`) always preview changes first and require
+  explicit user confirmation (GUI dialog or `--apply` in CLI).
+- Never runs `git add -A`, never deletes files, and never pushes blindly.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+from collections import Counter
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Callable
+
+from . import paths, swallow
+
+DEFAULT_WORKSPACE = Path(os.environ.get("SOL_WORKSPACE_DIR") or r"D:\Workspace")
+ALLOWLIST_FILENAME = "hygiene-ignore.json"
+ALL_AUDIT_IDS = (
+    "hygiene_score",
+    "git_health",
+    "pre_push_scan",
+    "history_forensics",
+    "ai_docs_audit",
+    "gitignore_audit",
+    "backup_status",
+)
+
+SKIP_TOP_DIRS = frozenset({
+    ".git",
+    ".claude",
+    ".pytest_cache",
+    "__pycache__",
+    "$RECYCLE.BIN",
+    "System Volume Information",
+})
+
+SKIP_WALK_DIRS = frozenset({
+    ".git",
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "dist",
+    "build",
+    "target",
+})
+
+AI_DOC_NAMES = (
+    "AGENTS.md",
+    "CLAUDE.md",
+    "CLAUDE.local.md",
+    "GEMINI.md",
+    ".cursorrules",
+    ".windsurfrules",
+    ".github/copilot-instructions.md",
+)
+
+SUSPICIOUS_NAME_PATTERNS = (
+    re.compile(r"(^|/)(\.env($|\.(?!example$|sample$|template$))|[^/]+\.env$)", re.IGNORECASE),
+    re.compile(r"\.(pem|key|pfx|p12|kdbx|jks|keystore)$", re.IGNORECASE),
+    re.compile(r"(^|/)(id_rsa|id_ed25519|id_ecdsa|id_dsa)$", re.IGNORECASE),
+    re.compile(r"(^|/)(credentials|secrets?)\.(json|ya?ml|toml|ini|txt)$", re.IGNORECASE),
+    re.compile(r"\.bak$", re.IGNORECASE),
+)
+
+SECRET_CONTENT_PATTERNS = (
+    ("OpenAI/API key", re.compile(r"\bsk-[A-Za-z0-9_\-]{20,}\b")),
+    ("GitHub token", re.compile(r"\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b")),
+    ("GitHub fine-grained token", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}\b")),
+    ("AWS access key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b")),
+    ("Slack token", re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{10,}\b")),
+    ("Private key block", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----")),
+)
+
+# Stack-aware .gitignore recommendations (inspired by repo-hygiene-cli)
+STACK_GITIGNORE_RULES: dict[str, list[str]] = {
+    "common": [".env", ".env.*", "!.env.example", "*.pem", "*.key", "*.bak", "*.log", ".DS_Store", "Thumbs.db"],
+    "python": ["__pycache__/", "*.py[cod]", ".venv/", "venv/", ".pytest_cache/", ".mypy_cache/", ".ruff_cache/"],
+    "node": ["node_modules/", "dist/", "build/", ".next/", "coverage/", "npm-debug.log*"],
+    "rust": ["target/"],
+    "go": ["bin/", "*.test", "*.out"],
+    "dotnet": ["bin/", "obj/", "*.user", "*.suo"],
+}
+
+BINARY_SUFFIXES = frozenset({
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf",
+    ".zip", ".tar", ".gz", ".7z", ".exe", ".dll", ".lib", ".so",
+    ".bin", ".wav", ".mp3", ".mp4", ".mkv", ".woff", ".woff2", ".ttf",
+})
+
+EmitFn = Callable[[str, str], None]
+RunFn = Callable[[Path, EmitFn, threading.Event, bool], int]
+
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+@dataclass(frozen=True)
+class HygieneScript:
+    id: str
+    name: str
+    category: str
+    safety: str  # "READ-ONLY" or "CONFIRM"
+    summary: str
+    details: str
+    fn: RunFn
+
+
+def _fmt_bytes(size: int) -> str:
+    value = float(size)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if value < 1024 or unit == "TB":
+            return f"{value:.1f} {unit}" if unit != "B" else f"{int(value)} B"
+        value /= 1024
+    return f"{size} B"
+
+
+def _letter_grade(score: int) -> str:
+    if score >= 97:
+        return "A+"
+    if score >= 93:
+        return "A"
+    if score >= 90:
+        return "A-"
+    if score >= 87:
+        return "B+"
+    if score >= 83:
+        return "B"
+    if score >= 80:
+        return "B-"
+    if score >= 75:
+        return "C+"
+    if score >= 70:
+        return "C"
+    if score >= 60:
+        return "D"
+    return "F"
+
+
+def _git(repo: Path, *args: str, timeout: float = 12.0) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "--no-optional-locks", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        creationflags=_NO_WINDOW,
+    )
+
+
+def _iter_project_dirs(workspace: Path) -> list[Path]:
+    if not workspace.is_dir():
+        return []
+    dirs: list[Path] = []
+    for entry in sorted(workspace.iterdir(), key=lambda p: p.name.lower()):
+        try:
+            if not entry.is_dir():
+                continue
+        except OSError:
+            continue
+        if entry.name in SKIP_TOP_DIRS:
+            continue
+        dirs.append(entry)
+    return dirs
+
+
+def _has_git(folder: Path) -> tuple[bool, str]:
+    git_path = folder / ".git"
+    try:
+        return git_path.exists(), ""
+    except PermissionError:
+        return False, "access_denied"
+    except OSError as exc:
+        return False, f"os_error: {exc}"
+
+
+def _parse_branch_line(line: str) -> tuple[str, int, int]:
+    """Parse `## main...origin/main [ahead 2, behind 1]` -> (branch, ahead, behind)."""
+    ahead = 0
+    behind = 0
+    m_ahead = re.search(r"ahead (\d+)", line)
+    m_behind = re.search(r"behind (\d+)", line)
+    if m_ahead:
+        ahead = int(m_ahead.group(1))
+    if m_behind:
+        behind = int(m_behind.group(1))
+    return line.removeprefix("## ").strip(), ahead, behind
+
+
+def _repo_status_snapshot(repo: Path) -> dict:
+    info: dict = {
+        "name": repo.name,
+        "path": repo,
+        "has_remote": False,
+        "remotes": [],
+        "branch": "",
+        "ahead": 0,
+        "behind": 0,
+        "dirty": 0,
+        "error": "",
+        "dubious": False,
+        "access_denied": False,
+    }
+    try:
+        st = _git(repo, "status", "--short", "--branch")
+    except subprocess.TimeoutExpired:
+        info["error"] = "git status timed out"
+        return info
+    except OSError as exc:
+        info["error"] = str(exc)
+        return info
+
+    if st.returncode != 0:
+        err = (st.stderr or st.stdout or "git error").strip()
+        info["error"] = err.splitlines()[0] if err else "git error"
+        low = err.lower()
+        info["dubious"] = "dubious ownership" in low
+        info["access_denied"] = "permission denied" in low or "access is denied" in low
+        return info
+
+    lines = st.stdout.splitlines()
+    if lines and lines[0].startswith("## "):
+        info["branch"], info["ahead"], info["behind"] = _parse_branch_line(lines[0])
+        info["dirty"] = sum(1 for ln in lines[1:] if ln.strip())
+    else:
+        info["dirty"] = sum(1 for ln in lines if ln.strip())
+
+    try:
+        rem = _git(repo, "remote")
+        if rem.returncode == 0:
+            info["remotes"] = [r.strip() for r in rem.stdout.splitlines() if r.strip()]
+            info["has_remote"] = bool(info["remotes"])
+    except (subprocess.TimeoutExpired, OSError):
+        swallow.note("workspace_hygiene._repo_status_snapshot")
+    return info
+
+
+def _detect_stacks(repo: Path) -> list[str]:
+    stacks: list[str] = ["common"]
+    if any((repo / f).exists() for f in ("pyproject.toml", "requirements.txt", "setup.py", "Pipfile")):
+        stacks.append("python")
+    elif any(repo.glob("*.py")):
+        stacks.append("python")
+    if (repo / "package.json").exists():
+        stacks.append("node")
+    if (repo / "Cargo.toml").exists():
+        stacks.append("rust")
+    if (repo / "go.mod").exists():
+        stacks.append("go")
+    if any(repo.glob("*.csproj")) or any(repo.glob("*.sln")):
+        stacks.append("dotnet")
+    return stacks
+
+
+def _missing_gitignore_rules(repo: Path) -> tuple[list[str], list[str]]:
+    """Return (detected_stacks, missing_rules) without modifying the file."""
+    stacks = _detect_stacks(repo)
+    gi = repo / ".gitignore"
+    existing: set[str] = set()
+    if gi.is_file():
+        try:
+            for ln in gi.read_text(encoding="utf-8", errors="ignore").splitlines():
+                s = ln.strip()
+                if s and not s.startswith("#"):
+                    existing.add(s)
+        except OSError:
+            pass
+    needed: list[str] = []
+    seen: set[str] = set()
+    for st in stacks:
+        for rule in STACK_GITIGNORE_RULES.get(st, ()):
+            if rule in seen:
+                continue
+            seen.add(rule)
+            alt = rule.rstrip("/")
+            if rule not in existing and alt not in existing and (rule + "/") not in existing:
+                needed.append(rule)
+    return stacks, needed
+
+
+def allowlist_path() -> Path:
+    return paths.DATA_DIR / ALLOWLIST_FILENAME
+
+
+def load_allowlist(config_path: Path | None = None) -> dict[str, set[str]]:
+    """Load optional git-ignored hygiene allowlist from data/hygiene-ignore.json."""
+    target = config_path or allowlist_path()
+    empty: dict[str, set[str]] = {
+        "ignore_repos": set(),
+        "ignore_local_only": set(),
+        "ignore_risky_files": set(),
+        "ignore_ai_docs": set(),
+    }
+    if not target.is_file():
+        return empty
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        swallow.note("workspace_hygiene.load_allowlist")
+        return empty
+    if not isinstance(raw, dict):
+        return empty
+    for key in empty:
+        vals = raw.get(key)
+        if isinstance(vals, list):
+            empty[key] = {str(v).strip().replace("\\", "/") for v in vals if str(v).strip()}
+    return empty
+
+
+def init_allowlist_file(config_path: Path | None = None) -> tuple[Path, bool]:
+    """Create a starter git-ignored hygiene-ignore.json if missing. Returns (path, created)."""
+    target = config_path or allowlist_path()
+    if target.exists():
+        return target, False
+    target.parent.mkdir(parents=True, exist_ok=True)
+    template = {
+        "ignore_repos": [],
+        "ignore_local_only": [],
+        "ignore_risky_files": [],
+        "ignore_ai_docs": [],
+    }
+    target.write_text(json.dumps(template, indent=2) + "\n", encoding="utf-8")
+    return target, True
+
+
+def _compute_hygiene_data(
+    workspace: Path,
+    stop: threading.Event | None = None,
+    allowlist: dict[str, set[str]] | None = None,
+) -> dict:
+    """Gather structured workspace hygiene metrics for scoring & report export."""
+    al = allowlist if allowlist is not None else load_allowlist()
+    dirs = _iter_project_dirs(workspace)
+    summary: dict = {
+        "workspace": str(workspace),
+        "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "total_folders": len(dirs),
+        "repos_with_remote": 0,
+        "local_only": [],
+        "no_git": [],
+        "dirty": [],
+        "ahead": [],
+        "behind": [],
+        "dubious": [],
+        "access_denied": [],
+        "missing_gitignore": [],
+        "bloated_ai_docs": [],
+        "risky_tracked_files": [],
+        "ignored_count": 0,
+        "score": 100,
+        "grade": "A+",
+        "deductions": [],
+    }
+    if not dirs:
+        summary["score"] = 0
+        summary["grade"] = "F"
+        summary["deductions"].append("Workspace folder not found or empty (-100)")
+        return summary
+
+    for folder in dirs:
+        if stop and stop.is_set():
+            break
+        if folder.name in al["ignore_repos"]:
+            summary["ignored_count"] += 1
+            continue
+        has_git, git_err = _has_git(folder)
+        if git_err == "access_denied":
+            summary["access_denied"].append(folder.name)
+            continue
+        if not has_git:
+            summary["no_git"].append(folder.name)
+            continue
+
+        info = _repo_status_snapshot(folder)
+        if info["dubious"]:
+            summary["dubious"].append(folder.name)
+            continue
+        if info["access_denied"]:
+            summary["access_denied"].append(folder.name)
+            continue
+        if info["error"]:
+            continue
+
+        if info["has_remote"]:
+            summary["repos_with_remote"] += 1
+        elif folder.name in al["ignore_local_only"]:
+            summary["ignored_count"] += 1
+        else:
+            summary["local_only"].append(folder.name)
+        if info["dirty"]:
+            summary["dirty"].append({"repo": folder.name, "count": info["dirty"]})
+        if info["ahead"]:
+            summary["ahead"].append({"repo": folder.name, "count": info["ahead"], "branch": info["branch"]})
+        if info["behind"]:
+            summary["behind"].append({"repo": folder.name, "count": info["behind"], "branch": info["branch"]})
+
+        if not (folder / ".gitignore").is_file():
+            summary["missing_gitignore"].append(folder.name)
+
+        ls = _git(folder, "ls-files")
+        if ls.returncode == 0:
+            for rel in ls.stdout.splitlines():
+                rp = rel.replace("\\", "/")
+                key = f"{folder.name}/{rp}"
+                if any(p.search(rp) for p in SUSPICIOUS_NAME_PATTERNS):
+                    if key in al["ignore_risky_files"]:
+                        summary["ignored_count"] += 1
+                        continue
+                    summary["risky_tracked_files"].append(key)
+                    if len(summary["risky_tracked_files"]) >= 30:
+                        break
+
+    # AI instruction docs (root + projects)
+    doc_paths: list[Path] = [workspace / n for n in AI_DOC_NAMES if (workspace / n).is_file()]
+    for folder in dirs:
+        if folder.name in al["ignore_repos"]:
+            continue
+        for n in AI_DOC_NAMES:
+            p = folder / n
+            try:
+                if p.is_file():
+                    doc_paths.append(p)
+            except OSError:
+                continue
+    for p in doc_paths:
+        try:
+            rel_doc = str(p.relative_to(workspace)).replace("\\", "/")
+            if rel_doc in al["ignore_ai_docs"]:
+                summary["ignored_count"] += 1
+                continue
+            data = p.read_bytes()
+            lines = data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
+            if len(data) >= 12 * 1024 or lines >= 200:
+                summary["bloated_ai_docs"].append({
+                    "file": rel_doc,
+                    "bytes": len(data),
+                    "lines": lines,
+                })
+        except OSError:
+            continue
+
+    # Score (0-100, transparent deductions)
+    score = 100
+    deductions: list[str] = []
+
+    def penalize(pts: int, reason: str) -> None:
+        nonlocal score
+        if pts <= 0:
+            return
+        score -= pts
+        deductions.append(f"{reason} (-{pts})")
+
+    if summary["risky_tracked_files"]:
+        penalize(min(25, len(summary["risky_tracked_files"]) * 3), f"{len(summary['risky_tracked_files'])} risky tracked file(s)")
+    if summary["dubious"]:
+        penalize(min(15, len(summary["dubious"]) * 5), f"{len(summary['dubious'])} SID/dubious-ownership repo(s)")
+    if summary["access_denied"]:
+        penalize(min(10, len(summary["access_denied"]) * 5), f"{len(summary['access_denied'])} access-denied .git folder(s)")
+    if summary["local_only"]:
+        penalize(min(15, len(summary["local_only"]) * 2), f"{len(summary['local_only'])} local-only Git repo(s)")
+    if summary["ahead"]:
+        penalize(min(12, len(summary["ahead"]) * 2), f"{len(summary['ahead'])} repo(s) ahead of remote")
+    if summary["missing_gitignore"]:
+        penalize(min(10, len(summary["missing_gitignore"]) * 2), f"{len(summary['missing_gitignore'])} repo(s) missing .gitignore")
+    if summary["bloated_ai_docs"]:
+        penalize(min(8, len(summary["bloated_ai_docs"]) * 2), f"{len(summary['bloated_ai_docs'])} oversized AI instruction doc(s)")
+
+    summary["score"] = max(0, score)
+    summary["grade"] = _letter_grade(summary["score"])
+    summary["deductions"] = deductions
+    return summary
+
+
+def format_markdown_report(data: dict) -> str:
+    lines = [
+        f"# Workspace Hygiene Report — `{data['workspace']}`",
+        "",
+        f"- **Generated:** {data['generated_at']}",
+        f"- **Hygiene Score:** **{data['score']}/100 ({data['grade']})**",
+        f"- **Folders:** {data['total_folders']} total | {data['repos_with_remote']} w/ remote | {len(data['local_only'])} local-only | {len(data['no_git'])} no-`.git`",
+        "",
+    ]
+    if data["deductions"]:
+        lines.append("## Score Deductions")
+        for d in data["deductions"]:
+            lines.append(f"- {d}")
+        lines.append("")
+    if data["ahead"]:
+        lines.append("## Ahead of Remote")
+        for item in data["ahead"]:
+            lines.append(f"- `{item['repo']}` (+{item['count']} — `{item['branch']}`)")
+        lines.append("")
+    if data["local_only"]:
+        lines.append("## Local-Only Git Repos")
+        lines.append(", ".join(f"`{r}`" for r in data["local_only"]))
+        lines.append("")
+    if data["dubious"]:
+        lines.append("## Dubious Ownership (SID Mismatch)")
+        lines.append(", ".join(f"`{r}`" for r in data["dubious"]))
+        lines.append("")
+    if data["missing_gitignore"]:
+        lines.append("## Missing `.gitignore`")
+        lines.append(", ".join(f"`{r}`" for r in data["missing_gitignore"]))
+        lines.append("")
+    if data["bloated_ai_docs"]:
+        lines.append("## Oversized AI Instruction Docs (>12 KB / >200 lines)")
+        for doc in data["bloated_ai_docs"]:
+            lines.append(f"- `{doc['file']}` — {_fmt_bytes(doc['bytes'])}, {doc['lines']} lines")
+        lines.append("")
+    if data["risky_tracked_files"]:
+        lines.append("## Risky Tracked Filenames")
+        for f in data["risky_tracked_files"]:
+            lines.append(f"- `{f}`")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def run_hygiene_score(workspace: Path, emit: EmitFn, stop: threading.Event, apply: bool = False) -> int:
+    _ = apply
+    emit(f"=== Workspace Hygiene Scorecard: {workspace} ===", "header")
+    data = _compute_hygiene_data(workspace, stop)
+    if stop.is_set():
+        emit("[WARN] Scan cancelled by user.", "warn")
+        return 130
+    tag = "ok" if data["score"] >= 85 else ("warn" if data["score"] >= 70 else "fail")
+    emit(f"Hygiene Score : {data['score']}/100  (Grade: {data['grade']})", tag)
+    emit(f"Folders       : {data['total_folders']} total | {data['repos_with_remote']} w/ remote | {len(data['local_only'])} local-only | {len(data['no_git'])} no-.git", "info")
+    emit(f"Dirty repos   : {len(data['dirty'])}", "warn" if data["dirty"] else "ok")
+    emit(f"Ahead repos   : {len(data['ahead'])}", "warn" if data["ahead"] else "ok")
+    emit(f"Risky files   : {len(data['risky_tracked_files'])}", "fail" if data["risky_tracked_files"] else "ok")
+    emit(f"Bloated docs  : {len(data['bloated_ai_docs'])}", "warn" if data["bloated_ai_docs"] else "ok")
+    emit("", "info")
+    if data["deductions"]:
+        emit("--- Score Deductions ---", "header")
+        for d in data["deductions"]:
+            emit(f"  - {d}", "warn")
+    else:
+        emit("[OK] Zero deductions — spotless workspace!", "ok")
+    return 0
+
+
+def run_git_health(workspace: Path, emit: EmitFn, stop: threading.Event, apply: bool = False) -> int:
+    _ = apply
+    emit(f"=== Workspace Git Health Scan: {workspace} ===", "header")
+    dirs = _iter_project_dirs(workspace)
+    if not dirs:
+        emit(f"[FAIL] Workspace folder not found or empty: {workspace}", "fail")
+        return 1
+
+    with_remote = 0
+    local_only: list[str] = []
+    no_git: list[str] = []
+    dirty_repos: list[tuple[str, int]] = []
+    ahead_repos: list[tuple[str, int, int, str]] = []
+    dubious_repos: list[str] = []
+    denied_repos: list[str] = []
+    other_errors: list[tuple[str, str]] = []
+
+    for folder in dirs:
+        if stop.is_set():
+            emit("[WARN] Scan cancelled by user.", "warn")
+            return 130
+        has_git, git_err = _has_git(folder)
+        if git_err == "access_denied":
+            denied_repos.append(folder.name)
+            emit(f"[FAIL] {folder.name}: .git access denied", "fail")
+            continue
+        if git_err:
+            other_errors.append((folder.name, git_err))
+            emit(f"[WARN] {folder.name}: {git_err}", "warn")
+            continue
+        if not has_git:
+            no_git.append(folder.name)
+            continue
+
+        info = _repo_status_snapshot(folder)
+        if info["dubious"]:
+            dubious_repos.append(folder.name)
+            emit(f"[WARN] {folder.name}: dubious ownership (Windows SID mismatch)", "warn")
+            continue
+        if info["access_denied"]:
+            denied_repos.append(folder.name)
+            emit(f"[FAIL] {folder.name}: access denied", "fail")
+            continue
+        if info["error"]:
+            other_errors.append((folder.name, info["error"]))
+            emit(f"[WARN] {folder.name}: {info['error']}", "warn")
+            continue
+
+        if info["has_remote"]:
+            with_remote += 1
+        else:
+            local_only.append(folder.name)
+        if info["dirty"]:
+            dirty_repos.append((folder.name, info["dirty"]))
+        if info["ahead"] or info["behind"]:
+            ahead_repos.append((folder.name, info["ahead"], info["behind"], info["branch"]))
+
+        # Compact multi-git-status style badges: ok / ↑N / ↓N / *N / no-remote
+        badges: list[str] = []
+        if not info["has_remote"]:
+            badges.append("no-remote")
+        if info["ahead"]:
+            badges.append(f"↑{info['ahead']}")
+        if info["behind"]:
+            badges.append(f"↓{info['behind']}")
+        if info["dirty"]:
+            badges.append(f"*{info['dirty']}")
+        tag = "ok" if not badges else ("warn" if info["dirty"] or info["ahead"] or not info["has_remote"] else "info")
+        label = " ".join(badges) if badges else "ok"
+        emit(f"  {folder.name:<30} [{label:<14}]  {info['branch']}", tag)
+
+    emit("", "info")
+    emit("--- Summary ---", "header")
+    emit(f"Total project folders : {len(dirs)}", "info")
+    emit(f"Git repos w/ remote   : {with_remote}", "ok")
+    emit(f"Local-only Git repos  : {len(local_only)}", "warn" if local_only else "ok")
+    emit(f"No-.git folders       : {len(no_git)}", "info")
+    emit(f"Dirty repos           : {len(dirty_repos)}", "warn" if dirty_repos else "ok")
+    emit(f"Ahead/behind repos    : {len(ahead_repos)}", "warn" if ahead_repos else "ok")
+    emit(f"SID/dubious ownership : {len(dubious_repos)}", "warn" if dubious_repos else "ok")
+    emit(f"Access denied         : {len(denied_repos)}", "fail" if denied_repos else "ok")
+    if local_only:
+        emit("Local-only: " + ", ".join(local_only), "warn")
+    if ahead_repos:
+        emit("Ahead/behind:", "warn")
+        for name, ah, bh, br in ahead_repos:
+            emit(f"  - {name}: ↑{ah} ↓{bh} ({br})", "warn")
+    if dubious_repos:
+        emit("Dubious ownership: " + ", ".join(dubious_repos), "warn")
+    if denied_repos:
+        emit("Access denied: " + ", ".join(denied_repos), "fail")
+    if other_errors:
+        for name, err in other_errors:
+            emit(f"  - {name}: {err}", "warn")
+    emit("[OK] Git health scan complete.", "ok")
+    return 0
+
+
+def run_pre_push_scan(workspace: Path, emit: EmitFn, stop: threading.Event, apply: bool = False) -> int:
+    _ = apply
+    emit(f"=== Pre-Push Safety Gate: {workspace} ===", "header")
+    emit("Checks tracked files for risky names, secret patterns, and files >= 10 MB.", "info")
+    dirs = _iter_project_dirs(workspace)
+    if not dirs:
+        emit(f"[FAIL] Workspace folder not found or empty: {workspace}", "fail")
+        return 1
+
+    flagged_files = 0
+    secret_hits = 0
+    large_files = 0
+    repos_scanned = 0
+
+    for folder in dirs:
+        if stop.is_set():
+            emit("[WARN] Scan cancelled by user.", "warn")
+            return 130
+        has_git, _ = _has_git(folder)
+        if not has_git:
+            continue
+        ls = _git(folder, "ls-files")
+        if ls.returncode != 0:
+            emit(f"[WARN] Skipped {folder.name}: {(ls.stderr or 'git error').strip().splitlines()[0]}", "warn")
+            continue
+
+        repos_scanned += 1
+        repo_issues = 0
+        for rel in ls.stdout.splitlines():
+            if stop.is_set():
+                emit("[WARN] Scan cancelled by user.", "warn")
+                return 130
+            if not rel:
+                continue
+            rel_posix = rel.replace("\\", "/")
+            for pat in SUSPICIOUS_NAME_PATTERNS:
+                if pat.search(rel_posix):
+                    emit(f"[WARN] {folder.name}: risky filename -> {rel_posix}", "warn")
+                    flagged_files += 1
+                    repo_issues += 1
+                    break
+
+            full = folder / rel
+            try:
+                size = full.stat().st_size
+            except OSError:
+                continue
+
+            if size >= 10 * 1024 * 1024:
+                sev = "fail" if size >= 25 * 1024 * 1024 else "warn"
+                tag = "[FAIL]" if sev == "fail" else "[WARN]"
+                emit(f"{tag} {folder.name}: large file ({_fmt_bytes(size)}) -> {rel_posix}", sev)
+                large_files += 1
+                repo_issues += 1
+                continue
+
+            if size <= 1024 * 1024 and full.suffix.lower() not in BINARY_SUFFIXES:
+                try:
+                    text = full.read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    continue
+                for label, rx in SECRET_CONTENT_PATTERNS:
+                    if rx.search(text):
+                        emit(f"[FAIL] {folder.name}: possible {label} -> {rel_posix}", "fail")
+                        secret_hits += 1
+                        repo_issues += 1
+                        break
+
+        if repo_issues == 0:
+            emit(f"[OK] {folder.name}: clean", "ok")
+
+    emit("", "info")
+    emit("--- Summary ---", "header")
+    emit(f"Repos scanned         : {repos_scanned}", "info")
+    emit(f"Risky filenames       : {flagged_files}", "warn" if flagged_files else "ok")
+    emit(f"Large files (>=10 MB) : {large_files}", "warn" if large_files else "ok")
+    emit(f"Possible secrets      : {secret_hits}", "fail" if secret_hits else "ok")
+    return 0 if secret_hits == 0 else 2
+
+
+def run_history_forensics(workspace: Path, emit: EmitFn, stop: threading.Event, apply: bool = False) -> int:
+    _ = apply
+    emit(f"=== Git History Forensic Audit: {workspace} ===", "header")
+    emit("Checks full commit history for ever-committed .env, keys, credentials, or .bak files.", "info")
+    dirs = _iter_project_dirs(workspace)
+    if not dirs:
+        emit(f"[FAIL] Workspace folder not found or empty: {workspace}", "fail")
+        return 1
+
+    repos_scanned = 0
+    hits_total = 0
+    for folder in dirs:
+        if stop.is_set():
+            emit("[WARN] Scan cancelled by user.", "warn")
+            return 130
+        has_git, _ = _has_git(folder)
+        if not has_git:
+            continue
+        try:
+            proc = _git(folder, "log", "--all", "--diff-filter=A", "--name-only", "--pretty=format:", timeout=20.0)
+        except subprocess.TimeoutExpired:
+            emit(f"[WARN] {folder.name}: history scan timed out (>20s)", "warn")
+            continue
+        if proc.returncode != 0:
+            continue
+        repos_scanned += 1
+        found: set[str] = set()
+        for raw in proc.stdout.splitlines():
+            p = raw.strip().replace("\\", "/")
+            if not p:
+                continue
+            if any(rx.search(p) for rx in SUSPICIOUS_NAME_PATTERNS):
+                found.add(p)
+        if found:
+            hits_total += len(found)
+            emit(f"[WARN] {folder.name}: {len(found)} risky file(s) in Git history:", "warn")
+            for f in sorted(found)[:10]:
+                emit(f"    - {f}", "warn")
+            if len(found) > 10:
+                emit(f"    … and {len(found) - 10} more", "warn")
+        else:
+            emit(f"[OK] {folder.name}: history clean", "ok")
+
+    emit("", "info")
+    emit("--- Summary ---", "header")
+    emit(f"Repos scanned          : {repos_scanned}", "info")
+    emit(f"Historical risky files : {hits_total}", "warn" if hits_total else "ok")
+    return 0
+
+
+def run_ai_docs_audit(workspace: Path, emit: EmitFn, stop: threading.Event, apply: bool = False) -> int:
+    _ = apply
+    emit(f"=== AI Instruction File Scorecard: {workspace} ===", "header")
+    emit("Flags files over 12 KB or 200 lines that bloat AI session context.", "info")
+    dirs = _iter_project_dirs(workspace)
+    if not dirs:
+        emit(f"[FAIL] Workspace folder not found or empty: {workspace}", "fail")
+        return 1
+
+    candidates: list[Path] = [workspace / n for n in AI_DOC_NAMES if (workspace / n).is_file()]
+    for folder in dirs:
+        if stop.is_set():
+            emit("[WARN] Scan cancelled by user.", "warn")
+            return 130
+        for name in AI_DOC_NAMES:
+            p = folder / name
+            try:
+                if p.is_file():
+                    candidates.append(p)
+            except OSError:
+                continue
+
+    rows: list[tuple[int, int, str]] = []
+    for p in candidates:
+        try:
+            data = p.read_bytes()
+            lines = data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
+            rows.append((len(data), lines, str(p.relative_to(workspace))))
+        except OSError as exc:
+            emit(f"[WARN] Could not read {p}: {exc}", "warn")
+
+    rows.sort(key=lambda r: r[0], reverse=True)
+    bloated = 0
+    total_bytes = 0
+    for size, lines, rel in rows:
+        total_bytes += size
+        is_bloat = size >= 12 * 1024 or lines >= 200
+        if is_bloat:
+            bloated += 1
+        emit(f"  [{'TRIM' if is_bloat else 'OK  '}] {_fmt_bytes(size):>9}  {lines:>5} lines  {rel}", "warn" if is_bloat else "ok")
+
+    emit("", "info")
+    emit("--- Summary ---", "header")
+    emit(f"Total instruction files : {len(rows)}", "info")
+    emit(f"Combined size           : {_fmt_bytes(total_bytes)}", "info")
+    emit(f"Flagged (>12 KB/200 ln) : {bloated}", "warn" if bloated else "ok")
+    return 0
+
+
+def run_nogit_profiler(workspace: Path, emit: EmitFn, stop: threading.Event, apply: bool = False) -> int:
+    _ = apply
+    emit(f"=== No-.git Folder Profiler: {workspace} ===", "header")
+    emit("Profiles size, file count, top extensions, and README presence.", "info")
+    dirs = _iter_project_dirs(workspace)
+    if not dirs:
+        emit(f"[FAIL] Workspace folder not found or empty: {workspace}", "fail")
+        return 1
+
+    rows: list[tuple[int, int, str, str, bool]] = []
+    for folder in dirs:
+        if stop.is_set():
+            emit("[WARN] Scan cancelled by user.", "warn")
+            return 130
+        has_git, git_err = _has_git(folder)
+        if has_git or git_err == "access_denied":
+            continue
+
+        total_size = 0
+        file_count = 0
+        exts: Counter[str] = Counter()
+        has_readme = False
+        capped = False
+
+        for root, subdirs, files in os.walk(folder):
+            if stop.is_set():
+                emit("[WARN] Scan cancelled by user.", "warn")
+                return 130
+            subdirs[:] = [d for d in subdirs if d not in SKIP_WALK_DIRS]
+            for fn in files:
+                file_count += 1
+                if file_count > 50_000:
+                    capped = True
+                    break
+                if fn.lower().startswith("readme"):
+                    has_readme = True
+                fp = Path(root) / fn
+                exts[fp.suffix.lower() or "(no ext)"] += 1
+                try:
+                    total_size += fp.stat().st_size
+                except OSError:
+                    continue
+            if capped:
+                break
+
+        top_ext = ", ".join(f"{e}({n})" for e, n in exts.most_common(3))
+        if capped:
+            top_ext += " [capped >50k files]"
+        rows.append((total_size, file_count, folder.name, top_ext, has_readme))
+
+    rows.sort(key=lambda r: r[0], reverse=True)
+    combined = 0
+    for size, count, name, top_ext, has_readme in rows:
+        combined += size
+        doc_flag = "README" if has_readme else "no-README"
+        emit(f"  {_fmt_bytes(size):>9}  {count:>6} files  {name:<30} [{doc_flag}]  {top_ext}", "warn" if size >= 50 * 1024 * 1024 else "info")
+
+    emit("", "info")
+    emit("--- Summary ---", "header")
+    emit(f"No-.git folders : {len(rows)}", "info")
+    emit(f"Combined size   : {_fmt_bytes(combined)}", "info")
+    return 0
+
+
+def run_ahead_summary(workspace: Path, emit: EmitFn, stop: threading.Event, apply: bool = False) -> int:
+    _ = apply
+    emit(f"=== Ahead / Behind & Branch Audit: {workspace} ===", "header")
+    flagged = 0
+    for folder in _iter_project_dirs(workspace):
+        if stop.is_set():
+            emit("[WARN] Scan cancelled by user.", "warn")
+            return 130
+        has_git, _ = _has_git(folder)
+        if not has_git:
+            continue
+        info = _repo_status_snapshot(folder)
+        if info["error"]:
+            continue
+        no_upstream = info["has_remote"] and "..." not in info["branch"]
+        if not (info["ahead"] or info["behind"] or not info["has_remote"] or no_upstream):
+            continue
+        flagged += 1
+        emit(f"[WARN] {folder.name}  ({info['branch']})", "warn")
+        if not info["has_remote"]:
+            emit("    No GitHub remote configured (local-only repo).", "info")
+        elif info["ahead"]:
+            log = _git(folder, "log", "-n", "3", "--oneline", "@{u}..HEAD")
+            if log.returncode == 0 and log.stdout.strip():
+                for ln in log.stdout.splitlines():
+                    emit(f"    unpushed: {ln}", "info")
+        if info["behind"]:
+            emit(f"    Behind upstream by {info['behind']} commit(s).", "warn")
+        if no_upstream:
+            emit("    Has remote(s) but current branch has no upstream tracking.", "info")
+
+    if flagged == 0:
+        emit("[OK] Every repo is synced with upstream (or clean).", "ok")
+    else:
+        emit(f"--- Found {flagged} repo(s) needing attention ---", "header")
+    return 0
+
+
+def run_sid_check(workspace: Path, emit: EmitFn, stop: threading.Event, apply: bool = False) -> int:
+    mode_lbl = "APPLY" if apply else "DRY-RUN"
+    emit(f"=== Git safe.directory & SID Check ({mode_lbl}): {workspace} ===", "header")
+    proc = subprocess.run(
+        ["git", "config", "--global", "--get-all", "safe.directory"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10.0, creationflags=_NO_WINDOW,
+    )
+    entries = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    emit(f"Configured global safe.directory entries ({len(entries)}):", "info")
+    for e in entries:
+        emit(f"  - {e}", "ok")
+    if not entries:
+        emit("  (none configured)", "info")
+
+    emit("", "info")
+    dubious: list[Path] = []
+    for folder in _iter_project_dirs(workspace):
+        if stop.is_set():
+            emit("[WARN] Scan cancelled by user.", "warn")
+            return 130
+        has_git, _ = _has_git(folder)
+        if not has_git:
+            continue
+        if _repo_status_snapshot(folder)["dubious"]:
+            dubious.append(folder)
+            emit(f"[WARN] Dubious ownership: {folder}", "warn")
+
+    if not dubious:
+        emit("[OK] No dubious-ownership / SID-mismatch repos detected.", "ok")
+        return 0
+
+    if not apply:
+        emit("", "info")
+        emit("Preview (run with --apply or Confirm in GUI to add these):", "header")
+        for folder in dubious:
+            emit(f'  git config --global --add safe.directory "{str(folder).replace(chr(92), "/")}"', "warn")
+        return 0
+
+    applied = 0
+    for folder in dubious:
+        posix = str(folder).replace("\\", "/")
+        res = subprocess.run(
+            ["git", "config", "--global", "--add", "safe.directory", posix],
+            capture_output=True, text=True, timeout=10.0, creationflags=_NO_WINDOW,
+        )
+        if res.returncode == 0:
+            applied += 1
+            emit(f"[OK] Added safe.directory: {posix}", "ok")
+        else:
+            emit(f"[FAIL] Could not add {posix}: {(res.stderr or '').strip()}", "fail")
+    emit(f"--- Applied {applied}/{len(dubious)} safe.directory entries ---", "header")
+    return 0 if applied == len(dubious) else 1
+
+
+def run_gitignore_repair(workspace: Path, emit: EmitFn, stop: threading.Event, apply: bool = False) -> int:
+    mode_lbl = "APPLY" if apply else "DRY-RUN"
+    emit(f"=== Stack-Aware .gitignore Repair ({mode_lbl}): {workspace} ===", "header")
+    emit("Detects Python/Node/Rust/Go/.NET stacks and finds missing ignore rules.", "info")
+    if not apply:
+        emit("Dry-run only: pass --apply (or click Apply in GUI) to append missing rules.", "info")
+
+    repos_needing = 0
+    repos_updated = 0
+    for folder in _iter_project_dirs(workspace):
+        if stop.is_set():
+            emit("[WARN] Scan cancelled by user.", "warn")
+            return 130
+        has_git, _ = _has_git(folder)
+        if not has_git:
+            continue
+        stacks, missing = _missing_gitignore_rules(folder)
+        gi = folder / ".gitignore"
+        if gi.is_file() and not missing:
+            continue
+        repos_needing += 1
+        label = "MISSING FILE" if not gi.is_file() else f"{len(missing)} rule(s)"
+        emit(f"[WARN] {folder.name} ({', '.join(stacks)}): {label} -> {', '.join(missing[:6])}{' …' if len(missing) > 6 else ''}", "warn")
+        if apply and missing:
+            try:
+                existing = gi.read_text(encoding="utf-8", errors="ignore") if gi.is_file() else ""
+                sep = "" if (not existing or existing.endswith("\n")) else "\n"
+                block = f"{sep}\n# Added by SOL Workspace Hygiene ({', '.join(stacks)})\n" + "\n".join(missing) + "\n"
+                gi.write_text(existing + block, encoding="utf-8")
+                repos_updated += 1
+                emit(f"[OK] Updated {folder.name}\\.gitignore", "ok")
+            except OSError as exc:
+                emit(f"[FAIL] Could not update {folder.name}\\.gitignore: {exc}", "fail")
+
+    emit("", "info")
+    emit("--- Summary ---", "header")
+    emit(f"Repos with missing rules : {repos_needing}", "warn" if repos_needing else "ok")
+    if apply:
+        emit(f"Repos updated            : {repos_updated}", "ok")
+    return 0
+
+
+def run_gitignore_audit(workspace: Path, emit: EmitFn, stop: threading.Event, apply: bool = False) -> int:
+    _ = apply
+    emit(f"=== Uncommitted .gitignore & Backup Leftovers: {workspace} ===", "header")
+    modified_gi = 0
+    missing_gi = 0
+    leftovers: list[str] = []
+
+    for entry in sorted(workspace.iterdir(), key=lambda p: p.name.lower()) if workspace.is_dir() else []:
+        if entry.is_file() and re.match(r"^(push_.*\.ps1|.*\.bak|.*\.tmp)$", entry.name, re.IGNORECASE):
+            leftovers.append(entry.name)
+            emit(f"[WARN] Top-level leftover file: {entry.name}", "warn")
+
+    for folder in _iter_project_dirs(workspace):
+        if stop.is_set():
+            emit("[WARN] Scan cancelled by user.", "warn")
+            return 130
+        has_git, _ = _has_git(folder)
+        if not has_git:
+            continue
+        gi = folder / ".gitignore"
+        if not gi.is_file():
+            missing_gi += 1
+            emit(f"[WARN] {folder.name}: missing .gitignore", "warn")
+            continue
+        st = _git(folder, "status", "--short", "--", ".gitignore")
+        if st.returncode == 0 and st.stdout.strip():
+            modified_gi += 1
+            emit(f"[WARN] {folder.name}: uncommitted .gitignore ({st.stdout.strip()})", "warn")
+
+    emit("", "info")
+    emit("--- Summary ---", "header")
+    emit(f"Top-level leftover files : {len(leftovers)}", "warn" if leftovers else "ok")
+    emit(f"Uncommitted .gitignore   : {modified_gi}", "warn" if modified_gi else "ok")
+    emit(f"Repos missing .gitignore : {missing_gi}", "warn" if missing_gi else "ok")
+    return 0
+
+
+def run_backup_status(workspace: Path, emit: EmitFn, stop: threading.Event, apply: bool = False) -> int:
+    _ = apply
+    emit("=== Windows Backup Signals Check (non-elevated) ===", "header")
+    emit("Note: VSS shadows & restricted backup folders require Admin PowerShell.", "info")
+    if os.name != "nt":
+        emit("[WARN] Not running on Windows; skipping Windows-specific checks.", "warn")
+        return 0
+    if stop.is_set():
+        return 130
+
+    ps_od = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", "Get-Process OneDrive* -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name"],
+        capture_output=True, text=True, timeout=10.0, creationflags=_NO_WINDOW,
+    )
+    od_procs = [ln.strip() for ln in ps_od.stdout.splitlines() if ln.strip()]
+    if od_procs:
+        emit(f"[WARN] OneDrive process running: {', '.join(od_procs)}", "warn")
+    else:
+        emit("[OK] OneDrive is not running (expected if intentionally off).", "ok")
+
+    fh = Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "Windows" / "FileHistory"
+    if fh.is_dir():
+        emit(f"[OK] File History folder exists: {fh}", "ok")
+    else:
+        emit("[INFO] No Windows File History data in %LOCALAPPDATA%.", "info")
+
+    ps_ts = subprocess.run(
+        [
+            "powershell", "-NoProfile", "-Command",
+            "Get-ScheduledTask -ErrorAction SilentlyContinue | "
+            "Where-Object { $_.TaskName -match 'backup|sync|git|workspace|onedrive|robocopy|restic|borg' } | "
+            "ForEach-Object { \"$($_.TaskName) [$($_.State)]\" }",
+        ],
+        capture_output=True, text=True, timeout=12.0, creationflags=_NO_WINDOW,
+    )
+    tasks = [ln.strip() for ln in ps_ts.stdout.splitlines() if ln.strip()]
+    if tasks:
+        emit(f"Visible scheduled backup/sync tasks ({len(tasks)}):", "ok")
+        for t in tasks:
+            emit(f"  - {t}", "info")
+    else:
+        emit("[INFO] No visible backup/sync/git scheduled tasks (non-elevated view).", "info")
+
+    emit("", "info")
+    emit(f"Checked workspace target: {workspace}", "info")
+    emit("[OK] Non-elevated backup check complete.", "ok")
+    return 0
+
+
+def run_export_report(workspace: Path, emit: EmitFn, stop: threading.Event, apply: bool = False) -> int:
+    _ = apply
+    emit(f"=== Full Hygiene Report Export: {workspace} ===", "header")
+    data = _compute_hygiene_data(workspace, stop)
+    if stop.is_set():
+        emit("[WARN] Export cancelled by user.", "warn")
+        return 130
+    md = format_markdown_report(data)
+    for ln in md.splitlines():
+        tag = "header" if ln.startswith("#") else ("warn" if ln.startswith("- `") else "info")
+        emit(ln, tag)
+    emit("", "info")
+    emit("[OK] Use 'Save Log…' in the GUI or '--format markdown / json' in CLI to write this to disk.", "ok")
+    return 0
+
+
+SECRET_PRE_COMMIT_HOOK = r"""#!/bin/sh
+# Installed by SOL Workspace Hygiene — blocks staged risky filenames and common secrets.
+set -e
+
+staged=$(git diff --cached --name-only --diff-filter=ACM)
+[ -z "$staged" ] && exit 0
+
+blocked=0
+for f in $staged; do
+  case "$f" in
+    .env|*/.env|.env.*|*/.env.*|*.env|*.pem|*.key|*.pfx|*.p12|*.kdbx|*.bak|id_rsa|*/id_rsa|id_ed25519|*/id_ed25519)
+      case "$f" in
+        *.example|*.sample|*.template) ;;
+        *)
+          echo "[secret-guard] BLOCKED risky filename: $f"
+          blocked=1
+          ;;
+      esac
+      ;;
+  esac
+done
+
+if git diff --cached -U0 --diff-filter=ACM | grep -Eq '^\+.*(sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{22,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|xox[baprs]-[A-Za-z0-9-]{10,}|BEGIN (RSA |EC |OPENSSH |DSA )?PRIVATE KEY)'; then
+  echo "[secret-guard] BLOCKED: possible secret or private key detected in staged diff."
+  blocked=1
+fi
+
+if [ "$blocked" -ne 0 ]; then
+  echo "[secret-guard] Remove the secret before committing (or bypass once with --no-verify)."
+  exit 1
+fi
+exit 0
+"""
+
+
+def run_install_secret_hook(workspace: Path, emit: EmitFn, stop: threading.Event, apply: bool = False) -> int:
+    mode_lbl = "APPLY" if apply else "DRY-RUN"
+    emit(f"=== Secret-Scan Pre-Commit Hook Installer ({mode_lbl}): {workspace} ===", "header")
+    emit("Skips any repo that already has a pre-commit hook or custom core.hooksPath.", "info")
+    if not apply:
+        emit("Dry-run only: pass --apply (or click Apply Fix… in GUI) to install hooks.", "info")
+
+    eligible = 0
+    skipped = 0
+    installed = 0
+    for folder in _iter_project_dirs(workspace):
+        if stop.is_set():
+            emit("[WARN] Cancelled by user.", "warn")
+            return 130
+        has_git, git_err = _has_git(folder)
+        if not has_git or git_err:
+            continue
+        hp = _git(folder, "config", "--local", "--get", "core.hooksPath")
+        if hp.returncode == 0 and hp.stdout.strip():
+            skipped += 1
+            emit(f"  [SKIP] {folder.name}: uses custom core.hooksPath ({hp.stdout.strip()})", "info")
+            continue
+        hook_path = folder / ".git" / "hooks" / "pre-commit"
+        if hook_path.exists():
+            skipped += 1
+            emit(f"  [SKIP] {folder.name}: pre-commit hook already exists", "info")
+            continue
+        eligible += 1
+        if not apply:
+            emit(f"  [WOULD INSTALL] {folder.name} -> .git/hooks/pre-commit", "warn")
+            continue
+        try:
+            hook_path.parent.mkdir(parents=True, exist_ok=True)
+            hook_path.write_text(SECRET_PRE_COMMIT_HOOK, encoding="utf-8", newline="\n")
+            try:
+                hook_path.chmod(hook_path.stat().st_mode | 0o111)
+            except OSError:
+                swallow.note("workspace_hygiene.run_install_secret_hook")
+            installed += 1
+            emit(f"  [OK] Installed {folder.name}/.git/hooks/pre-commit", "ok")
+        except OSError as exc:
+            emit(f"  [FAIL] {folder.name}: {exc}", "fail")
+
+    emit("", "info")
+    emit("--- Summary ---", "header")
+    emit(f"Eligible repos : {eligible}", "warn" if (eligible and not apply) else "ok")
+    emit(f"Skipped repos  : {skipped}", "info")
+    if apply:
+        emit(f"Installed      : {installed}", "ok")
+    return 0
+
+
+SCRIPTS: tuple[HygieneScript, ...] = (
+    HygieneScript(
+        id="hygiene_score",
+        name="Workspace Hygiene Scorecard",
+        category="Overview",
+        safety="READ-ONLY",
+        summary="0–100 score (A+ to F) with exact deductions across security, Git, and docs.",
+        details=(
+            "Inspired by repo-hygiene-cli: computes one quick 0–100 workspace score across tracked "
+            "risky files, SID mismatches, access-denied .git folders, local-only repos, ahead repos, "
+            "missing .gitignore files, and bloated AI docs."
+        ),
+        fn=run_hygiene_score,
+    ),
+    HygieneScript(
+        id="git_health",
+        name="Workspace Git Health Scan",
+        category="Git",
+        safety="READ-ONLY",
+        summary="multi-git-status style scan: ok, ↑ahead, ↓behind, *dirty, no-remote, SID errors.",
+        details=(
+            "Walks every top-level project folder using `git --no-optional-locks`. Shows compact "
+            "badges (`ok`, `↑N`, `↓N`, `*N`, `no-remote`), branch names, SID/dubious-ownership warnings, "
+            "and access-denied `.git` directories."
+        ),
+        fn=run_git_health,
+    ),
+    HygieneScript(
+        id="pre_push_scan",
+        name="Pre-Push Safety Gate",
+        category="Safety",
+        safety="READ-ONLY",
+        summary="Scans tracked files for .env/keys, secret tokens, and large files (≥10 MB / ≥25 MB).",
+        details=(
+            "Prevents credential leaks before pushing to GitHub. Flags risky filenames (`.env`, "
+            "`.pem`, `.key`, `id_rsa`, `*.bak`), scans small text files for API key / private-key "
+            "patterns, and highlights large tracked files ≥10 MB."
+        ),
+        fn=run_pre_push_scan,
+    ),
+    HygieneScript(
+        id="history_forensics",
+        name="Git History Forensic Audit",
+        category="Safety",
+        safety="READ-ONLY",
+        summary="Scans full commit history for ever-committed .env, keys, or credential files.",
+        details=(
+            "Inspired by Git-Secrets / repo-hygiene-cli: checks every commit's added filenames across "
+            "all branches (`--diff-filter=A`) to catch sensitive files that were committed in the "
+            "past and later deleted."
+        ),
+        fn=run_history_forensics,
+    ),
+    HygieneScript(
+        id="ai_docs_audit",
+        name="AI Instruction File Scorecard",
+        category="Docs",
+        safety="READ-ONLY",
+        summary="Ranks AGENTS.md / CLAUDE.md / GEMINI.md / .cursorrules by size and flags bloat.",
+        details=(
+            "Finds AI instruction files at the workspace root and inside each project folder, sorts "
+            "them largest-first, and flags files over 12 KB or 200 lines."
+        ),
+        fn=run_ai_docs_audit,
+    ),
+    HygieneScript(
+        id="nogit_profiler",
+        name="No-.git Folder Profiler",
+        category="Backup",
+        safety="READ-ONLY",
+        summary="Measures size, file count, top extensions, and README presence for non-Git folders.",
+        details=(
+            "Helps decide what goes to cold archive / Google Drive versus private GitHub. Skips "
+            "heavy generated folders (`node_modules`, `.venv`, `dist`, `build`) and caps walks at "
+            "50k files per folder."
+        ),
+        fn=run_nogit_profiler,
+    ),
+    HygieneScript(
+        id="ahead_summary",
+        name="Ahead / Behind & Branch Audit",
+        category="Git",
+        safety="READ-ONLY",
+        summary="Lists repos with unpushed commits, missing remotes, or untracked branches.",
+        details=(
+            "Shows the last 3 unpushed commit subjects for any `[ahead]` repo, flags `[behind]` "
+            "repos, and highlights local-only or upstream-less branches."
+        ),
+        fn=run_ahead_summary,
+    ),
+    HygieneScript(
+        id="gitignore_audit",
+        name=".gitignore & Leftover Cleanup",
+        category="Safety",
+        safety="READ-ONLY",
+        summary="Finds uncommitted .gitignore edits, missing .gitignore files, and leftover scripts.",
+        details=(
+            "Catches top-level temporary files (`push_*.ps1`, `*.bak`, `*.tmp`), repos with "
+            "uncommitted `.gitignore` edits, and Git repos missing a `.gitignore`."
+        ),
+        fn=run_gitignore_audit,
+    ),
+    HygieneScript(
+        id="sid_check",
+        name="safe.directory & SID Fix",
+        category="Fix",
+        safety="CONFIRM",
+        summary="Previews or applies reversible global safe.directory entries for SID mismatches.",
+        details=(
+            "Lists global `safe.directory` entries and detects dubious-ownership repos. Dry-run "
+            "previews the exact commands; clicking Confirm/Apply adds only those specific folders "
+            "to global Git `safe.directory`."
+        ),
+        fn=run_sid_check,
+    ),
+    HygieneScript(
+        id="gitignore_repair",
+        name="Stack-Aware .gitignore Repair",
+        category="Fix",
+        safety="CONFIRM",
+        summary="Detects Python/Node/Rust/Go/.NET and appends missing recommended ignore rules.",
+        details=(
+            "Inspired by repo-hygiene-cli: dry-run previews missing recommended ignore rules per "
+            "repo without touching anything. Clicking Confirm/Apply appends only missing rules "
+            "(never deletes or overwrites your existing `.gitignore`)."
+        ),
+        fn=run_gitignore_repair,
+    ),
+    HygieneScript(
+        id="install_secret_hook",
+        name="Install Secret-Scan Hook",
+        category="Fix",
+        safety="CONFIRM",
+        summary="Adds a lightweight pre-commit secret guard to repos without an existing hook.",
+        details=(
+            "Inspired by env-guard: writes a portable POSIX `.git/hooks/pre-commit` script that blocks "
+            "staged `.env`/key files and common secret tokens before they ever enter Git history. "
+            "Strictly skips repos with an existing `pre-commit` hook or custom `core.hooksPath`."
+        ),
+        fn=run_install_secret_hook,
+    ),
+    HygieneScript(
+        id="backup_status",
+        name="Windows Backup Signals Check",
+        category="Backup",
+        safety="READ-ONLY",
+        summary="Non-elevated check of OneDrive, File History, and scheduled backup tasks.",
+        details=(
+            "Checks whether OneDrive is running, whether File History exists in `%LOCALAPPDATA%`, "
+            "and whether Task Scheduler shows backup/sync/git jobs. Admin-only checks (VSS shadows) "
+            "are noted separately."
+        ),
+        fn=run_backup_status,
+    ),
+    HygieneScript(
+        id="export_report",
+        name="Full Markdown Report",
+        category="Overview",
+        safety="READ-ONLY",
+        summary="Generates a complete Markdown hygiene report ready to save or share.",
+        details=(
+            "Runs the full scorecard audit and prints a clean Markdown summary directly to the live "
+            "feed (save it with Save Log… or export via CLI `--format json` / `--format markdown`)."
+        ),
+        fn=run_export_report,
+    ),
+    HygieneScript(
+        id="run_all_audits",
+        name="Run All Audits (Suite)",
+        category="Overview",
+        safety="READ-ONLY",
+        summary="Chains all core read-only audits into one combined live-feed report.",
+        details=(
+            "Runs Hygiene Scorecard, Git Health, Pre-Push Safety Gate, Git History Forensics, "
+            "AI Docs Audit, .gitignore Audit, and Windows Backup Check sequentially, skipping "
+            "any CONFIRM fix scripts. Respects Stop immediately between steps."
+        ),
+        fn=lambda ws, emit, stop, apply=False: run_all_audits(ws, emit, stop, apply),
+    ),
+    HygieneScript(
+        id="safe_push_cmds",
+        name="Safe Push Command Generator",
+        category="Git",
+        safety="READ-ONLY",
+        summary="Checks [ahead] repos for clean state & risky files, prints copy-paste push commands.",
+        details=(
+            "Never pushes blindly. Finds repos ahead of their remote, verifies each one has no "
+            "dirty files and no risky tracked filenames, then outputs exact PowerShell "
+            "`git -C \"...\" push` commands ready to review and copy."
+        ),
+        fn=lambda ws, emit, stop, apply=False: run_safe_push_cmds(ws, emit, stop, apply),
+    ),
+    HygieneScript(
+        id="cleanup_leftovers",
+        name="Clean Up Leftover Temp Scripts",
+        category="Fix",
+        safety="CONFIRM",
+        summary="Previews or removes top-level push_*.ps1, *.bak, and *.tmp files in workspace root.",
+        details=(
+            "Finds temporary helper scripts and backup remnants directly inside the workspace root "
+            "folder (never touches subdirectories or anything inside Git repos). Dry-run lists every "
+            "file and size; Apply deletes only those listed top-level files."
+        ),
+        fn=lambda ws, emit, stop, apply=False: run_cleanup_leftovers(ws, emit, stop, apply),
+    ),
+    HygieneScript(
+        id="install_schedule",
+        name="Schedule Daily Read-Only Scan",
+        category="Backup",
+        safety="CONFIRM",
+        summary="Previews or registers a daily 9:00 AM Windows Task saving data/hygiene-latest.{json,md}.",
+        details=(
+            "Runs a silent, read-only scan every morning at 9:00 AM via Windows Task Scheduler "
+            "(never pushes, never modifies repos). Next time you open Hygiene, the latest score and "
+            "action list appear automatically so you can review and click Git Actions… → Safe Push."
+        ),
+        fn=lambda ws, emit, stop, apply=False: run_install_schedule(ws, emit, stop, apply),
+    ),
+)
+
+LATEST_REPORT_JSON = "hygiene-latest.json"
+LATEST_REPORT_MD = "hygiene-latest.md"
+SCHEDULE_TASK_NAME = "SOL-Workspace-Hygiene"
+
+
+def save_hygiene_snapshot(workspace: Path, data_dir: Path | None = None) -> tuple[Path, Path, dict]:
+    target_dir = data_dir or paths.DATA_DIR
+    target_dir.mkdir(parents=True, exist_ok=True)
+    data = _compute_hygiene_data(workspace)
+    json_path = target_dir / LATEST_REPORT_JSON
+    md_path = target_dir / LATEST_REPORT_MD
+    json_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    md_path.write_text(format_markdown_report(data), encoding="utf-8")
+    return json_path, md_path, data
+
+
+def load_latest_snapshot(data_dir: Path | None = None) -> dict | None:
+    target = (data_dir or paths.DATA_DIR) / LATEST_REPORT_JSON
+    if not target.is_file():
+        return None
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else None
+    except (OSError, json.JSONDecodeError):
+        swallow.note("workspace_hygiene.load_latest_snapshot")
+        return None
+
+
+def run_install_schedule(workspace: Path, emit: EmitFn, stop: threading.Event, apply: bool = False) -> int:
+    _ = stop
+    mode_lbl = "APPLY" if apply else "DRY-RUN"
+    emit(f"=== Schedule Daily Read-Only Scan ({mode_lbl}) ===", "header")
+    if os.name != "nt":
+        emit("[WARN] Windows Task Scheduler is only available on Windows.", "warn")
+        return 0
+    repo_root = Path(__file__).resolve().parents[1]
+    pyw = repo_root / ".venv" / "Scripts" / "pythonw.exe"
+    exe = str(pyw) if pyw.is_file() else sys.executable
+    arg_str = f'-m sol_control_hud.workspace_hygiene --save-report --workspace "{workspace}"'
+    ps_exe = exe.replace("'", "''")
+    ps_arg = arg_str.replace("'", "''")
+    ps_cwd = str(repo_root).replace("'", "''")
+    ps_script = (
+        f"$a = New-ScheduledTaskAction -Execute '{ps_exe}' -Argument '{ps_arg}' -WorkingDirectory '{ps_cwd}'; "
+        f"$t = New-ScheduledTaskTrigger -Daily -At 09:00; "
+        f"Register-ScheduledTask -TaskName '{SCHEDULE_TASK_NAME}' -Action $a -Trigger $t -Force | Out-Null"
+    )
+    emit(f"Task name  : {SCHEDULE_TASK_NAME}", "info")
+    emit(f"Schedule   : Daily at 09:00 (read-only, silent pythonw)", "info")
+    emit(f"WorkingDir : {repo_root}", "info")
+    emit(f"Command    : \"{exe}\" {arg_str}", "info")
+    emit(f"Remove     : schtasks /Delete /TN {SCHEDULE_TASK_NAME} /F", "info")
+    if not apply:
+        emit("", "info")
+        emit("Dry-run only: pass --apply (or click Apply Fix… in GUI) to register the daily task.", "warn")
+        return 0
+    res = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", ps_script],
+        capture_output=True, text=True, timeout=20.0, creationflags=_NO_WINDOW,
+    )
+    if res.returncode == 0:
+        emit(f"[OK] Registered Windows scheduled task '{SCHEDULE_TASK_NAME}'.", "ok")
+        return 0
+    emit(f"[FAIL] Register-ScheduledTask failed: {(res.stderr or res.stdout).strip()}", "fail")
+    return 1
+
+
+def run_safe_push_cmds(workspace: Path, emit: EmitFn, stop: threading.Event, apply: bool = False) -> int:
+    _ = apply
+    emit(f"=== Safe Push Command Generator: {workspace} ===", "header")
+    emit("Read-only: prints exact PowerShell commands only for clean, verified [ahead] repos.", "info")
+    dirs = _iter_project_dirs(workspace)
+    if not dirs:
+        emit(f"[FAIL] Workspace folder not found or empty: {workspace}", "fail")
+        return 1
+
+    ready_cmds: list[str] = []
+    held: list[tuple[str, str]] = []
+    for folder in dirs:
+        if stop.is_set():
+            emit("[WARN] Cancelled by user.", "warn")
+            return 130
+        has_git, _ = _has_git(folder)
+        if not has_git:
+            continue
+        info = _repo_status_snapshot(folder)
+        if info["error"] or not info["has_remote"] or info["ahead"] <= 0:
+            continue
+        reasons: list[str] = []
+        if info["dirty"]:
+            reasons.append(f"{info['dirty']} dirty file(s)")
+        if info["behind"]:
+            reasons.append(f"behind {info['behind']}")
+        ls = _git(folder, "ls-files")
+        if ls.returncode == 0:
+            risky = [rel for rel in ls.stdout.splitlines() if any(p.search(rel.replace("\\", "/")) for p in SUSPICIOUS_NAME_PATTERNS)]
+            if risky:
+                reasons.append(f"{len(risky)} risky tracked file(s)")
+        if reasons:
+            held.append((folder.name, ", ".join(reasons)))
+            emit(f"[WARN] HOLD {folder.name} (↑{info['ahead']}): {', '.join(reasons)}", "warn")
+        else:
+            cmd = f"git -C '{folder}' push"
+            ready_cmds.append(cmd)
+            emit(f"[OK] READY {folder.name} (↑{info['ahead']}): {cmd}", "ok")
+
+    emit("", "info")
+    if ready_cmds:
+        emit("--- Ready to Copy into PowerShell ---", "header")
+        for c in ready_cmds:
+            emit(c, "ok")
+    else:
+        emit("[INFO] No clean [ahead] repos waiting to push.", "info")
+    if held:
+        emit(f"--- Held back for manual review ({len(held)}) ---", "header")
+        for name, why in held:
+            emit(f"  - {name}: {why}", "warn")
+    return 0
+
+
+def run_cleanup_leftovers(workspace: Path, emit: EmitFn, stop: threading.Event, apply: bool = False) -> int:
+    mode_lbl = "APPLY" if apply else "DRY-RUN"
+    emit(f"=== Clean Up Leftover Temp Scripts ({mode_lbl}): {workspace} ===", "header")
+    emit("Scope: top-level files matching push_*.ps1, *.bak, or *.tmp only (never touches repos).", "info")
+    if not workspace.is_dir():
+        emit(f"[FAIL] Workspace folder not found: {workspace}", "fail")
+        return 1
+
+    leftover_rx = re.compile(r"^(push_.*\.ps1|.*\.bak|.*\.tmp)$", re.IGNORECASE)
+    found: list[Path] = [
+        entry for entry in sorted(workspace.iterdir(), key=lambda p: p.name.lower())
+        if entry.is_file() and leftover_rx.match(entry.name)
+    ]
+    if not found:
+        emit("[OK] No leftover temp scripts or .bak/.tmp files at workspace root.", "ok")
+        return 0
+
+    removed = 0
+    for f in found:
+        if stop.is_set():
+            emit("[WARN] Cancelled by user.", "warn")
+            return 130
+        try:
+            size = _fmt_bytes(f.stat().st_size)
+        except OSError:
+            size = "?"
+        if not apply:
+            emit(f"  [WOULD DELETE] {f.name} ({size})", "warn")
+            continue
+        try:
+            f.unlink()
+            removed += 1
+            emit(f"  [OK] Deleted {f.name} ({size})", "ok")
+        except OSError as exc:
+            emit(f"  [FAIL] Could not delete {f.name}: {exc}", "fail")
+
+    emit("", "info")
+    emit("--- Summary ---", "header")
+    emit(f"Leftover files found : {len(found)}", "warn" if not apply else "info")
+    if apply:
+        emit(f"Deleted              : {removed}", "ok")
+    else:
+        emit("Dry-run only: pass --apply (or click Apply Fix… in GUI) to remove.", "info")
+    return 0
+
+
+def run_all_audits(workspace: Path, emit: EmitFn, stop: threading.Event, apply: bool = False) -> int:
+    _ = apply
+    emit(f"=== Full Read-Only Audit Suite ({len(ALL_AUDIT_IDS)} checks): {workspace} ===", "header")
+    results: list[tuple[str, int]] = []
+    for sid in ALL_AUDIT_IDS:
+        if stop.is_set():
+            emit("[WARN] Audit suite cancelled by user.", "warn")
+            return 130
+        s = SCRIPT_MAP[sid]
+        emit("", "info")
+        rc = s.fn(workspace, emit, stop, False)
+        results.append((s.name, rc))
+        if rc == 130:
+            return 130
+    emit("", "info")
+    emit("=== Audit Suite Summary ===", "header")
+    worst = 0
+    for name, rc in results:
+        worst = max(worst, rc)
+        emit(f"  [{'OK  ' if rc == 0 else 'WARN'}] {name} (exit {rc})", "ok" if rc == 0 else "warn")
+    return worst
+
+SCRIPT_MAP: dict[str, HygieneScript] = {s.id: s for s in SCRIPTS}
+
+
+def list_git_repos(workspace: Path) -> list[str]:
+    """Return sorted names of top-level folders containing a .git directory."""
+    repos: list[str] = []
+    for folder in _iter_project_dirs(workspace):
+        has_git, err = _has_git(folder)
+        if has_git and not err:
+            repos.append(folder.name)
+    return repos
+
+
+def get_repo_git_details(repo: Path) -> dict:
+    """Inspect a single repo's branch, sync state, local branches, and changed files."""
+    out: dict = {
+        "branch": "",
+        "ahead": 0,
+        "behind": 0,
+        "branches": [],
+        "files": [],
+        "error": "",
+    }
+    if not repo.is_dir():
+        out["error"] = f"Not a directory: {repo}"
+        return out
+    st = _git(repo, "status", "--short", "--branch")
+    if st.returncode != 0:
+        out["error"] = (st.stderr or st.stdout or "git status failed").strip().splitlines()[0]
+        return out
+    lines = st.stdout.splitlines()
+    if lines and lines[0].startswith("## "):
+        br_info, ahead, behind = _parse_branch_line(lines[0])
+        out["ahead"] = ahead
+        out["behind"] = behind
+        out["branch"] = br_info.split("...", 1)[0].split(" ", 1)[0].strip()
+        file_lines = lines[1:]
+    else:
+        file_lines = lines
+    for ln in file_lines:
+        if len(ln) >= 4:
+            code = ln[:2].strip() or "?"
+            rel = ln[3:].strip()
+            if " -> " in rel:
+                rel = rel.split(" -> ", 1)[1].strip()
+            out["files"].append((code, rel))
+    br = _git(repo, "for-each-ref", "--format=%(refname:short)", "refs/heads")
+    if br.returncode == 0:
+        out["branches"] = [b.strip() for b in br.stdout.splitlines() if b.strip()]
+    return out
+
+
+def git_create_or_switch_branch(repo: Path, branch: str, create: bool = True) -> tuple[bool, str]:
+    name = branch.strip()
+    if not name:
+        return False, "Branch name cannot be empty."
+    chk = _git(repo, "check-ref-format", "--branch", name)
+    if chk.returncode != 0:
+        return False, f"Invalid branch name: {name}"
+    cmd = ("checkout", "-b", name) if create else ("checkout", name)
+    res = _git(repo, *cmd)
+    if res.returncode != 0:
+        return False, (res.stderr or res.stdout or "git checkout failed").strip()
+    return True, f"{'Created and switched' if create else 'Switched'} to branch '{name}'."
+
+
+def _compact_git_output(text: str, max_lines: int = 14) -> str:
+    """Strip harmless CRLF warning spam and cap length so error dialogs stay readable."""
+    cleaned: list[str] = []
+    skipped_crlf = 0
+    for ln in text.splitlines():
+        if "CRLF will be replaced by LF" in ln or "LF will be replaced by CRLF" in ln:
+            skipped_crlf += 1
+            continue
+        if ln.strip():
+            cleaned.append(ln)
+    if len(cleaned) > max_lines:
+        extra = len(cleaned) - max_lines
+        cleaned = cleaned[-max_lines:]
+        cleaned.insert(0, f"… ({extra} earlier lines omitted; see Live Output Feed)")
+    if skipped_crlf:
+        cleaned.append(f"(hid {skipped_crlf} harmless CRLF/LF warning line(s))")
+    return "\n".join(cleaned).strip()
+
+
+def git_commit_selected(repo: Path, paths_to_commit: list[str], message: str) -> tuple[bool, str]:
+    clean_paths = [p.strip() for p in paths_to_commit if p.strip()]
+    msg = message.strip()
+    if not clean_paths:
+        return False, "No files selected to commit."
+    if not msg:
+        return False, "Commit message cannot be empty."
+    add_res = _git(repo, "add", "--", *clean_paths)
+    if add_res.returncode != 0:
+        return False, _compact_git_output(add_res.stderr or add_res.stdout or "git add failed")
+    cm_res = _git(repo, "commit", "-m", msg, "--", *clean_paths)
+    if cm_res.returncode != 0:
+        # Unstage only the paths we just staged so a failed pre-commit hook doesn't pollute the index
+        _git(repo, "reset", "-q", "--", *clean_paths)
+        raw = "\n".join(part for part in (cm_res.stdout, cm_res.stderr) if part and part.strip())
+        return False, _compact_git_output(raw or "git commit failed")
+    summary = (cm_res.stdout or "Committed successfully.").strip().splitlines()[0]
+    return True, summary
+
+
+def git_safe_push(repo: Path) -> tuple[bool, str]:
+    """Run risky-filename & secret checks on tracked files before pushing (never --force)."""
+    ls = _git(repo, "ls-files")
+    if ls.returncode != 0:
+        return False, (ls.stderr or "git ls-files failed").strip()
+    for rel in ls.stdout.splitlines():
+        rp = rel.replace("\\", "/")
+        if any(p.search(rp) for p in SUSPICIOUS_NAME_PATTERNS):
+            return False, f"Push blocked: risky tracked filename '{rp}'"
+        fp = repo / rel
+        try:
+            if fp.is_file() and fp.stat().st_size <= 1024 * 1024 and fp.suffix.lower() not in BINARY_SUFFIXES:
+                text = fp.read_text(encoding="utf-8", errors="ignore")
+                for label, rx in SECRET_CONTENT_PATTERNS:
+                    if rx.search(text):
+                        return False, f"Push blocked: possible {label} in '{rp}'"
+        except OSError:
+            continue
+
+    st = _git(repo, "status", "--short", "--branch")
+    lines = st.stdout.splitlines() if st.returncode == 0 else []
+    has_upstream = bool(lines and lines[0].startswith("## ") and "..." in lines[0])
+    if has_upstream:
+        res = _git(repo, "push", timeout=60.0)
+    else:
+        br = _git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+        branch = br.stdout.strip() if br.returncode == 0 else ""
+        if not branch or branch == "HEAD":
+            return False, "Cannot push from detached HEAD."
+        rem = _git(repo, "remote")
+        remotes = [r.strip() for r in rem.stdout.splitlines() if r.strip()] if rem.returncode == 0 else []
+        if "origin" in remotes:
+            res = _git(repo, "push", "-u", "origin", branch, timeout=60.0)
+        elif remotes:
+            res = _git(repo, "push", "-u", remotes[0], branch, timeout=60.0)
+        else:
+            return False, "No Git remote configured for this repository."
+    if res.returncode != 0:
+        return False, (res.stderr or res.stdout or "git push failed").strip()
+    return True, (res.stderr or res.stdout or "Pushed cleanly.").strip().splitlines()[-1]
+
+
+def git_merge_branch(repo: Path, source_branch: str, no_ff: bool = False) -> tuple[bool, str]:
+    src = source_branch.strip()
+    if not src:
+        return False, "Source branch cannot be empty."
+    cur = _git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+    cur_name = cur.stdout.strip() if cur.returncode == 0 else ""
+    if src == cur_name:
+        return False, f"Cannot merge branch '{src}' into itself."
+    args = ["merge"]
+    if no_ff:
+        args.append("--no-ff")
+    args.extend(["--", src])
+    res = _git(repo, *args)
+    if res.returncode != 0:
+        out = (res.stdout + "\n" + res.stderr).strip()
+        if "conflict" in out.lower():
+            return False, f"Merge conflict merging '{src}' into '{cur_name}'. Resolve in VS Code/GitHub Desktop or run `git merge --abort`."
+        return False, out or "git merge failed"
+    return True, (res.stdout or f"Merged '{src}' into '{cur_name}'.").strip().splitlines()[0]
+
+
+def _cli_emit(text: str, tag: str = "info") -> None:
+    _ = tag
+    print(text, flush=True)
+
+
+def run_cli_interactive(workspace: Path) -> int:
+    while True:
+        print(f"\n=== Workspace Hygiene Menu ({workspace}) ===")
+        for idx, s in enumerate(SCRIPTS, 1):
+            badge = "CONFIRM  " if s.safety == "CONFIRM" else "READ-ONLY"
+            print(f"  {idx:>2}. [{badge}] [{s.category:<8}] {s.name} — {s.summary}")
+        print("   q. Quit")
+        choice = input("\nSelect script number (or q): ").strip().lower()
+        if choice in ("q", "quit", "exit", ""):
+            return 0
+        if not choice.isdigit() or not (1 <= int(choice) <= len(SCRIPTS)):
+            print("Invalid choice.")
+            continue
+        script = SCRIPTS[int(choice) - 1]
+        print(f"\n> {script.name}: {script.details}\n")
+        do_apply = False
+        if script.safety == "CONFIRM":
+            ans = input("Apply changes? [y = apply / Enter = dry-run preview]: ").strip().lower()
+            do_apply = ans in ("y", "yes")
+        start = time.monotonic()
+        rc = script.fn(workspace, _cli_emit, threading.Event(), do_apply)
+        print(f"\n[Done in {time.monotonic() - start:.1f}s — exit code {rc}]")
+
+
+def launch_gui(workspace: Path) -> int:
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, scrolledtext, ttk
+
+    BG = "#0e131a"
+    CARD = "#161e29"
+    PANEL = "#111822"
+    BORDER = "#243041"
+    FG = "#e6edf3"
+    DIM = "#8b9bb0"
+    CYAN = "#38bdf8"
+    GREEN = "#34d399"
+    AMBER = "#fbbf24"
+    RED = "#f87171"
+
+    root = tk.Tk()
+    root.title("SOL Workspace Hygiene — Python Runner")
+    root.geometry("1120x740")
+    root.minsize(860, 560)
+    root.configure(bg=BG)
+
+    msg_queue: queue.Queue[tuple[str, str]] = queue.Queue()
+    stop_event = threading.Event()
+    worker_ref: dict[str, threading.Thread | None] = {"thread": None}
+    run_started: dict[str, float] = {"at": 0.0}
+    selected_id = tk.StringVar(value=SCRIPTS[0].id)
+    ws_var = tk.StringVar(value=str(workspace))
+    filter_var = tk.StringVar(value="")
+    status_var = tk.StringVar(value="Ready — choose a script and click Run.")
+
+    # Top bar
+    top = tk.Frame(root, bg=PANEL, highlightthickness=1, highlightbackground=BORDER)
+    top.pack(fill="x", padx=12, pady=(12, 8))
+
+    tk.Label(top, text="SOL WORKSPACE HYGIENE", bg=PANEL, fg=CYAN, font=("Segoe UI", 12, "bold")).pack(side="left", padx=(12, 16), pady=10)
+    tk.Label(top, text="Workspace:", bg=PANEL, fg=DIM, font=("Segoe UI", 9)).pack(side="left")
+    tk.Entry(top, textvariable=ws_var, bg=BG, fg=FG, insertbackground=FG, relief="flat", font=("Consolas", 10), width=36).pack(side="left", padx=8, ipady=4)
+
+    def browse_ws() -> None:
+        chosen = filedialog.askdirectory(initialdir=ws_var.get() or str(DEFAULT_WORKSPACE))
+        if chosen:
+            ws_var.set(chosen)
+
+    tk.Button(top, text="Browse…", command=browse_ws, bg=CARD, fg=FG, activebackground=BORDER, activeforeground=FG, relief="flat", padx=10, pady=4).pack(side="left", padx=(0, 12))
+
+    def _run_all_clicked() -> None:
+        select_script("run_all_audits")
+        start_run(False)
+
+    def _open_allowlist() -> None:
+        target, created = init_allowlist_file()
+        status_var.set(f"{'Created' if created else 'Opened'} allowlist: {target}")
+        try:
+            if hasattr(os, "startfile"):
+                os.startfile(str(target))  # type: ignore[attr-defined]
+        except OSError as exc:
+            status_var.set(f"Allowlist ready at {target} (could not open: {exc})")
+
+    def _open_git_actions() -> None:
+        ws_path = Path(ws_var.get().strip() or str(DEFAULT_WORKSPACE))
+        repos = list_git_repos(ws_path)
+        if not repos:
+            messagebox.showinfo("Git Actions", f"No Git repositories found in:\n{ws_path}")
+            return
+
+        win = tk.Toplevel(root)
+        win.title("SOL Git Actions — Single Repo Workbench")
+        win.geometry("760x620")
+        win.minsize(640, 500)
+        win.configure(bg=BG)
+        win.transient(root)
+
+        repo_var = tk.StringVar(value=repos[0])
+        branch_var = tk.StringVar(value="")
+        new_branch_var = tk.StringVar(value="")
+        merge_branch_var = tk.StringVar(value="")
+        no_ff_var = tk.BooleanVar(value=False)
+        msg_var = tk.StringVar(value="")
+        info_var = tk.StringVar(value="Loading…")
+        file_vars: list[tuple[tk.BooleanVar, str]] = []
+
+        def _log(text: str, tag: str = "info") -> None:
+            msg_queue.put((tag, f"[git-actions] {text}"))
+
+        def _cur_repo() -> Path:
+            return ws_path / repo_var.get()
+
+        hdr = tk.Frame(win, bg=PANEL, highlightthickness=1, highlightbackground=BORDER)
+        hdr.pack(fill="x", padx=12, pady=(12, 8))
+        tk.Label(hdr, text="Repository:", bg=PANEL, fg=DIM, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(12, 6), pady=10)
+        repo_cb = ttk.Combobox(hdr, textvariable=repo_var, values=repos, state="readonly", width=34)
+        repo_cb.pack(side="left", padx=(0, 8), pady=8)
+
+        # Status line
+        tk.Label(win, textvariable=info_var, bg=BG, fg=CYAN, font=("Consolas", 9), anchor="w").pack(fill="x", padx=14, pady=(0, 6))
+
+        # Branch row
+        br_card = tk.Frame(win, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
+        br_card.pack(fill="x", padx=12, pady=(0, 8))
+        tk.Label(br_card, text="BRANCHES & MERGE", bg=CARD, fg=DIM, font=("Segoe UI", 8, "bold")).pack(anchor="w", padx=10, pady=(8, 4))
+
+        br_row1 = tk.Frame(br_card, bg=CARD)
+        br_row1.pack(fill="x", padx=10, pady=(0, 6))
+        tk.Label(br_row1, text="Switch:", bg=CARD, fg=FG, font=("Segoe UI", 9)).pack(side="left")
+        branch_cb = ttk.Combobox(br_row1, textvariable=branch_var, state="readonly", width=24)
+        branch_cb.pack(side="left", padx=6)
+
+        def do_switch() -> None:
+            target = branch_var.get().strip()
+            if not target:
+                return
+            ok, out = git_create_or_switch_branch(_cur_repo(), target, create=False)
+            _log(out, "ok" if ok else "fail")
+            status_var.set(out)
+            if not ok:
+                messagebox.showerror("Switch Branch Failed", out, parent=win)
+            refresh_repo()
+
+        tk.Button(br_row1, text="Checkout", command=do_switch, bg=PANEL, fg=FG, relief="flat", padx=10, pady=3).pack(side="left", padx=(0, 14))
+        tk.Label(br_row1, text="New:", bg=CARD, fg=FG, font=("Segoe UI", 9)).pack(side="left")
+        tk.Entry(br_row1, textvariable=new_branch_var, bg=BG, fg=FG, insertbackground=FG, relief="flat", font=("Consolas", 9), width=20).pack(side="left", padx=6, ipady=3)
+
+        def do_new_branch() -> None:
+            name = new_branch_var.get().strip()
+            if not name:
+                messagebox.showwarning("New Branch", "Enter a new branch name first.", parent=win)
+                return
+            if not messagebox.askyesno("Confirm New Branch", f"Create and switch to branch '{name}' in {repo_var.get()}?", parent=win):
+                return
+            ok, out = git_create_or_switch_branch(_cur_repo(), name, create=True)
+            _log(out, "ok" if ok else "fail")
+            status_var.set(out)
+            if ok:
+                new_branch_var.set("")
+            else:
+                messagebox.showerror("New Branch Failed", out, parent=win)
+            refresh_repo()
+
+        tk.Button(br_row1, text="+ Create", command=do_new_branch, bg="#0284c7", fg="white", relief="flat", padx=10, pady=3).pack(side="left")
+
+        br_row2 = tk.Frame(br_card, bg=CARD)
+        br_row2.pack(fill="x", padx=10, pady=(0, 10))
+        tk.Label(br_row2, text="Merge into current:", bg=CARD, fg=FG, font=("Segoe UI", 9)).pack(side="left")
+        merge_cb = ttk.Combobox(br_row2, textvariable=merge_branch_var, state="readonly", width=24)
+        merge_cb.pack(side="left", padx=6)
+        tk.Checkbutton(br_row2, text="--no-ff", variable=no_ff_var, bg=CARD, fg=DIM, selectcolor=BG, activebackground=CARD, activeforeground=FG).pack(side="left", padx=(0, 8))
+
+        def do_merge() -> None:
+            src = merge_branch_var.get().strip()
+            if not src:
+                messagebox.showwarning("Merge Branch", "Select a source branch to merge.", parent=win)
+                return
+            if not messagebox.askyesno("Confirm Merge", f"Merge '{src}' into the current branch of {repo_var.get()}?", parent=win):
+                return
+            ok, out = git_merge_branch(_cur_repo(), src, no_ff=no_ff_var.get())
+            _log(out, "ok" if ok else "fail")
+            status_var.set(out)
+            if not ok:
+                messagebox.showwarning("Merge Stopped", out, parent=win)
+            refresh_repo()
+
+        tk.Button(br_row2, text="Merge…", command=do_merge, bg="#92400e", fg="#fef3c7", relief="flat", padx=10, pady=3).pack(side="left")
+
+        # Commit selected files card
+        cm_card = tk.Frame(win, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
+        cm_card.pack(fill="both", expand=True, padx=12, pady=(0, 8))
+        cm_hdr = tk.Frame(cm_card, bg=CARD)
+        cm_hdr.pack(fill="x", padx=10, pady=(8, 4))
+        tk.Label(cm_hdr, text="COMMIT SELECTED FILES (never git add -A)", bg=CARD, fg=DIM, font=("Segoe UI", 8, "bold")).pack(side="left")
+
+        def toggle_all(val: bool) -> None:
+            for v, _ in file_vars:
+                v.set(val)
+
+        tk.Button(cm_hdr, text="None", command=lambda: toggle_all(False), bg=PANEL, fg=DIM, relief="flat", font=("Segoe UI", 8), padx=6).pack(side="right", padx=(4, 0))
+        tk.Button(cm_hdr, text="All", command=lambda: toggle_all(True), bg=PANEL, fg=FG, relief="flat", font=("Segoe UI", 8), padx=6).pack(side="right")
+
+        f_canvas = tk.Canvas(cm_card, bg=BG, highlightthickness=0, height=180)
+        f_scroll = ttk.Scrollbar(cm_card, orient="vertical", command=f_canvas.yview)
+        f_inner = tk.Frame(f_canvas, bg=BG)
+        f_inner.bind("<Configure>", lambda _e: f_canvas.configure(scrollregion=f_canvas.bbox("all")))
+        f_canvas.create_window((0, 0), window=f_inner, anchor="nw")
+        f_canvas.configure(yscrollcommand=f_scroll.set)
+        f_canvas.pack(side="top", fill="both", expand=True, padx=10, pady=(0, 8))
+        f_scroll.place(in_=f_canvas, relx=1.0, rely=0.0, relheight=1.0, anchor="ne")
+
+        msg_row = tk.Frame(cm_card, bg=CARD)
+        msg_row.pack(fill="x", padx=10, pady=(0, 10))
+        tk.Label(msg_row, text="Message:", bg=CARD, fg=FG, font=("Segoe UI", 9)).pack(side="left")
+        tk.Entry(msg_row, textvariable=msg_var, bg=BG, fg=FG, insertbackground=FG, relief="flat", font=("Segoe UI", 9)).pack(side="left", fill="x", expand=True, padx=8, ipady=4)
+
+        def do_commit() -> None:
+            chosen = [p for v, p in file_vars if v.get()]
+            msg = msg_var.get().strip()
+            if not chosen:
+                messagebox.showwarning("Commit", "Check at least one file to commit.", parent=win)
+                return
+            if not msg:
+                messagebox.showwarning("Commit", "Enter a commit message.", parent=win)
+                return
+            preview = "\n".join(chosen[:10]) + ("\n…" if len(chosen) > 10 else "")
+            if not messagebox.askyesno("Confirm Commit", f"Commit {len(chosen)} file(s) in {repo_var.get()}?\n\n{preview}\n\nMessage: {msg}", parent=win):
+                return
+            ok, out = git_commit_selected(_cur_repo(), chosen, msg)
+            _log(out, "ok" if ok else "fail")
+            status_var.set(out)
+            if ok:
+                msg_var.set("")
+            else:
+                messagebox.showerror("Commit Failed", out, parent=win)
+            refresh_repo()
+
+        def do_push() -> None:
+            if not messagebox.askyesno("Confirm Safe Push", f"Run pre-push secret/filename check and push current branch of {repo_var.get()}? (never --force)", parent=win):
+                return
+            ok, out = git_safe_push(_cur_repo())
+            _log(out, "ok" if ok else "fail")
+            status_var.set(out)
+            if not ok:
+                messagebox.showwarning("Push Blocked / Failed", out, parent=win)
+            refresh_repo()
+
+        tk.Button(msg_row, text="Commit Selected", command=do_commit, bg="#0284c7", fg="white", relief="flat", font=("Segoe UI", 9, "bold"), padx=12, pady=4).pack(side="left", padx=(0, 6))
+        tk.Button(msg_row, text="⬆ Safe Push", command=do_push, bg="#0f766e", fg="white", relief="flat", font=("Segoe UI", 9, "bold"), padx=12, pady=4).pack(side="left")
+
+        def refresh_repo(*_args: object) -> None:
+            details = get_repo_git_details(_cur_repo())
+            for w in f_inner.winfo_children():
+                w.destroy()
+            file_vars.clear()
+            if details["error"]:
+                info_var.set(f"Error: {details['error']}")
+                return
+            br = details["branch"]
+            branches = details["branches"]
+            branch_cb["values"] = branches
+            merge_cb["values"] = [b for b in branches if b != br]
+            if br in branches:
+                branch_var.set(br)
+            if merge_branch_var.get() == br:
+                merge_branch_var.set("")
+            sync = f"↑{details['ahead']} ↓{details['behind']}"
+            info_var.set(f"Branch: {br}   |   {sync}   |   {len(details['files'])} changed file(s)")
+            if not details["files"]:
+                tk.Label(f_inner, text="Working tree clean.", bg=BG, fg=GREEN, font=("Consolas", 9)).pack(anchor="w", padx=8, pady=8)
+                return
+            for code, rel in details["files"]:
+                var = tk.BooleanVar(value=False)
+                file_vars.append((var, rel))
+                tk.Checkbutton(
+                    f_inner, text=f"[{code}] {rel}", variable=var,
+                    bg=BG, fg=FG, selectcolor=CARD, activebackground=BG, activeforeground=CYAN,
+                    font=("Consolas", 9), anchor="w",
+                ).pack(fill="x", padx=6, pady=1)
+
+        tk.Button(hdr, text="⟳ Refresh", command=refresh_repo, bg=CARD, fg=FG, relief="flat", padx=10, pady=4).pack(side="left")
+        repo_cb.bind("<<ComboboxSelected>>", refresh_repo)
+        refresh_repo()
+
+    tk.Button(top, text="▶ Run All Audits", command=_run_all_clicked, bg="#0f766e", fg="white", activebackground="#115e59", activeforeground="white", relief="flat", font=("Segoe UI", 8, "bold"), padx=10, pady=4, cursor="hand2").pack(side="right", padx=(0, 10))
+    tk.Button(top, text="Git Actions…", command=_open_git_actions, bg="#1d4ed8", fg="white", activebackground="#1e40af", activeforeground="white", relief="flat", font=("Segoe UI", 8, "bold"), padx=10, pady=4, cursor="hand2").pack(side="right", padx=(0, 8))
+    tk.Button(top, text="Allowlist…", command=_open_allowlist, bg=CARD, fg=FG, activebackground=BORDER, activeforeground=FG, relief="flat", font=("Segoe UI", 8), padx=8, pady=4, cursor="hand2").pack(side="right", padx=(0, 8))
+    tk.Label(top, text="READ-ONLY + CONFIRM FIXES", bg="#113128", fg=GREEN, font=("Segoe UI", 8, "bold"), padx=8, pady=4).pack(side="right", padx=(12, 8))
+
+    main = tk.Frame(root, bg=BG)
+    main.pack(fill="both", expand=True, padx=12, pady=(0, 8))
+
+    # Left: filter + scrollable script cards
+    left = tk.Frame(main, bg=CARD, width=320, highlightthickness=1, highlightbackground=BORDER)
+    left.pack(side="left", fill="y", padx=(0, 10))
+    left.pack_propagate(False)
+
+    tk.Label(left, text="SCRIPTS", bg=CARD, fg=DIM, font=("Segoe UI", 8, "bold")).pack(anchor="w", padx=12, pady=(10, 4))
+    tk.Entry(left, textvariable=filter_var, bg=BG, fg=FG, insertbackground=FG, relief="flat", font=("Segoe UI", 9)).pack(fill="x", padx=10, pady=(0, 6), ipady=3)
+
+    list_canvas = tk.Canvas(left, bg=CARD, highlightthickness=0)
+    list_scroll = ttk.Scrollbar(left, orient="vertical", command=list_canvas.yview)
+    list_inner = tk.Frame(list_canvas, bg=CARD)
+    list_inner.bind("<Configure>", lambda _e: list_canvas.configure(scrollregion=list_canvas.bbox("all")))
+    list_win = list_canvas.create_window((0, 0), window=list_inner, anchor="nw")
+    list_canvas.bind("<Configure>", lambda e: list_canvas.itemconfigure(list_win, width=e.width))
+    list_canvas.configure(yscrollcommand=list_scroll.set)
+    list_canvas.pack(side="left", fill="both", expand=True, padx=(4, 0), pady=(0, 6))
+    list_scroll.pack(side="right", fill="y", pady=(0, 6))
+
+    def _on_mousewheel(event: object) -> None:
+        delta = int(getattr(event, "delta", 0))
+        if delta:
+            list_canvas.yview_scroll(-1 if delta > 0 else 1, "units")
+
+    list_canvas.bind("<Enter>", lambda _e: list_canvas.bind_all("<MouseWheel>", _on_mousewheel))
+    list_canvas.bind("<Leave>", lambda _e: list_canvas.unbind_all("<MouseWheel>"))
+
+    btn_widgets: dict[str, tk.Frame] = {}
+
+    def _update_cli_label() -> None:
+        s = SCRIPT_MAP[selected_id.get()]
+        flag = " --dry-run" if s.safety == "CONFIRM" else ""
+        cli_lbl.config(text=f'CLI: python -m sol_control_hud.workspace_hygiene --run {s.id}{flag} --workspace "{ws_var.get()}"')
+
+    def select_script(script_id: str) -> None:
+        selected_id.set(script_id)
+        s = SCRIPT_MAP[script_id]
+        title_lbl.config(text=s.name)
+        meta_lbl.config(text=f"Category: {s.category}   •   Safety: {s.safety}")
+        meta_lbl.config(fg=AMBER if s.safety == "CONFIRM" else CYAN)
+        desc_lbl.config(text=s.details)
+        _update_cli_label()
+        apply_btn.config(state="normal" if s.safety == "CONFIRM" else "disabled")
+        for sid, frame in btn_widgets.items():
+            active = sid == script_id
+            frame.config(bg="#1d2d42" if active else CARD, highlightbackground=CYAN if active else BORDER)
+            for child in frame.winfo_children():
+                child.config(bg="#1d2d42" if active else CARD)
+
+    def render_cards(*_args: object) -> None:
+        q = filter_var.get().strip().lower()
+        for w in list_inner.winfo_children():
+            w.destroy()
+        btn_widgets.clear()
+        for s in SCRIPTS:
+            hay = f"{s.name} {s.category} {s.summary} {s.safety}".lower()
+            if q and q not in hay:
+                continue
+            card = tk.Frame(list_inner, bg=CARD, highlightthickness=1, highlightbackground=BORDER, cursor="hand2")
+            card.pack(fill="x", padx=6, pady=3)
+            badge_col = AMBER if s.safety == "CONFIRM" else GREEN
+            hdr = tk.Label(card, text=f"{s.name}", bg=CARD, fg=FG, font=("Segoe UI", 9, "bold"), anchor="w")
+            hdr.pack(fill="x", padx=8, pady=(6, 0))
+            sub = tk.Label(card, text=f"[{s.category} · {s.safety}] {s.summary}", bg=CARD, fg=badge_col if s.safety == "CONFIRM" else DIM, font=("Segoe UI", 8), anchor="w", justify="left", wraplength=270)
+            sub.pack(fill="x", padx=8, pady=(2, 6))
+            for w in (card, hdr, sub):
+                w.bind("<Button-1>", lambda _e, sid=s.id: select_script(sid))
+            btn_widgets[s.id] = card
+        if selected_id.get() in btn_widgets:
+            select_script(selected_id.get())
+
+    # Right: description card + live output console
+    right = tk.Frame(main, bg=BG)
+    right.pack(side="left", fill="both", expand=True)
+
+    info_card = tk.Frame(right, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
+    info_card.pack(fill="x", pady=(0, 8))
+
+    title_lbl = tk.Label(info_card, text="", bg=CARD, fg=FG, font=("Segoe UI", 13, "bold"), anchor="w")
+    title_lbl.pack(fill="x", padx=14, pady=(10, 2))
+    meta_lbl = tk.Label(info_card, text="", bg=CARD, fg=CYAN, font=("Segoe UI", 9), anchor="w")
+    meta_lbl.pack(fill="x", padx=14)
+    desc_lbl = tk.Label(info_card, text="", bg=CARD, fg=DIM, font=("Segoe UI", 9), anchor="w", justify="left", wraplength=700)
+    desc_lbl.pack(fill="x", padx=14, pady=(6, 6))
+    cli_lbl = tk.Label(info_card, text="", bg=PANEL, fg=GREEN, font=("Consolas", 8), anchor="w", padx=8, pady=4)
+    cli_lbl.pack(fill="x", padx=14, pady=(0, 10))
+
+    actions = tk.Frame(info_card, bg=CARD)
+    actions.pack(fill="x", padx=14, pady=(0, 10))
+
+    def append_line(text: str, tag: str = "info") -> None:
+        console.configure(state="normal")
+        console.insert("end", text + "\n", tag)
+        console.see("end")
+        console.configure(state="disabled")
+
+    def copy_cli() -> None:
+        s = SCRIPT_MAP[selected_id.get()]
+        cmd = f'python -m sol_control_hud.workspace_hygiene --run {s.id} --workspace "{ws_var.get()}"'
+        root.clipboard_clear()
+        root.clipboard_append(cmd)
+        status_var.set("Copied CLI command to clipboard.")
+
+    def clear_log() -> None:
+        console.configure(state="normal")
+        console.delete("1.0", "end")
+        console.configure(state="disabled")
+        status_var.set("Log cleared.")
+
+    def save_log() -> None:
+        content = console.get("1.0", "end").strip()
+        if not content:
+            status_var.set("Nothing to save yet.")
+            return
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        path = filedialog.asksaveasfilename(
+            defaultextension=".txt",
+            initialfile=f"workspace-hygiene-{selected_id.get()}-{stamp}.txt",
+            filetypes=[("Markdown", "*.md"), ("Text files", "*.txt"), ("All files", "*.*")],
+        )
+        if path:
+            Path(path).write_text(content + "\n", encoding="utf-8")
+            status_var.set(f"Saved log to {path}")
+
+    def stop_run() -> None:
+        stop_event.set()
+        status_var.set("Stopping current run…")
+
+    def start_run(do_apply: bool = False) -> None:
+        t = worker_ref["thread"]
+        if t and t.is_alive():
+            status_var.set("A script is already running — wait or press Stop.")
+            return
+        script = SCRIPT_MAP[selected_id.get()]
+        target_ws = Path(ws_var.get().strip() or str(DEFAULT_WORKSPACE))
+        if do_apply:
+            ok = messagebox.askyesno(
+                "Confirm Apply",
+                f"Run '{script.name}' with APPLY enabled on:\n{target_ws}\n\n"
+                "Tip: Run the preview button first if you haven't reviewed the changes.",
+            )
+            if not ok:
+                status_var.set("Cancelled — no changes made.")
+                return
+        stop_event.clear()
+        run_started["at"] = time.monotonic()
+        run_btn.config(state="disabled")
+        apply_btn.config(state="disabled")
+        stop_btn.config(state="normal")
+        mode_tag = " [APPLY]" if do_apply else ""
+        status_var.set(f"Running: {script.name}{mode_tag}…")
+        append_line(f"\n[{datetime.now().strftime('%H:%M:%S')}] Starting {script.name}{mode_tag}...", "header")
+
+        def worker() -> None:
+            def q_emit(text: str, tag: str = "info") -> None:
+                msg_queue.put((tag, text))
+
+            try:
+                rc = script.fn(target_ws, q_emit, stop_event, do_apply)
+            except Exception as exc:
+                q_emit(f"[FAIL] Unexpected error: {exc}", "fail")
+                rc = 1
+            elapsed = time.monotonic() - run_started["at"]
+            msg_queue.put(("__DONE__", f"{rc}|{elapsed:.1f}|{script.name}"))
+
+        th = threading.Thread(target=worker, daemon=True)
+        worker_ref["thread"] = th
+        th.start()
+
+    run_btn = tk.Button(actions, text="▶ Run / Preview", command=lambda: start_run(False), bg="#0284c7", fg="white", activebackground="#0369a1", activeforeground="white", relief="flat", font=("Segoe UI", 9, "bold"), padx=14, pady=6, cursor="hand2")
+    run_btn.pack(side="left", padx=(0, 8))
+    apply_btn = tk.Button(actions, text="✓ Apply Fix…", command=lambda: start_run(True), bg="#92400e", fg="#fef3c7", activebackground="#b45309", activeforeground="white", relief="flat", font=("Segoe UI", 9, "bold"), padx=12, pady=6, state="disabled", cursor="hand2")
+    apply_btn.pack(side="left", padx=(0, 8))
+    stop_btn = tk.Button(actions, text="■ Stop", command=stop_run, bg=CARD, fg=RED, activebackground=BORDER, activeforeground=RED, relief="flat", font=("Segoe UI", 9), padx=12, pady=6, state="disabled", cursor="hand2")
+    stop_btn.pack(side="left", padx=(0, 8))
+    tk.Button(actions, text="Copy CLI", command=copy_cli, bg=CARD, fg=FG, activebackground=BORDER, activeforeground=FG, relief="flat", font=("Segoe UI", 9), padx=10, pady=6).pack(side="left", padx=(0, 8))
+    tk.Button(actions, text="Clear Log", command=clear_log, bg=CARD, fg=DIM, activebackground=BORDER, activeforeground=FG, relief="flat", font=("Segoe UI", 9), padx=10, pady=6).pack(side="left", padx=(0, 8))
+    tk.Button(actions, text="Save Log…", command=save_log, bg=CARD, fg=DIM, activebackground=BORDER, activeforeground=FG, relief="flat", font=("Segoe UI", 9), padx=10, pady=6).pack(side="right")
+
+    feed_card = tk.Frame(right, bg=PANEL, highlightthickness=1, highlightbackground=BORDER)
+    feed_card.pack(fill="both", expand=True)
+    tk.Label(feed_card, text="LIVE OUTPUT FEED", bg=PANEL, fg=DIM, font=("Segoe UI", 8, "bold")).pack(anchor="w", padx=12, pady=(8, 4))
+
+    console = scrolledtext.ScrolledText(
+        feed_card, bg="#0a0f14", fg=FG, insertbackground=FG,
+        font=("Consolas", 9), relief="flat", wrap="word", state="disabled", padx=10, pady=8,
+    )
+    console.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+    console.tag_config("header", foreground=CYAN, font=("Consolas", 9, "bold"))
+    console.tag_config("ok", foreground=GREEN)
+    console.tag_config("warn", foreground=AMBER)
+    console.tag_config("fail", foreground=RED)
+    console.tag_config("info", foreground=FG)
+
+    tk.Label(root, textvariable=status_var, bg=PANEL, fg=DIM, font=("Segoe UI", 8), anchor="w", padx=12, pady=6).pack(fill="x", side="bottom")
+
+    ttk.Style().theme_use("clam")
+    filter_var.trace_add("write", render_cards)
+    ws_var.trace_add("write", lambda *_a: _update_cli_label())
+    render_cards()
+    select_script(SCRIPTS[0].id)
+    append_line("Ready. Run any check on the left to stream output here. CONFIRM fixes always preview before applying.", "info")
+    latest = load_latest_snapshot()
+    if latest:
+        append_line("", "info")
+        append_line(f"=== Last Scheduled Scan ({latest.get('generated_at', '?')}) ===", "header")
+        sc = int(latest.get("score", 0))
+        append_line(f"Score: {sc}/100 ({latest.get('grade', '?')})  |  Ahead: {len(latest.get('ahead') or [])}  |  Missing .gitignore: {len(latest.get('missing_gitignore') or [])}  |  Risky files: {len(latest.get('risky_tracked_files') or [])}", "ok" if sc >= 85 else "warn")
+        for item in (latest.get("ahead") or [])[:10]:
+            append_line(f"  - Ahead: {item.get('repo')} (↑{item.get('count')}) — open Git Actions… to Safe Push", "warn")
+        for name in (latest.get("missing_gitignore") or [])[:10]:
+            append_line(f"  - Missing .gitignore: {name}", "warn")
+
+    def poll_queue() -> None:
+        try:
+            while True:
+                tag, text = msg_queue.get_nowait()
+                if tag == "__DONE__":
+                    rc_str, elapsed, sname = text.split("|", 2)
+                    rc = int(rc_str)
+                    run_btn.config(state="normal")
+                    apply_btn.config(state="normal" if SCRIPT_MAP[selected_id.get()].safety == "CONFIRM" else "disabled")
+                    stop_btn.config(state="disabled")
+                    status_var.set(f"Finished {sname} in {elapsed}s (exit {rc}).")
+                    append_line(f"--- Finished in {elapsed}s (exit {rc}) ---", "ok" if rc == 0 else "warn")
+                else:
+                    append_line(text, tag)
+        except queue.Empty:
+            pass
+        root.after(60, poll_queue)
+
+    poll_queue()
+    root.mainloop()
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="SOL Workspace Backup & Git Hygiene runner (CLI + GUI)")
+    parser.add_argument("--workspace", default=str(DEFAULT_WORKSPACE), help="Workspace root folder (default: D:\\Workspace or SOL_WORKSPACE_DIR)")
+    parser.add_argument("--cli", action="store_true", help="Open interactive terminal menu instead of GUI")
+    parser.add_argument("--list", action="store_true", help="List available scripts and exit")
+    parser.add_argument("--run", dest="run_id", metavar="SCRIPT_ID", help="Run one script by id")
+    parser.add_argument("--dry-run", action="store_true", help="Preview only for CONFIRM scripts (default behavior)")
+    parser.add_argument("--apply", action="store_true", help="Apply changes for CONFIRM scripts (default is dry-run preview)")
+    parser.add_argument("--init-ignore", action="store_true", help="Create a starter git-ignored data/hygiene-ignore.json allowlist")
+    parser.add_argument("--save-report", action="store_true", help="Run full read-only audit and save data/hygiene-latest.{json,md}")
+    parser.add_argument("--format", choices=("text", "json", "markdown"), default="text", help="Output format for report/score exports")
+    args = parser.parse_args(argv)
+
+    workspace = Path(args.workspace)
+    if args.init_ignore:
+        target, created = init_allowlist_file()
+        print(f"{'Created' if created else 'Already exists'}: {target}")
+        return 0
+    if args.save_report:
+        jp, mp, data = save_hygiene_snapshot(workspace)
+        print(f"Saved hygiene snapshot: {data['score']}/100 ({data['grade']}) -> {jp.name}, {mp.name}")
+        return 0
+    if args.list:
+        for s in SCRIPTS:
+            print(f"{s.id:<18} [{s.safety:<9}] [{s.category:<8}] {s.name} — {s.summary}")
+        return 0
+    if args.run_id:
+        if args.format == "json" and args.run_id in ("hygiene_score", "export_report"):
+            print(json.dumps(_compute_hygiene_data(workspace), indent=2))
+            return 0
+        if args.format == "markdown" and args.run_id in ("hygiene_score", "export_report"):
+            print(format_markdown_report(_compute_hygiene_data(workspace)))
+            return 0
+        script = SCRIPT_MAP.get(args.run_id)
+        if not script:
+            print(f"Unknown script id: {args.run_id}. Use --list to see valid ids.", file=sys.stderr)
+            return 2
+        return script.fn(workspace, _cli_emit, threading.Event(), args.apply)
+    if args.cli:
+        return run_cli_interactive(workspace)
+    return launch_gui(workspace)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

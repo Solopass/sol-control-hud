@@ -35,6 +35,14 @@ if ($('qbScratchBtn')) {
   $('qbScratchBtn').onclick = () => $('notesComposeBtn')?.click();
 }
 
+if ($('qbHygieneBtn')) {
+  $('qbHygieneBtn').onclick = async (e) => {
+    const mode = e.shiftKey ? 'cli' : 'gui';
+    const r = await post('/api/action', { action: 'open_hygiene', mode });
+    if (r?.why) toast(r.why);
+  };
+}
+
 async function openDoctorModal() {
   const modal = $('doctorModal');
   const body = $('doctorModalBody');
