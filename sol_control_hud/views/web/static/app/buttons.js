@@ -27,7 +27,10 @@ document.addEventListener('click', async (e) => {
     return;
   }
   const card = e.target.closest('.card[data-open]');
-  if (card && !e.target.closest('button, a, select')) post('/api/action', { action: 'open', target: card.dataset.open });
+  if (card && !e.target.closest('button, a, select, input, textarea')) {
+    if (card.dataset.open === 'AI' && !e.shiftKey) return;
+    post('/api/action', { action: 'open', target: card.dataset.open });
+  }
 });
 $('stopAi').onclick = async () => {
   if (!(await hudConfirm('Stop the Away work now? The running job goes back in the queue (finished work is kept).'))) return;

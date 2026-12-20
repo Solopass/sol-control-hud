@@ -6,6 +6,37 @@
     themes = meta.themes || {};
     $('theme').innerHTML = Object.entries(themes).map(([k, t]) => `<option value="${k}">${esc(t.name)}</option>`).join('');
     applyTheme(meta.theme);
+    renderThemeMenu();
+    const btn = $('themeMenuBtn'), pop = $('themePop');
+    if (btn && pop) {
+      const closePop = () => { pop.hidden = true; btn.setAttribute('aria-expanded', 'false'); };
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const open = pop.hidden;
+        pop.hidden = !open;
+        btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+      });
+      pop.addEventListener('click', (e) => {
+        const card = e.target.closest('.theme-card');
+        if (card && card.dataset.theme) {
+          $('theme').value = card.dataset.theme;
+          $('theme').dispatchEvent(new Event('change'));
+          return;
+        }
+        const sw = e.target.closest('.accent-swatch');
+        if (sw && sw.dataset.accent) {
+          setAccentOverride(sw.dataset.accent);
+        }
+      });
+      const picker = $('accentPicker');
+      if (picker) picker.addEventListener('input', (e) => setAccentOverride(e.target.value));
+      const reset = $('accentResetBtn');
+      if (reset) reset.addEventListener('click', () => setAccentOverride(''));
+      document.addEventListener('click', (e) => {
+        if (!pop.hidden && !pop.contains(e.target) && !btn.contains(e.target)) closePop();
+      });
+      document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !pop.hidden) closePop(); });
+    }
   } catch (e) { /* default colors */ }
   await loadHistory();
   loadControl();

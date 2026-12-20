@@ -179,6 +179,74 @@ function nextLabel(iso) {
 }
 
 // ---------- theme (shared with the ticker)
+const ACCENT_PRESETS = ['#38bdf8', '#7aa2f7', '#cba6f7', '#e879f9', '#fb7185', '#fb923c', '#facc15', '#34d399', '#2dd4bf'];
+const ACCENT_STORAGE_KEY = 'sol-hud-accent-override';
+
+function getAccentOverride() {
+  try { return localStorage.getItem(ACCENT_STORAGE_KEY) || ''; } catch (e) { return ''; }
+}
+
+function setAccentOverride(hex) {
+  try {
+    if (hex) localStorage.setItem(ACCENT_STORAGE_KEY, hex);
+    else localStorage.removeItem(ACCENT_STORAGE_KEY);
+  } catch (e) { /* private mode */ }
+  const r = document.documentElement.style;
+  const base = themes[themeName] || {};
+  const primary = hex || base.accent_primary;
+  if (primary) r.setProperty('--cyan', primary);
+  const picker = $('accentPicker');
+  if (picker && primary) picker.value = primary;
+  syncThemeMenuUi();
+  drawCharts();
+}
+
+function syncThemeMenuUi() {
+  const t = themes[themeName];
+  if (!t) return;
+  const override = getAccentOverride();
+  const primary = override || t.accent_primary;
+  const lbl = $('themeActiveLabel');
+  if (lbl) lbl.textContent = t.name.replace(/\s*\([^)]*\)\s*$/, '');
+  const dots = $('themeActiveDots');
+  if (dots) {
+    dots.innerHTML = [primary, t.accent_green, t.accent_amber]
+      .map(c => `<i style="background:${esc(c)}"></i>`).join('');
+  }
+  document.querySelectorAll('#themeGrid .theme-card').forEach(el => {
+    const on = el.dataset.theme === themeName;
+    el.classList.toggle('on', on);
+    el.setAttribute('aria-checked', on ? 'true' : 'false');
+  });
+  document.querySelectorAll('#accentSwatches .accent-swatch').forEach(el => {
+    el.classList.toggle('on', Boolean(override) && el.dataset.accent.toLowerCase() === override.toLowerCase());
+  });
+}
+
+function renderThemeMenu() {
+  const grid = $('themeGrid');
+  if (grid) {
+    grid.innerHTML = Object.entries(themes).map(([k, t]) => (
+      `<button type="button" class="theme-card" role="menuitemradio" data-theme="${esc(k)}" aria-checked="${k === themeName ? 'true' : 'false'}">`
+      + `<div class="theme-card-top"><span class="theme-card-name">${esc(t.name)}</span></div>`
+      + `<div class="theme-card-swatches" style="background:${esc(t.card)}">`
+      + `<i style="background:${esc(t.accent_primary)}"></i>`
+      + `<i style="background:${esc(t.accent_green)}"></i>`
+      + `<i style="background:${esc(t.accent_amber)}"></i>`
+      + `<i style="background:${esc(t.accent_red)}"></i>`
+      + `<i class="bg-bar" style="background:${esc(t.bg)}"></i>`
+      + `</div></button>`
+    )).join('');
+  }
+  const sw = $('accentSwatches');
+  if (sw) {
+    sw.innerHTML = ACCENT_PRESETS.map(c => (
+      `<button type="button" class="accent-swatch" data-accent="${c}" title="Accent ${c}" style="background:${c}"></button>`
+    )).join('');
+  }
+  syncThemeMenuUi();
+}
+
 function applyTheme(name) {
   const t = themes[name]; if (!t || name === themeName) return;
   themeName = name; $('theme').value = name;
@@ -186,6 +254,11 @@ function applyTheme(name) {
   const map = { bg: 'bg', border: 'line', card: 'card', badge_bg: 'badge', text_main: 'text', text_muted: 'muted', text_dim: 'dim',
                 accent_primary: 'cyan', accent_green: 'green', accent_amber: 'amber', accent_red: 'red' };
   for (const [k, v] of Object.entries(map)) if (t[k]) r.setProperty(`--${v}`, t[k]);
+  const override = getAccentOverride();
+  if (override) r.setProperty('--cyan', override);
+  const picker = $('accentPicker');
+  if (picker) picker.value = override || t.accent_primary;
+  syncThemeMenuUi();
   drawCharts();
 }
 

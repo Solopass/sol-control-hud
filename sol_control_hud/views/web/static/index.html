@@ -10,6 +10,7 @@
 <body>
 <div class="backdrop" aria-hidden="true"><i></i><i></i><i></i></div>
 
+<div class="chrome">
 <header>
   <div class="brand"><span class="live" id="live"></span>SOL <b>CONTROL</b> HUD</div>
   <div class="mode" id="mode">…</div>
@@ -33,9 +34,29 @@
   <div class="range" id="range" title="Chart range"><button data-range="1h" class="on">1 h</button><button data-range="24h">24 h</button><button data-range="7d">7 d</button></div>
   <span class="age" id="age">connecting…</span>
   <nav class="toolbar" aria-label="Dashboard controls">
-    <button id="cmdPaletteBtn" class="mini" title="Command palette (Ctrl+K)">⌘<span class="lbl"> Ctrl+K</span></button>
-    <button id="settingsBtn" class="mini" title="Settings: the app, the ticker, the local AI (Ctrl+click to restart)">⚙<span class="lbl"> Settings</span></button>
-    <label class="tb-theme" title="Theme (the ticker uses the same one)">🎨<select id="theme" aria-label="Theme"></select></label>
+    <button id="cmdPaletteBtn" class="mini" title="Command palette (Ctrl+K)"><svg class="ui-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><span class="lbl"> Ctrl+K</span></button>
+    <button id="settingsBtn" class="mini" title="Settings: the app, the ticker, the local AI (Ctrl+click to restart)"><svg class="ui-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg><span class="lbl"> Settings</span></button>
+    <div class="tb-theme-wrap">
+      <button type="button" class="tb-theme tb-theme-btn" id="themeMenuBtn" aria-haspopup="menu" aria-expanded="false" title="Theme &amp; color menu (shared with the ticker)">
+        <svg class="ui-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><path d="M12 2a10 10 0 1 0 0 20c1.1 0 2-.9 2-2 0-.5-.2-1-.5-1.3-.3-.4-.5-.8-.5-1.3 0-1.1.9-2 2-2h2.3A4.7 4.7 0 0 0 22 10.7C22 5.9 17.5 2 12 2Z"/></svg>
+        <span class="theme-dots" id="themeActiveDots" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span class="lbl" id="themeActiveLabel">Theme</span>
+      </button>
+      <div class="theme-pop" id="themePop" role="menu" hidden>
+        <div class="theme-pop-head">
+          <span>Color Theme</span>
+          <span class="dim small">synced with ticker</span>
+        </div>
+        <div class="theme-grid" id="themeGrid"></div>
+        <div class="theme-accent-bar">
+          <span class="dim small">Accent</span>
+          <div class="accent-swatches" id="accentSwatches"></div>
+          <input type="color" id="accentPicker" title="Pick custom primary accent color" aria-label="Custom accent color">
+          <button type="button" class="mini ghost" id="accentResetBtn" title="Reset accent to theme default">Reset</button>
+        </div>
+      </div>
+      <select id="theme" aria-label="Theme" hidden></select>
+    </div>
     <button id="tickerBtn" class="mini" hidden>…</button>
   </nav>
 </header>
@@ -45,47 +66,41 @@
     <div class="qb-group" title="Switch layout preset (Alt+1…9)">
       <span class="qb-label">Layout</span>
       <div class="qb-pills" id="qbPresets"></div>
-      <button class="qb-btn ghost" id="qbEditLayoutBtn" title="Edit current layout cards &amp; sizes (Alt+E)">✎</button>
+      <button class="qb-btn ghost" id="qbEditLayoutBtn" title="Edit current layout cards &amp; sizes (Alt+E)"><svg class="ui-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg></button>
     </div>
+    <span class="qb-sep" aria-hidden="true"></span>
+    <div class="qb-group" title="Filter cards by category or jump to any card">
+      <span class="qb-label">View</span>
+      <div class="qb-pills" id="qbCats">
+        <button class="qb-pill on" data-qcat="all">All</button>
+        <button class="qb-pill" data-qcat="hw"><svg class="ui-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 3 14h8l-1 8 10-12h-8l1-8Z"/></svg>Hardware</button>
+        <button class="qb-pill" data-qcat="ai"><svg class="ui-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M9 9h6v6H9Z"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>AI &amp; Chains</button>
+        <button class="qb-pill" data-qcat="dev"><svg class="ui-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m16 18 6-6-6-6"/><path d="m8 6-6 6 6 6"/></svg>Dev &amp; Notes</button>
+        <button class="qb-pill" data-qcat="sys"><svg class="ui-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/></svg>System &amp; Net</button>
+      </div>
+      <div class="qb-jump-wrap">
+        <button class="qb-btn ghost" id="qbJumpBtn" title="Jump directly to any card">Jump ▾</button>
+        <div class="qb-jump-menu" id="qbJumpMenu" hidden></div>
+      </div>
+    </div>
+    <span class="qb-sep" aria-hidden="true"></span>
+    <div class="qb-group qb-ai-group" title="Toggle Local AI power / wake to Desk mode">
+      <button class="qb-pill qb-ai-power" id="qbAiPowerBtn" title="Toggle Local AI power / wake to Desk mode">● AI</button>
+    </div>
+    <div class="alerts" id="alerts"></div>
     <div class="qb-right">
       <div class="qb-search-wrap">
         <input type="search" id="qbFilter" class="qb-search" placeholder="Search cards, code &amp; notes  ( / )" autocomplete="off" aria-label="Search cards, code and notes">
         <div class="qb-search-results" id="qbSearchResults" hidden></div>
       </div>
-      <button class="qb-btn ghost" id="qbCompactBtn" title="Toggle compact XS strip view across visible cards">▤ Compact</button>
-      <button class="qb-btn ghost" id="qbScratchBtn" title="Quick scratchpad / new note">📝 Scratch</button>
-      <button class="qb-btn ghost" id="qbDoctorBtn" title="Run live SOL Doctor system check">🩺 Doctor</button>
-    </div>
-  </div>
-  <div class="qb-row">
-    <div class="qb-group" title="Filter cards by category or jump to any card">
-      <span class="qb-label">View</span>
-      <div class="qb-pills" id="qbCats">
-        <button class="qb-pill on" data-qcat="all">All</button>
-        <button class="qb-pill" data-qcat="hw">⚡ Hardware</button>
-        <button class="qb-pill" data-qcat="ai">🧠 AI &amp; Chains</button>
-        <button class="qb-pill" data-qcat="dev">🛠 Dev &amp; Notes</button>
-        <button class="qb-pill" data-qcat="sys">🛡 System &amp; Net</button>
-      </div>
-      <div class="qb-jump-wrap">
-        <button class="qb-btn ghost" id="qbJumpBtn" title="Jump directly to any card">⤵ Jump ▾</button>
-        <div class="qb-jump-menu" id="qbJumpMenu" hidden></div>
-      </div>
-    </div>
-    <span class="qb-sep" aria-hidden="true"></span>
-    <div class="qb-group qb-ai-group" title="Quick Local AI power &amp; model switcher">
-      <span class="qb-label">AI</span>
-      <button class="qb-pill qb-ai-power" id="qbAiPowerBtn" title="Toggle Local AI power / wake to Desk mode">● AI</button>
-      <div class="qb-pills" id="qbModels">
-        <button class="qb-pill" data-quick-model="sol-fast" title="Load sol-fast (Gemma 4 12B, fast + vision)">⚡ Fast</button>
-        <button class="qb-pill" data-quick-model="sol-smart" title="Load sol-smart (Qwen4 35B reasoning, 64k)">🧠 Smart</button>
-        <button class="qb-pill" data-quick-model="sol-long" title="Load sol-long (Qwen4 35B, same model as sol-smart)">📜 Long</button>
-      </div>
+      <button class="qb-btn ghost" id="qbCompactBtn" title="Toggle compact XS strip view across visible cards"><svg class="ui-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M3 12h18M3 18h18"/></svg> Compact</button>
+      <button class="qb-btn ghost" id="qbScratchBtn" title="Quick scratchpad / new note"><svg class="ui-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6M8 13h8M8 17h5"/></svg> Scratch</button>
+      <button class="qb-btn ghost" id="qbHygieneBtn" title="Open Workspace Hygiene Python GUI menu (Shift+click for CLI)"><svg class="ui-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v18"/><path d="m5 8 7-5 7 5"/><path d="M5 16h14"/><path d="M8 21h8"/></svg> Hygiene</button>
+      <button class="qb-btn ghost" id="qbDoctorBtn" title="Run live SOL Doctor system check"><svg class="ui-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg> Doctor</button>
     </div>
   </div>
 </nav>
-
-<div class="alerts" id="alerts"></div>
+</div>
 
 <section class="away" id="away" hidden>
   <svg class="ring" viewBox="0 0 120 120" aria-hidden="true">
@@ -108,7 +123,7 @@
     <div id="inboxBody"><div class="empty">loading…</div></div>
   </article>
 
-  <article class="card tall" id="c-gpu">
+  <article class="card tall tier-primary" id="c-gpu">
     <h2>CPU <span class="dim" id="cpuName"></span></h2>
     <div class="hero"><span class="big" id="cpuLoad">–</span><span class="unit">%</span>
       <div class="temps" id="cpuClock"></div></div>
@@ -126,7 +141,7 @@
     <div class="note wrong-gpu" id="gpuWrong" hidden></div>
   </article>
 
-  <article class="card" id="c-vram">
+  <article class="card tier-primary" id="c-vram">
     <h2>VRAM <span class="pill" id="vramVerdict">…</span></h2>
     <div class="hero"><span class="big" id="vramUsed">–</span><span class="unit" id="vramTotal">/ – GB</span></div>
     <div class="stack" id="vramStack"></div>
@@ -138,7 +153,7 @@
     <div class="vram-procs-box" id="vramProcsBox"></div>
   </article>
 
-  <article class="card" id="c-ai" data-open="AI">
+  <article class="card tier-primary" id="c-ai" data-open="AI" title="Shift+click to open Local AI router">
     <h2>Local AI <span class="dim">:11440</span></h2>
     <div class="guard" id="guardBox" hidden></div>
     <div class="model" id="aiModel"><span class="orb"></span><div><div class="model-name" id="aiName">–</div><div class="dim" id="aiState"></div></div></div>
@@ -155,9 +170,9 @@
     <div class="note" id="aiSlow" hidden></div>
   </article>
 
-  <article class="card wide" id="c-playground" data-open="AI">
+  <article class="card wide tier-primary" id="c-playground" data-open="AI">
     <h2>
-      <span>⚡ Quick AI Console <span class="dim" id="pgStatus">ready</span></span>
+      <span><svg class="ui-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 3 14h8l-1 8 10-12h-8l1-8Z"/></svg> Quick AI Console <span class="dim" id="pgStatus">ready</span></span>
       <div class="notes-controls">
         <select id="pgModel" class="mini-select">
           <option value="sol-fast" selected>⚡ sol-fast (12B)</option>
@@ -196,7 +211,7 @@
     </div>
   </article>
 
-  <article class="card wide" id="c-ai-thinking" data-open="AI">
+  <article class="card wide tier-primary" id="c-ai-thinking" data-open="AI">
     <h2>
       <span>Live AI Thinking <span class="dim" id="thinkModelBadge">–</span></span>
       <div class="notes-controls">
@@ -326,7 +341,7 @@
 
   <article class="card wide" id="c-overnight" data-open="RUN">
     <h2>
-      <span>🌙 Overnight AI Run <span class="pill" id="overnightStatusPill">idle</span></span>
+      <span><svg class="ui-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg> Overnight AI Run <span class="pill" id="overnightStatusPill">idle</span></span>
       <div class="notes-controls">
         <button class="mini danger" id="btnCancelOvernight" hidden title="Stop overnight run">⏹ Cancel</button>
         <button class="mini go" id="btnStartOvernight" title="Start overnight session with selected chains">🌙 Start Overnight</button>
@@ -405,7 +420,7 @@
 
   <article class="card wide" id="c-solang">
     <h2>
-      <span>🎵 Solang Karaoke Studio <span class="dim" id="solangSummary">Korean & English Dual Lyric Studio (:3000)</span></span>
+      <span><svg class="ui-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg> Solang Karaoke Studio <span class="dim" id="solangSummary">Korean & English Dual Lyric Studio (:3000)</span></span>
       <div class="notes-controls">
         <button class="mini go" id="solangStart" title="Start Solang Studio server on :3000">▶ Start</button>
         <button class="mini" id="solangOpen" title="Open Solang Studio in your browser">↗ Open Studio</button>
@@ -493,7 +508,7 @@
 
   <article class="card wide" id="c-procs">
     <h2>
-      <span>📊 Process Radar <span class="dim" id="procSummary">top resource users</span></span>
+      <span><svg class="ui-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 16v-5M12 16V8M17 16v-3"/></svg> Process Radar <span class="dim" id="procSummary">top resource users</span></span>
       <div class="notes-controls">
         <button class="mini ghost" id="procFilterMine" title="Show only your projects, APIs, dev tools, and WSL processes (scrollable)">My Work</button>
         <button class="mini active" id="procSortCpu" data-sort="cpu">CPU%</button>
@@ -523,7 +538,7 @@
 
   <article class="card wide" id="c-media-ctl">
     <h2>
-      <span>🎧 Media &amp; Audio Deck <span class="dim" id="mediaDeckApp">GSMTC</span></span>
+      <span><svg class="ui-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3ZM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3Z"/></svg> Media &amp; Audio Deck <span class="dim" id="mediaDeckApp">GSMTC</span></span>
       <div class="notes-controls">
         <select id="mediaTargetSelect" class="mini-select" title="Route media transport keys">
           <option value="youtube">YouTube app (Brave)</option>
@@ -573,7 +588,7 @@
 
   <article class="card wide" id="c-security">
     <h2>
-      <span>🛡️ Cyber Security &amp; Canary <span class="pill" id="secPill">…</span></span>
+      <span><svg class="ui-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/></svg> Cyber Security &amp; Canary <span class="pill" id="secPill">…</span></span>
       <div class="sec-controls notes-controls">
         <button class="mini" id="secMasterToggleBtn" data-act="security_toggle" data-target="all" title="Toggle active security watchdog & canary traps">Turn Off Watchdog</button>
         <button class="mini ghost" id="secTestBtn" data-act="security_test" title="Send a test alarm to the iPad">🚨 Test Alarm</button>
@@ -638,7 +653,7 @@
     </div>
   </article>
 
-  <article class="card" id="c-stab" data-open="SYS">
+  <article class="card tier-quiet" id="c-stab" data-open="SYS">
     <h2>Stability &amp; backups <button class="mini ghost" id="ackCrashBtn" title="Clear crash events and unblock Away mode">✓ Clear Crashes</button></h2>
     <div class="seg" id="sysSeg"></div>
     <div class="row"><span>Crash events since review</span><b id="crashCount">–</b></div>
@@ -749,7 +764,7 @@
     </div>
   </article>
 
-  <article class="card" id="c-health">
+  <article class="card tier-quiet" id="c-health">
     <h2>HUD health <span class="pill" id="healthPill">…</span></h2>
     <div class="row"><span>Up since</span><span id="healthUp">–</span></div>
     <div class="row"><span>Ended without Exit</span><b id="healthRestarts">–</b></div>
@@ -785,7 +800,7 @@
     <div class="notes-list" id="notesList"><div class="empty">loading notes…</div></div>
   </article>
 
-  <article class="card" id="c-week">
+  <article class="card tier-quiet" id="c-week">
     <h2>This week <span class="dim" id="weekCover"></span></h2>
     <div class="stats" id="weekStats"></div>
     <div class="note" id="weekDisks"></div>
@@ -802,7 +817,7 @@
     </div>
     <div class="note" id="aiUsageSub"></div>
   </article>
-  <article class="card wide" id="c-activity">
+  <article class="card wide tier-quiet" id="c-activity">
     <h2>Activity</h2>
     <ol class="feed" id="feed"></ol>
   </article>
@@ -893,7 +908,7 @@
 <div class="modal" id="doctorModal" hidden>
   <div class="sheet sheet-sm">
     <header>
-      <b>🩺 SOL System Doctor</b>
+      <b><svg class="ui-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg> SOL System Doctor</b>
       <div class="modal-acts">
         <button id="doctorRefreshBtn" class="mini ghost" title="Re-run checks">⟳ Re-check</button>
         <button id="doctorModalClose" class="ghost">✕</button>
