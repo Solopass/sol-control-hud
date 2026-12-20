@@ -283,8 +283,8 @@ def git_changes(args: dict, ctx=None, policy: Policy | None = None) -> dict:
     else:
         when = str(since) if since else (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d %H:%M")
         base = _git(repo, "rev-list", "-1", f"--before={when}", "HEAD").strip()
-        if not base:  # the repo is younger than that: compare against the empty tree
-            base = _git(repo, "hash-object", "-t", "tree", os.devnull).strip()
+        if not base:  # the repo is younger than that: compare against Git's empty tree
+            base = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
     files = []
     if base != head:
         status = {}

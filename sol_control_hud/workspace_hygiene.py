@@ -1640,14 +1640,118 @@ def run_all_audits(workspace: Path, emit: EmitFn, stop: threading.Event, apply: 
 SCRIPT_MAP: dict[str, HygieneScript] = {s.id: s for s in SCRIPTS}
 
 
-def list_git_repos(workspace: Path) -> list[str]:
-    """Return sorted names of top-level folders containing a .git directory."""
-    repos: list[str] = []
-    for folder in _iter_project_dirs(workspace):
-        has_git, err = _has_git(folder)
-        if has_git and not err:
-            repos.append(folder.name)
-    return repos
+def _parse_porcelain_branch(header: str) -> tuple[str, int, int]:
+    """Parse a `## ...` header from `git status --porcelain=v1 --branch`."""
+    raw = header.removeprefix("## ").strip()
+    ahead = 0
+    behind = 0
+    m_ahead = re.search(r"ahead (\d+)", raw)
+    m_behind = re.search(r"behind (\d+)", raw)
+    if m_ahead:
+        ahead = int(m_ahead.group(1))
+    if m_behind:
+        behind = int(m_behind.group(1))
+    if raw.startswith("No commits yet on "):
+        branch = raw.removeprefix("No commits yet on ").split("...", 1)[0].strip()
+    elif raw.startswith("Initial commit on "):
+        branch = raw.removeprefix("Initial commit on ").split("...", 1)[0].strip()
+    elif raw.startswith("HEAD (no branch)"):
+        branch = "HEAD (detached)"
+    else:
+        branch = raw.split("...", 1)[0].split(" ", 1)[0].strip()
+    return branch, ahead, behind
+
+
+def _parse_porcelain_z_files(stdout: str) -> list[tuple[str, str]]:
+    """Parse file entries from `git status --porcelain=v1 -z --branch` (skipping the header)."""
+    tokens = stdout.split("\0")
+    if tokens and tokens[0].startswith("## "):
+        tokens = tokens[1:]
+    files: list[tuple[str, str]] = []
+    i = 0
+    while i < len(tokens):
+        entry = tokens[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        code = entry[:2].strip() or "?"
+        path = entry[3:]
+        # With -z, renames/copies include the original path as the next NUL-delimited token
+        if ("R" in entry[:2] or "C" in entry[:2]) and i < len(tokens):
+            i += 1
+        if path:
+            files.append((code, path))
+    return files
+
+
+def _repo_last_edited_ts(repo: Path, files: list[tuple[str, str]] | None = None) -> float:
+    """Return latest Unix timestamp between HEAD commit and any uncommitted file mtime."""
+    latest = 0.0
+    if files:
+        for _code, rel in files:
+            try:
+                fp = repo / rel
+                if fp.exists():
+                    latest = max(latest, fp.stat().st_mtime)
+            except OSError:
+                continue
+    try:
+        log = _git(repo, "log", "-1", "--format=%ct", timeout=5.0)
+        if log.returncode == 0 and log.stdout.strip().isdigit():
+            latest = max(latest, float(log.stdout.strip()))
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+    if latest == 0.0:
+        try:
+            latest = repo.stat().st_mtime
+        except OSError:
+            pass
+    return latest
+
+
+def _fmt_short_ts(ts: float) -> str:
+    if ts <= 0:
+        return "?"
+    return datetime.fromtimestamp(ts).strftime("%m/%d %H:%M")
+
+
+def _get_upstream_ref(repo: Path) -> tuple[str, str] | None:
+    """Return (remote, remote_branch) for HEAD's upstream tracking branch, or None."""
+    try:
+        up = _git(repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}", timeout=5.0)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if up.returncode != 0:
+        return None
+    ref = up.stdout.strip()
+    if "/" not in ref:
+        return None
+    remote, remote_branch = ref.split("/", 1)
+    return remote.strip(), remote_branch.strip()
+
+
+def _safe_push_target_check(repo: Path) -> tuple[bool, str]:
+    """Return (ok, reason) checking that HEAD has a safe remote (never `upstream`)."""
+    upstream = _get_upstream_ref(repo)
+    if upstream is not None:
+        remote, _ = upstream
+        if remote.lower() == "upstream":
+            return False, "Refusing to push to 'upstream' remote."
+        return True, ""
+    try:
+        rem = _git(repo, "remote", timeout=5.0)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return False, f"git remote failed: {exc}"
+    if rem.returncode != 0:
+        return False, (rem.stderr or "git remote failed").strip()
+    remotes = [r.strip() for r in rem.stdout.splitlines() if r.strip()]
+    if "origin" in remotes:
+        return True, ""
+    if not remotes:
+        return False, "No Git remote configured for this repository."
+    if all(r.lower() == "upstream" for r in remotes):
+        return False, "Only 'upstream' remote is configured (refusing to push there)."
+    return False, f"No upstream tracking branch or 'origin' remote (found: {', '.join(remotes)})."
 
 
 def get_repo_git_details(repo: Path) -> dict:
@@ -1658,35 +1762,78 @@ def get_repo_git_details(repo: Path) -> dict:
         "behind": 0,
         "branches": [],
         "files": [],
+        "last_ts": 0.0,
         "error": "",
     }
     if not repo.is_dir():
         out["error"] = f"Not a directory: {repo}"
         return out
-    st = _git(repo, "status", "--short", "--branch")
+    try:
+        st = _git(repo, "status", "--porcelain=v1", "-z", "--branch")
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        out["error"] = f"git status failed: {exc}"
+        return out
     if st.returncode != 0:
         out["error"] = (st.stderr or st.stdout or "git status failed").strip().splitlines()[0]
         return out
-    lines = st.stdout.splitlines()
-    if lines and lines[0].startswith("## "):
-        br_info, ahead, behind = _parse_branch_line(lines[0])
+    tokens = st.stdout.split("\0")
+    if tokens and tokens[0].startswith("## "):
+        branch, ahead, behind = _parse_porcelain_branch(tokens[0])
+        out["branch"] = branch
         out["ahead"] = ahead
         out["behind"] = behind
-        out["branch"] = br_info.split("...", 1)[0].split(" ", 1)[0].strip()
-        file_lines = lines[1:]
-    else:
-        file_lines = lines
-    for ln in file_lines:
-        if len(ln) >= 4:
-            code = ln[:2].strip() or "?"
-            rel = ln[3:].strip()
-            if " -> " in rel:
-                rel = rel.split(" -> ", 1)[1].strip()
-            out["files"].append((code, rel))
-    br = _git(repo, "for-each-ref", "--format=%(refname:short)", "refs/heads")
-    if br.returncode == 0:
-        out["branches"] = [b.strip() for b in br.stdout.splitlines() if b.strip()]
+    out["files"] = _parse_porcelain_z_files(st.stdout)
+    out["last_ts"] = _repo_last_edited_ts(repo, out["files"])
+    try:
+        br = _git(repo, "for-each-ref", "--format=%(refname:short)", "refs/heads")
+        if br.returncode == 0:
+            out["branches"] = [b.strip() for b in br.stdout.splitlines() if b.strip()]
+    except (subprocess.TimeoutExpired, OSError):
+        pass
     return out
+
+
+def list_git_repos_chronological(workspace: Path) -> list[dict]:
+    """Return top-level Git repos sorted most-recently-edited first with sync metadata."""
+    items: list[dict] = []
+    for folder in _iter_project_dirs(workspace):
+        has_git, err = _has_git(folder)
+        if not has_git or err:
+            continue
+        details = get_repo_git_details(folder)
+        dirty = len(details["files"])
+        safe_remote, remote_reason = (False, details["error"]) if details["error"] else _safe_push_target_check(folder)
+        hold_reason = ""
+        if details["error"]:
+            hold_reason = details["error"]
+        elif not safe_remote:
+            hold_reason = remote_reason
+        elif details["behind"] > 0:
+            hold_reason = f"behind {details['behind']}"
+        elif dirty > 0:
+            hold_reason = f"{dirty} dirty"
+        elif details["ahead"] <= 0:
+            hold_reason = "up to date"
+        items.append({
+            "name": folder.name,
+            "path": folder,
+            "branch": details["branch"],
+            "ahead": details["ahead"],
+            "behind": details["behind"],
+            "dirty": dirty,
+            "last_ts": details["last_ts"],
+            "last_label": _fmt_short_ts(details["last_ts"]),
+            "safe_to_push": not hold_reason,
+            "hold_reason": hold_reason,
+            "error": details["error"],
+        })
+    items.sort(key=lambda r: (r["last_ts"], r["name"].lower()), reverse=True)
+    return items
+
+
+def list_git_repos(workspace: Path) -> list[str]:
+    """Return names of top-level folders containing a .git directory, newest-edited first."""
+    return [r["name"] for r in list_git_repos_chronological(workspace)]
 
 
 def git_create_or_switch_branch(repo: Path, branch: str, create: bool = True) -> tuple[bool, str]:
@@ -1743,8 +1890,11 @@ def git_commit_selected(repo: Path, paths_to_commit: list[str], message: str) ->
 
 
 def git_safe_push(repo: Path) -> tuple[bool, str]:
-    """Run risky-filename & secret checks on tracked files before pushing (never --force)."""
-    ls = _git(repo, "ls-files")
+    """Run risky-filename, secret, and remote checks before pushing (never --force)."""
+    try:
+        ls = _git(repo, "ls-files")
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return False, f"git ls-files failed: {exc}"
     if ls.returncode != 0:
         return False, (ls.stderr or "git ls-files failed").strip()
     for rel in ls.stdout.splitlines():
@@ -1761,27 +1911,65 @@ def git_safe_push(repo: Path) -> tuple[bool, str]:
         except OSError:
             continue
 
-    st = _git(repo, "status", "--short", "--branch")
-    lines = st.stdout.splitlines() if st.returncode == 0 else []
-    has_upstream = bool(lines and lines[0].startswith("## ") and "..." in lines[0])
-    if has_upstream:
-        res = _git(repo, "push", timeout=60.0)
-    else:
-        br = _git(repo, "rev-parse", "--abbrev-ref", "HEAD")
-        branch = br.stdout.strip() if br.returncode == 0 else ""
-        if not branch or branch == "HEAD":
-            return False, "Cannot push from detached HEAD."
-        rem = _git(repo, "remote")
-        remotes = [r.strip() for r in rem.stdout.splitlines() if r.strip()] if rem.returncode == 0 else []
-        if "origin" in remotes:
-            res = _git(repo, "push", "-u", "origin", branch, timeout=60.0)
-        elif remotes:
-            res = _git(repo, "push", "-u", remotes[0], branch, timeout=60.0)
+    safe_target, target_reason = _safe_push_target_check(repo)
+    if not safe_target:
+        return False, target_reason
+
+    try:
+        br = _git(repo, "rev-parse", "--abbrev-ref", "HEAD", timeout=5.0)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return False, f"git rev-parse failed: {exc}"
+    branch = br.stdout.strip() if br.returncode == 0 else ""
+    if not branch or branch == "HEAD":
+        return False, "Cannot push from detached HEAD."
+
+    upstream = _get_upstream_ref(repo)
+    if upstream is not None:
+        remote, remote_branch = upstream
+        if remote_branch != branch:
+            push_args = ("push", remote, f"{branch}:{remote_branch}")
         else:
-            return False, "No Git remote configured for this repository."
+            push_args = ("push",)
+    else:
+        push_args = ("push", "-u", "origin", branch)
+
+    try:
+        res = _git(repo, *push_args, timeout=60.0)
+    except subprocess.TimeoutExpired:
+        return False, "git push timed out after 60 s."
+    except OSError as exc:
+        return False, f"git push failed to launch: {exc}"
+
     if res.returncode != 0:
-        return False, (res.stderr or res.stdout or "git push failed").strip()
-    return True, (res.stderr or res.stdout or "Pushed cleanly.").strip().splitlines()[-1]
+        return False, _compact_git_output(res.stderr or res.stdout or "git push failed")
+    out_lines = (res.stderr or res.stdout or "Pushed cleanly.").strip().splitlines()
+    return True, (out_lines[-1] if out_lines else "Pushed cleanly.")
+
+
+def git_push_all_ready(
+    workspace: Path,
+    emit: EmitFn | None = None,
+    stop: threading.Event | None = None,
+) -> list[tuple[str, bool, str]]:
+    """Push all clean, ahead, non-`upstream` repos in chronological order (newest first)."""
+    repos = list_git_repos_chronological(workspace)
+    ready = [r for r in repos if r["safe_to_push"]]
+    results: list[tuple[str, bool, str]] = []
+    if not ready:
+        if emit:
+            emit("[INFO] No clean [ahead] repos ready to push.", "info")
+        return results
+    for info in ready:
+        if stop and stop.is_set():
+            if emit:
+                emit("[WARN] Batch push cancelled by user.", "warn")
+            break
+        name = info["name"]
+        ok, msg = git_safe_push(info["path"])
+        results.append((name, ok, msg))
+        if emit:
+            emit(f"[{'OK' if ok else 'FAIL'}] {name} (↑{info['ahead']}): {msg}", "ok" if ok else "fail")
+    return results
 
 
 def git_merge_branch(repo: Path, source_branch: str, no_ff: bool = False) -> tuple[bool, str]:
@@ -1894,19 +2082,38 @@ def launch_gui(workspace: Path) -> int:
 
     def _open_git_actions() -> None:
         ws_path = Path(ws_var.get().strip() or str(DEFAULT_WORKSPACE))
-        repos = list_git_repos(ws_path)
-        if not repos:
+        repo_entries = list_git_repos_chronological(ws_path)
+        if not repo_entries:
             messagebox.showinfo("Git Actions", f"No Git repositories found in:\n{ws_path}")
             return
 
+        def _format_repo_label(info: dict) -> str:
+            tags: list[str] = []
+            if info["ahead"] > 0:
+                tags.append(f"↑{info['ahead']}")
+            if info["behind"] > 0:
+                tags.append(f"↓{info['behind']}")
+            if info["dirty"] > 0:
+                tags.append(f"{info['dirty']} dirty")
+            if not tags:
+                tags.append("clean")
+            return f"{info['name']}  [{' · '.join(tags)} | {info['last_label']}]"
+
+        label_to_name: dict[str, str] = {}
+        combo_values: list[str] = []
+        for entry in repo_entries:
+            lbl = _format_repo_label(entry)
+            label_to_name[lbl] = entry["name"]
+            combo_values.append(lbl)
+
         win = tk.Toplevel(root)
-        win.title("SOL Git Actions — Single Repo Workbench")
-        win.geometry("760x620")
-        win.minsize(640, 500)
+        win.title("SOL Git Actions — Chronological Workbench")
+        win.geometry("820x640")
+        win.minsize(680, 520)
         win.configure(bg=BG)
         win.transient(root)
 
-        repo_var = tk.StringVar(value=repos[0])
+        repo_var = tk.StringVar(value=combo_values[0])
         branch_var = tk.StringVar(value="")
         new_branch_var = tk.StringVar(value="")
         merge_branch_var = tk.StringVar(value="")
@@ -1914,17 +2121,21 @@ def launch_gui(workspace: Path) -> int:
         msg_var = tk.StringVar(value="")
         info_var = tk.StringVar(value="Loading…")
         file_vars: list[tuple[tk.BooleanVar, str]] = []
+        busy = {"flag": False}
 
         def _log(text: str, tag: str = "info") -> None:
             msg_queue.put((tag, f"[git-actions] {text}"))
 
+        def _cur_repo_name() -> str:
+            return label_to_name.get(repo_var.get(), repo_var.get())
+
         def _cur_repo() -> Path:
-            return ws_path / repo_var.get()
+            return ws_path / _cur_repo_name()
 
         hdr = tk.Frame(win, bg=PANEL, highlightthickness=1, highlightbackground=BORDER)
         hdr.pack(fill="x", padx=12, pady=(12, 8))
-        tk.Label(hdr, text="Repository:", bg=PANEL, fg=DIM, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(12, 6), pady=10)
-        repo_cb = ttk.Combobox(hdr, textvariable=repo_var, values=repos, state="readonly", width=34)
+        tk.Label(hdr, text="Repository (newest first):", bg=PANEL, fg=DIM, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(12, 6), pady=10)
+        repo_cb = ttk.Combobox(hdr, textvariable=repo_var, values=combo_values, state="readonly", width=44)
         repo_cb.pack(side="left", padx=(0, 8), pady=8)
 
         # Status line
@@ -1961,7 +2172,7 @@ def launch_gui(workspace: Path) -> int:
             if not name:
                 messagebox.showwarning("New Branch", "Enter a new branch name first.", parent=win)
                 return
-            if not messagebox.askyesno("Confirm New Branch", f"Create and switch to branch '{name}' in {repo_var.get()}?", parent=win):
+            if not messagebox.askyesno("Confirm New Branch", f"Create and switch to branch '{name}' in {_cur_repo_name()}?", parent=win):
                 return
             ok, out = git_create_or_switch_branch(_cur_repo(), name, create=True)
             _log(out, "ok" if ok else "fail")
@@ -1986,7 +2197,7 @@ def launch_gui(workspace: Path) -> int:
             if not src:
                 messagebox.showwarning("Merge Branch", "Select a source branch to merge.", parent=win)
                 return
-            if not messagebox.askyesno("Confirm Merge", f"Merge '{src}' into the current branch of {repo_var.get()}?", parent=win):
+            if not messagebox.askyesno("Confirm Merge", f"Merge '{src}' into the current branch of {_cur_repo_name()}?", parent=win):
                 return
             ok, out = git_merge_branch(_cur_repo(), src, no_ff=no_ff_var.get())
             _log(out, "ok" if ok else "fail")
@@ -2035,7 +2246,7 @@ def launch_gui(workspace: Path) -> int:
                 messagebox.showwarning("Commit", "Enter a commit message.", parent=win)
                 return
             preview = "\n".join(chosen[:10]) + ("\n…" if len(chosen) > 10 else "")
-            if not messagebox.askyesno("Confirm Commit", f"Commit {len(chosen)} file(s) in {repo_var.get()}?\n\n{preview}\n\nMessage: {msg}", parent=win):
+            if not messagebox.askyesno("Confirm Commit", f"Commit {len(chosen)} file(s) in {_cur_repo_name()}?\n\n{preview}\n\nMessage: {msg}", parent=win):
                 return
             ok, out = git_commit_selected(_cur_repo(), chosen, msg)
             _log(out, "ok" if ok else "fail")
@@ -2046,18 +2257,126 @@ def launch_gui(workspace: Path) -> int:
                 messagebox.showerror("Commit Failed", out, parent=win)
             refresh_repo()
 
-        def do_push() -> None:
-            if not messagebox.askyesno("Confirm Safe Push", f"Run pre-push secret/filename check and push current branch of {repo_var.get()}? (never --force)", parent=win):
-                return
-            ok, out = git_safe_push(_cur_repo())
-            _log(out, "ok" if ok else "fail")
-            status_var.set(out)
-            if not ok:
-                messagebox.showwarning("Push Blocked / Failed", out, parent=win)
-            refresh_repo()
+        def _set_busy(state: bool, text: str = "") -> None:
+            busy["flag"] = state
+            btn_state = "disabled" if state else "normal"
+            push_btn.configure(state=btn_state)
+            push_all_btn.configure(state=btn_state)
+            commit_btn.configure(state=btn_state)
+            refresh_btn.configure(state=btn_state)
+            if text:
+                info_var.set(text)
 
-        tk.Button(msg_row, text="Commit Selected", command=do_commit, bg="#0284c7", fg="white", relief="flat", font=("Segoe UI", 9, "bold"), padx=12, pady=4).pack(side="left", padx=(0, 6))
-        tk.Button(msg_row, text="⬆ Safe Push", command=do_push, bg="#0f766e", fg="white", relief="flat", font=("Segoe UI", 9, "bold"), padx=12, pady=4).pack(side="left")
+        def _reload_repo_list(keep_name: str | None = None) -> None:
+            entries = list_git_repos_chronological(ws_path)
+            label_to_name.clear()
+            new_values: list[str] = []
+            selected_lbl = ""
+            for entry in entries:
+                lbl = _format_repo_label(entry)
+                label_to_name[lbl] = entry["name"]
+                new_values.append(lbl)
+                if keep_name and entry["name"] == keep_name:
+                    selected_lbl = lbl
+            repo_cb["values"] = new_values
+            if selected_lbl:
+                repo_var.set(selected_lbl)
+            elif new_values:
+                repo_var.set(new_values[0])
+
+        def do_push() -> None:
+            if busy["flag"]:
+                return
+            rname = _cur_repo_name()
+            rpath = _cur_repo()
+            if not messagebox.askyesno("Confirm Safe Push", f"Run pre-push secret/filename check and push current branch of {rname}? (never --force)", parent=win):
+                return
+            _set_busy(True, f"Pushing {rname}…")
+
+            def _worker() -> None:
+                ok, out = git_safe_push(rpath)
+
+                def _done() -> None:
+                    _set_busy(False)
+                    _log(f"{rname}: {out}", "ok" if ok else "fail")
+                    status_var.set(out)
+                    if not ok:
+                        messagebox.showwarning("Push Blocked / Failed", out, parent=win)
+                    _reload_repo_list(keep_name=rname)
+                    refresh_repo()
+
+                win.after(0, _done)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        def do_push_all() -> None:
+            if busy["flag"]:
+                return
+            _set_busy(True, "Scanning workspace repos for ready pushes…")
+
+            def _scan_worker() -> None:
+                entries = list_git_repos_chronological(ws_path)
+                ready = [e for e in entries if e["safe_to_push"]]
+                held = [e for e in entries if e["ahead"] > 0 and not e["safe_to_push"]]
+
+                def _confirm_and_push() -> None:
+                    if not ready:
+                        _set_busy(False)
+                        lines = ["No clean [ahead] repos are ready to push."]
+                        if held:
+                            lines.append("\nHeld back (commit or resolve manually first):")
+                            for h in held[:12]:
+                                lines.append(f"  • {h['name']} (↑{h['ahead']}): {h['hold_reason']}")
+                        messagebox.showinfo("Push All Ready", "\n".join(lines), parent=win)
+                        refresh_repo()
+                        return
+                    lines = [f"Push {len(ready)} clean repo(s) in chronological order (newest first)?\n"]
+                    for r in ready:
+                        lines.append(f"  • {r['name']} ({r['branch']} ↑{r['ahead']}, {r['last_label']})")
+                    if held:
+                        lines.append(f"\nHeld back ({len(held)}):")
+                        for h in held[:8]:
+                            lines.append(f"  • {h['name']} (↑{h['ahead']}): {h['hold_reason']}")
+                    if not messagebox.askyesno("Confirm Push All Ready", "\n".join(lines), parent=win):
+                        _set_busy(False)
+                        refresh_repo()
+                        return
+
+                    _set_busy(True, f"Pushing {len(ready)} repo(s) (newest first)…")
+
+                    def _push_worker() -> None:
+                        results = git_push_all_ready(
+                            ws_path,
+                            emit=lambda text, tag="info": msg_queue.put((tag, f"[push-all] {text}")),
+                        )
+
+                        def _finish() -> None:
+                            _set_busy(False)
+                            ok_n = sum(1 for _, ok, _ in results if ok)
+                            fail_n = len(results) - ok_n
+                            summary = [f"Pushed {ok_n}/{len(results)} repo(s) successfully."]
+                            if fail_n:
+                                summary.append(f"\nFailed / blocked ({fail_n}):")
+                                for name, ok, msg in results:
+                                    if not ok:
+                                        summary.append(f"  • {name}: {msg}")
+                            status_var.set(f"Push All done: {ok_n} ok, {fail_n} failed.")
+                            messagebox.showinfo("Push All Complete", "\n".join(summary), parent=win)
+                            _reload_repo_list(keep_name=_cur_repo_name())
+                            refresh_repo()
+
+                        win.after(0, _finish)
+
+                    threading.Thread(target=_push_worker, daemon=True).start()
+
+                win.after(0, _confirm_and_push)
+
+            threading.Thread(target=_scan_worker, daemon=True).start()
+
+        commit_btn = tk.Button(msg_row, text="Commit Selected", command=do_commit, bg="#0284c7", fg="white", relief="flat", font=("Segoe UI", 9, "bold"), padx=12, pady=4)
+        commit_btn.pack(side="left", padx=(0, 6))
+        push_btn = tk.Button(msg_row, text="⬆ Safe Push", command=do_push, bg="#0f766e", fg="white", relief="flat", font=("Segoe UI", 9, "bold"), padx=12, pady=4)
+        push_btn.pack(side="left")
 
         def refresh_repo(*_args: object) -> None:
             details = get_repo_git_details(_cur_repo())
@@ -2089,7 +2408,10 @@ def launch_gui(workspace: Path) -> int:
                     font=("Consolas", 9), anchor="w",
                 ).pack(fill="x", padx=6, pady=1)
 
-        tk.Button(hdr, text="⟳ Refresh", command=refresh_repo, bg=CARD, fg=FG, relief="flat", padx=10, pady=4).pack(side="left")
+        refresh_btn = tk.Button(hdr, text="⟳ Refresh", command=lambda: (_reload_repo_list(keep_name=_cur_repo_name()), refresh_repo()), bg=CARD, fg=FG, relief="flat", padx=10, pady=4)
+        refresh_btn.pack(side="left", padx=(0, 8))
+        push_all_btn = tk.Button(hdr, text="⬆ Push All Ready", command=do_push_all, bg="#0f766e", fg="white", relief="flat", font=("Segoe UI", 9, "bold"), padx=10, pady=4, cursor="hand2")
+        push_all_btn.pack(side="left")
         repo_cb.bind("<<ComboboxSelected>>", refresh_repo)
         refresh_repo()
 

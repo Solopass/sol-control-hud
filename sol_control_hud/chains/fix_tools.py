@@ -97,7 +97,8 @@ def fingerprint(repo: str | Path) -> dict:
     """[R1] What the lane must never change in the main checkout (its own ai/* branches don't count)."""
     refs = [ln for ln in git(repo, "for-each-ref", "--format=%(refname) %(objectname)").stdout.splitlines()
             if not ln.startswith("refs/heads/ai/")]               # every ref (branches, remotes, tags), minus our own
-    gitdir = Path(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip())
+    raw_gitdir = git(repo, "rev-parse", "--git-common-dir").stdout.strip()
+    gitdir = Path(raw_gitdir) if Path(raw_gitdir).is_absolute() and Path(raw_gitdir).exists() else (Path(repo) / raw_gitdir).resolve()
     guarded = [gitdir / "config"] + (sorted((gitdir / "hooks").glob("*")) if (gitdir / "hooks").exists() else [])
     files = {}
     for f in guarded:                                              # remotes, core.hooksPath and hooks are how test code could stay behind

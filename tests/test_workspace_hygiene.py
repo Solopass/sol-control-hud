@@ -297,3 +297,121 @@ def test_hygiene_button_wired_in_hud_static() -> None:
     assert 'id="qbHygieneBtn"' in html
     assert "open_hygiene" in header_js
     assert 'action == "open_hygiene"' in hub_actions
+
+
+def test_parse_porcelain_branch_and_quoted_spaces(tmp_path: Path) -> None:
+    assert wh._parse_porcelain_branch("## No commits yet on main") == ("main", 0, 0)
+    assert wh._parse_porcelain_branch("## HEAD (no branch)") == ("HEAD (detached)", 0, 0)
+    assert wh._parse_porcelain_branch("## main...origin/main [ahead 3, behind 1]") == ("main", 3, 1)
+
+    repo = tmp_path / "space-repo"
+    subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True, capture_output=True)
+    (repo / "my spaced file.txt").write_text("hello\n", encoding="utf-8")
+    details = wh.get_repo_git_details(repo)
+    assert details["branch"] == "main"
+    assert ("??", "my spaced file.txt") in details["files"]
+    ok, _ = wh.git_commit_selected(repo, ["my spaced file.txt"], "add spaced file")
+    assert ok
+
+
+def test_git_safe_push_blocks_upstream_handles_timeout_and_mismatch(tmp_path: Path) -> None:
+    repo = tmp_path / "upstream-only"
+    _init_repo(repo)
+    subprocess.run(["git", "-C", str(repo), "remote", "add", "upstream", "https://example.com/other.git"], check=True, capture_output=True)
+    ok, out = wh.git_safe_push(repo)
+    assert not ok and "upstream" in out.lower()
+
+    # Origin remote + timeout handling + mismatched local/remote branch refspec
+    repo2 = tmp_path / "mismatch"
+    _init_repo(repo2)
+    (repo2 / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo2), "add", "README.md"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo2), "commit", "-m", "init"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo2), "remote", "add", "origin", "https://example.com/me.git"], check=True, capture_output=True)
+    real_git = wh._git
+    push_calls: list[tuple[str, ...]] = []
+
+    def _timeout_git(r: Path, *args: str, timeout: float = 12.0):
+        if args and args[0] == "push":
+            raise subprocess.TimeoutExpired(cmd=["git", *args], timeout=timeout)
+        return real_git(r, *args, timeout=timeout)
+
+    wh._git = _timeout_git  # type: ignore[assignment]
+    try:
+        ok, out = wh.git_safe_push(repo2)
+        assert not ok and "timed out" in out.lower()
+    finally:
+        wh._git = real_git  # type: ignore[assignment]
+
+    def _mismatch_git(r: Path, *args: str, timeout: float = 12.0):
+        if args and args[0] == "rev-parse" and "@{u}" in args:
+            return subprocess.CompletedProcess(["git", *args], 0, stdout="origin/main\n", stderr="")
+        if args and args[0] == "rev-parse" and "HEAD" in args:
+            return subprocess.CompletedProcess(["git", *args], 0, stdout="master\n", stderr="")
+        if args and args[0] == "push":
+            push_calls.append(args)
+            return subprocess.CompletedProcess(["git", *args], 0, stdout="", stderr="master -> main\n")
+        return real_git(r, *args, timeout=timeout)
+
+    wh._git = _mismatch_git  # type: ignore[assignment]
+    try:
+        ok, out = wh.git_safe_push(repo2)
+        assert ok, out
+        assert push_calls == [("push", "origin", "master:main")]
+    finally:
+        wh._git = real_git  # type: ignore[assignment]
+
+
+def test_list_chronological_and_push_all_ready(tmp_path: Path) -> None:
+    import os
+
+    older = tmp_path / "older-repo"
+    newer = tmp_path / "newer-repo"
+    dirty = tmp_path / "dirty-repo"
+    for r in (older, newer, dirty):
+        _init_repo(r)
+        (r / "README.md").write_text("init\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(r), "add", "README.md"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(r), "commit", "-m", "init"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(r), "remote", "add", "origin", f"https://example.com/{r.name}.git"], check=True, capture_output=True)
+
+    # Make older/newer files have distinct mtimes after making dirty file newest
+    (dirty / "wip.txt").write_text("wip\n", encoding="utf-8")
+    os.utime(dirty / "wip.txt", (2_000_000_000, 2_000_000_000))
+
+    real_details = wh.get_repo_git_details
+    real_git = wh._git
+    pushed: list[str] = []
+
+    def _fake_details(r: Path) -> dict:
+        d = real_details(r)
+        if r == newer:
+            d["ahead"] = 2
+            d["last_ts"] = 1_900_000_000.0
+        elif r == older:
+            d["ahead"] = 1
+            d["last_ts"] = 1_800_000_000.0
+        elif r == dirty:
+            d["ahead"] = 1
+            d["last_ts"] = 2_000_000_000.0
+        return d
+
+    def _fake_git(r: Path, *args: str, timeout: float = 12.0):
+        if args and args[0] == "push":
+            pushed.append(r.name)
+            return subprocess.CompletedProcess(["git", *args], 0, stdout="", stderr="ok\n")
+        return real_git(r, *args, timeout=timeout)
+
+    wh.get_repo_git_details = _fake_details  # type: ignore[assignment]
+    wh._git = _fake_git  # type: ignore[assignment]
+    try:
+        ordered = wh.list_git_repos_chronological(tmp_path)
+        assert [x["name"] for x in ordered] == ["dirty-repo", "newer-repo", "older-repo"]
+        results = wh.git_push_all_ready(tmp_path)
+        assert pushed == ["newer-repo", "older-repo"]
+        assert [(n, ok) for n, ok, _ in results] == [("newer-repo", True), ("older-repo", True)]
+    finally:
+        wh.get_repo_git_details = real_details  # type: ignore[assignment]
+        wh._git = real_git  # type: ignore[assignment]
