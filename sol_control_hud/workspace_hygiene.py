@@ -2294,6 +2294,32 @@ def git_safe_push(repo: Path) -> tuple[bool, str]:
     return True, (out_lines[-1] if out_lines else "Pushed cleanly.")
 
 
+def git_safe_pull(repo: Path) -> tuple[bool, str]:
+    """Pull fast-forward-only updates from the configured upstream branch (never merges/rebases)."""
+    if not repo.is_dir():
+        return False, f"Not a directory: {repo}"
+    try:
+        br = _git(repo, "rev-parse", "--abbrev-ref", "HEAD", timeout=5.0)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return False, f"git rev-parse failed: {exc}"
+    branch = br.stdout.strip() if br.returncode == 0 else ""
+    if not branch or branch == "HEAD":
+        return False, "Cannot pull into detached HEAD."
+    upstream = _get_upstream_ref(repo)
+    if upstream is None:
+        return False, f"Branch '{branch}' has no upstream tracking branch configured."
+    try:
+        res = _git(repo, "pull", "--ff-only", timeout=60.0)
+    except subprocess.TimeoutExpired:
+        return False, "git pull timed out after 60 s."
+    except OSError as exc:
+        return False, f"git pull failed to launch: {exc}"
+    if res.returncode != 0:
+        return False, _compact_git_output(res.stderr or res.stdout or "git pull --ff-only failed")
+    out_lines = (res.stdout or res.stderr or "Already up to date.").strip().splitlines()
+    return True, (out_lines[-1] if out_lines else "Already up to date.")
+
+
 def git_push_all_ready(
     workspace: Path,
     emit: EmitFn | None = None,
@@ -2670,6 +2696,7 @@ def launch_gui(workspace: Path) -> int:
             btn_state = "disabled" if state else "normal"
             cb_state = "disabled" if (state or not label_to_name) else "readonly"
             repo_cb.configure(state=cb_state)
+            pull_btn.configure(state=btn_state if label_to_name else "disabled")
             push_btn.configure(state=btn_state if label_to_name else "disabled")
             commit_push_btn.configure(state=btn_state if label_to_name else "disabled")
             push_all_btn.configure(state=btn_state if label_to_name else "disabled")
@@ -2853,6 +2880,32 @@ def launch_gui(workspace: Path) -> int:
 
             threading.Thread(target=_worker, daemon=True).start()
 
+        def do_pull() -> None:
+            if busy["flag"]:
+                return
+            rname = _cur_repo_name()
+            if not rname:
+                return
+            rpath = _cur_repo()
+            if not messagebox.askyesno("Confirm Safe Pull", f"Run `git pull --ff-only` on {rname}? (refuses to overwrite conflicting local work)", parent=win):
+                return
+            _set_busy(True, f"Pulling {rname}…")
+
+            def _worker() -> None:
+                ok, out = git_safe_pull(rpath)
+
+                def _done() -> None:
+                    _set_busy(False)
+                    _log(f"{rname} pull: {out}", "ok" if ok else "fail")
+                    status_var.set(out)
+                    if not ok:
+                        messagebox.showwarning("Pull Stopped / Failed", out, parent=win)
+                    _reload_repo_list_async(keep_name=rname)
+
+                _safe_after(_done)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
         def do_push() -> None:
             if busy["flag"]:
                 return
@@ -2946,6 +2999,8 @@ def launch_gui(workspace: Path) -> int:
         commit_btn.pack(side="left", padx=(0, 6))
         commit_push_btn = tk.Button(msg_row, text="Commit & Push", command=do_commit_and_push, bg="#0369a1", fg="white", relief="flat", font=("Segoe UI", 9, "bold"), padx=10, pady=4, state="disabled")
         commit_push_btn.pack(side="left", padx=(0, 6))
+        pull_btn = tk.Button(msg_row, text="⬇ Pull", command=do_pull, bg="#334155", fg="white", relief="flat", font=("Segoe UI", 9, "bold"), padx=10, pady=4, state="disabled")
+        pull_btn.pack(side="left", padx=(0, 6))
         push_btn = tk.Button(msg_row, text="⬆ Safe Push", command=do_push, bg="#0f766e", fg="white", relief="flat", font=("Segoe UI", 9, "bold"), padx=10, pady=4, state="disabled")
         push_btn.pack(side="left")
 
@@ -3277,10 +3332,30 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--apply", action="store_true", help="Apply changes for CONFIRM scripts (default is dry-run preview)")
     parser.add_argument("--init-ignore", action="store_true", help="Create a starter git-ignored data/hygiene-ignore.json allowlist")
     parser.add_argument("--save-report", action="store_true", help="Run full read-only audit and save data/hygiene-latest.{json,md}")
+    parser.add_argument("--commit", dest="commit_repo", metavar="REPO_PATH", help="Commit selected files in REPO_PATH (requires --message and --files)")
+    parser.add_argument("--message", "-m", dest="commit_msg", metavar="MSG", help="Commit message for --commit")
+    parser.add_argument("--files", nargs="+", metavar="PATH", help="Relative file path(s) to commit with --commit")
+    parser.add_argument("--push", dest="push_repo", metavar="REPO_PATH", help="Run secret/filename/upstream checks and push REPO_PATH (never --force)")
+    parser.add_argument("--pull", dest="pull_repo", metavar="REPO_PATH", help="Run git pull --ff-only on REPO_PATH")
     parser.add_argument("--format", choices=("text", "json", "markdown"), default="text", help="Output format for report/score exports")
     args = parser.parse_args(argv)
 
     workspace = Path(args.workspace)
+    if args.commit_repo:
+        if not args.commit_msg or not args.files:
+            print("Error: --commit requires both --message and --files.", file=sys.stderr)
+            return 2
+        ok, msg = git_commit_selected(Path(args.commit_repo), args.files, args.commit_msg)
+        print(f"[{'OK' if ok else 'FAIL'}] {msg}")
+        return 0 if ok else 1
+    if args.push_repo:
+        ok, msg = git_safe_push(Path(args.push_repo))
+        print(f"[{'OK' if ok else 'FAIL'}] {msg}")
+        return 0 if ok else 1
+    if args.pull_repo:
+        ok, msg = git_safe_pull(Path(args.pull_repo))
+        print(f"[{'OK' if ok else 'FAIL'}] {msg}")
+        return 0 if ok else 1
     if args.init_ignore:
         target, created = init_allowlist_file()
         print(f"{'Created' if created else 'Already exists'}: {target}")

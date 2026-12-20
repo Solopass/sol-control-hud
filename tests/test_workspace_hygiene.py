@@ -538,3 +538,45 @@ def test_file_diff_preview_and_batch_commit_gitignore(tmp_path: Path) -> None:
     assert wh.get_repo_git_details(gi_only)["files"] == []
     # mixed repo was untouched
     assert len(wh.get_repo_git_details(mixed)["files"]) == 2
+
+
+def test_git_safe_pull_and_cli_commit_push_pull(tmp_path: Path, capsys) -> None:
+    repo = tmp_path / "r"
+    _init_repo(repo)
+    (repo / "a.txt").write_text("one\n", encoding="utf-8")
+
+    # --commit missing required args returns 2
+    assert wh.main(["--commit", str(repo)]) == 2
+
+    # --commit with valid args commits only that file
+    assert wh.main(["--commit", str(repo), "-m", "add a", "--files", "a.txt"]) == 0
+    assert "a.txt" not in [rel for _, rel in wh.get_repo_git_details(repo)["files"]]
+
+    # --pull with no upstream refuses cleanly
+    assert wh.main(["--pull", str(repo)]) == 1
+    out = capsys.readouterr().out
+    assert "no upstream" in out.lower()
+
+    # --pull calls git pull --ff-only when upstream exists
+    real_git = wh._git
+    calls: list[tuple[str, ...]] = []
+
+    def _fake_git(r: Path, *args: str, timeout: float = 12.0):
+        calls.append(args)
+        if args and args[0] == "rev-parse" and "@{u}" in args:
+            return subprocess.CompletedProcess(["git", *args], 0, stdout="origin/main\n", stderr="")
+        if args and args[0] == "pull":
+            return subprocess.CompletedProcess(["git", *args], 0, stdout="Already up to date.\n", stderr="")
+        return real_git(r, *args, timeout=timeout)
+
+    wh._git = _fake_git  # type: ignore[assignment]
+    try:
+        ok, msg = wh.git_safe_pull(repo)
+        assert ok and "up to date" in msg.lower()
+        assert ("pull", "--ff-only") in calls
+    finally:
+        wh._git = real_git  # type: ignore[assignment]
+
+    # --push blocks repo with no remote
+    assert wh.main(["--push", str(repo)]) == 1
+    assert "no git remote" in capsys.readouterr().out.lower()
