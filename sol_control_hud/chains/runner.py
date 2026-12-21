@@ -360,7 +360,7 @@ class Runner:
                     continue
                 self.store.event(run_id, "attempt", step.id, model=model, attempt=attempt, ok=True, completion_tokens=result.completion_tokens)
                 if step.critic:
-                    output = self._critic_round(run_id, step, model, first, output, budget)
+                    output = self._critic_round(run_id, step, model, first, output, budget, task=task_desc)
                 if step.compact and isinstance(output, str):
                     limit = int(step.compact) if isinstance(step.compact, int) and step.compact > 0 else 2000
                     if len(output) > limit:
@@ -375,19 +375,21 @@ class Runner:
     CRITIC_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["pass", "problems"],
                      "properties": {"pass": {"type": "boolean"}, "problems": {"type": "array", "items": {"type": "string"}}}}
 
-    def _critic_round(self, run_id: int, step: Step, model: str, first: list[dict], output, budget: int):
+    def _critic_round(self, run_id: int, step: Step, model: str, first: list[dict], output, budget: int,
+                      task: str | None = None):
         """Phase 5 critic: another look grades the answer against the criteria; a failing answer goes back once.
         Bounded: at most one critique and one improved answer; the improved answer is kept even if still imperfect."""
         critic_model = step.critic.get("model") or model
         answer = output if isinstance(output, str) else json.dumps(output, ensure_ascii=False)
-        task = next((m["content"] for m in reversed(first) if m["role"] == "user"), "")
+        task_text = next((m["content"] for m in reversed(first) if m["role"] == "user"), "")
         ask = [{"role": "system", "content": "You are a strict reviewer. Judge only against the criteria. Reply as JSON."},
-               {"role": "user", "content": f"Criteria:\n{step.critic['criteria']}\n\nThe task was:\n{task[:6000]}\n\n"
+               {"role": "user", "content": f"Criteria:\n{step.critic['criteria']}\n\nThe task was:\n{task_text[:6000]}\n\n"
                                            f"The answer:\n{answer[:12000]}\n\nDoes the answer meet every criterion? "
                                            f"List the concrete problems (empty list if it passes)."}]
         verdict_step = Step(id=step.id, model=critic_model, prompt="", schema=self.CRITIC_SCHEMA, max_tokens=4000)
+        critic_task = f"{task or f'Run {run_id} · {step.id}'} (critic)"
         try:
-            verdict = json.loads(self._chat(run_id, verdict_step, critic_model, ask, 1).content)
+            verdict = json.loads(self._chat(run_id, verdict_step, critic_model, ask, 1, task=critic_task).content)
         except (ValueError, TypeError):
             self.store.event(run_id, "critic", step.id, ok=None, reason="the critic's reply wasn't readable; answer kept")
             return output
@@ -400,7 +402,7 @@ class Runner:
                          {"role": "user", "content": f"A reviewer found these problems: {problems}\n"
                                                      f"Write the whole answer again with them fixed, following the original instructions. "
                                                      f"Reply with only the corrected answer: no comments about the review or the changes."}]
-        result = self._chat(run_id, step, model, retry, 99, max_tokens=budget)
+        result = self._chat(run_id, step, model, retry, 99, max_tokens=budget, task=f"{task or f'Run {run_id} · {step.id}'} (revision)")
         try:
             improved = self._accept(step, result)
         except StepFailure as e:

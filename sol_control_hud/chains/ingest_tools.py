@@ -298,7 +298,7 @@ def _router_chat(model: str, messages: list[dict], schema: dict, abort: Callable
         raise Interrupted("aborted")
     try:
         with gpu_lock("inbox ingest", should_stop=abort):
-            return RouterClient().chat(model, messages, schema=schema, max_tokens=3000).content
+            return RouterClient().chat(model, messages, schema=schema, max_tokens=3000, task="Inbox ingest").content
     except (LockTimeout, Cancelled, ModelUnavailable) as e:
         raise Interrupted(str(e) or type(e).__name__) from e
 

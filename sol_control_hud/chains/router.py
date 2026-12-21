@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -239,6 +240,26 @@ class RouterClient:
                 swallow.note("router._publish_thought")
 
         _publish_thought(True, "thinking" if reasoning != "off" else "generating")
+        # Keep live_thought.json fresh while waiting for model load / long prompt eval
+        # (ai_ops marks thoughts stale after 45s with no update).
+        hb_stop = threading.Event()
+        hb_lock = threading.Lock()
+        current_phase = "thinking" if reasoning != "off" else "generating"
+
+        def _publish_thought_locked(active: bool, ph: str | None = None) -> None:
+            nonlocal current_phase
+            with hb_lock:
+                if ph is not None:
+                    current_phase = ph
+                _publish_thought(active, ph)
+
+        def _heartbeat() -> None:
+            while not hb_stop.wait(10.0):
+                with hb_lock:
+                    _publish_thought(True, None if pieces else current_phase)
+
+        hb_thread = threading.Thread(target=_heartbeat, name="router-thought-hb", daemon=True)
+        hb_thread.start()
         final_phase = "done"
         retries_50x = 3
         try:
@@ -249,7 +270,7 @@ class RouterClient:
                         if r.status_code in (502, 503):  # the model is (un)loading or the router is switching presets
                             if retries_50x > 0:
                                 retries_50x -= 1
-                                _publish_thought(True, "switching")
+                                _publish_thought_locked(True, "switching")
                                 time.sleep(3.0)
                                 continue
                             raise ModelUnavailable(f"the engine is busy switching models (HTTP {r.status_code}); try again shortly")
@@ -279,7 +300,7 @@ class RouterClient:
                             finish = choice.get("finish_reason") or finish
                         now = time.monotonic()
                         if now - last_thought_write >= 0.2:
-                            _publish_thought(True)
+                            _publish_thought_locked(True)
                             last_thought_write = now
                         if on_progress and now - last >= 5:
                             on_progress(pieces); last = now
@@ -299,7 +320,9 @@ class RouterClient:
                 final_phase = "error"
             raise
         finally:
-            _publish_thought(False, final_phase)
+            hb_stop.set()
+            hb_thread.join(timeout=1.0)
+            _publish_thought_locked(False, final_phase)
         final_th, final_cnt, _ = _get_thinking_and_content()
         return ChatResult(content=final_cnt, finish_reason=finish, prompt_tokens=usage.get("prompt_tokens"),
                           completion_tokens=usage.get("completion_tokens"), thinking=final_th, model=engine_model)

@@ -133,3 +133,55 @@ def test_sample_ai_ops_aggregate(tmp_path):
     assert ops["thinking"]["active"] is True
     assert "Reviewing ast nodes" in ops["thinking"]["text"]
     assert ops["thinking"]["tokens"] == 88
+
+
+def test_router_heartbeat_keeps_live_thought_fresh(monkeypatch):
+    import threading
+    import httpx
+    from sol_control_hud.chains import router
+
+    published: list[dict] = []
+    hb_seen = threading.Event()
+
+    def fake_write(data, *a, **k):
+        published.append(dict(data))
+        if len(published) >= 2 and data.get("active"):
+            hb_seen.set()
+
+    # Speed up the heartbeat wait for the test without touching real threads/sleeps elsewhere
+    real_event = threading.Event
+
+    class FastWaitEvent(real_event):
+        def wait(self, timeout=None):
+            return super().wait(0.05 if timeout == 10.0 else timeout)
+
+    monkeypatch.setattr(ai_ops, "write_live_thought", fake_write)
+    monkeypatch.setattr(router.threading, "Event", FastWaitEvent)
+
+    class SlowFirstByte(httpx.SyncByteStream):
+        def __iter__(self):
+            hb_seen.wait(timeout=1.0)
+            yield b'data: {"choices":[{"delta":{"reasoning_content":"step 1"}}]}\n\n'
+            yield b'data: {"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}\n\n'
+            yield b'data: [DONE]\n\n'
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/models":
+            return httpx.Response(200, json={"data": [{"id": "sol-long", "status": {"value": "loaded"}}]})
+        return httpx.Response(200, stream=SlowFirstByte())
+
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    try:
+        with router.RouterClient(registry={}, http=http) as rc:
+            res = rc.chat("sol-long", [{"role": "user", "content": "hi"}], task="Daily work summary · test")
+    finally:
+        http.close()
+
+    assert hb_seen.is_set(), "heartbeat should refresh live_thought.json before first SSE chunk"
+    assert published[0]["active"] is True
+    assert published[0]["task"] == "Daily work summary · test"
+    assert published[1]["active"] is True
+    assert published[1]["updated_at"] >= published[0]["updated_at"]
+    assert published[-1]["active"] is False
+    assert published[-1]["phase"] == "done"
+    assert res.content == "done"

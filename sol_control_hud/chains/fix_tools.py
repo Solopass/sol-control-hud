@@ -978,7 +978,7 @@ def router_propose(model: str, abort=None):
         from .gpulock import LockTimeout, gpu_lock
         try:
             with gpu_lock("fix attempt", should_stop=stop_cb):
-                return client.chat(model, messages, schema=EDIT_SCHEMA, max_tokens=4096).content
+                return client.chat(model, messages, schema=EDIT_SCHEMA, max_tokens=4096, task="Fix queue · propose edit").content
         except (LockTimeout, Cancelled, ModelUnavailable) as e:
             raise Aborted(str(e) or type(e).__name__) from e
     return propose

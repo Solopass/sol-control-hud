@@ -134,9 +134,10 @@ function renderAiThinking(p) {
   const sp = ops.speed || {};
   const th = ops.thinking || {};
 
+  const ch = p.chains?.running;
   const abortBtn = $('thinkAbortBtn');
   if (abortBtn) {
-    abortBtn.hidden = !(th.active || ops.active);
+    abortBtn.hidden = !(th.active || ops.active || ch);
   }
 
   const modelName = ops.model || p.snapshot?.ai_model || '–';
@@ -144,10 +145,12 @@ function renderAiThinking(p) {
   if (badge) badge.textContent = modelName;
 
   const pill = $('thinkPhasePill');
-  const phase = ops.phase || 'idle';
+  const phase = (th.active || ops.active)
+    ? (ops.phase || 'generating')
+    : (ch ? (ch.waiting ? 'waiting' : 'running') : 'idle');
   if (pill) {
     pill.textContent = phase;
-    pill.className = `pill ${phase === 'thinking' ? 'waiting think-pulse' : (phase === 'generating' || phase === 'answering' ? 'done' : '')}`;
+    pill.className = `pill ${['thinking', 'switching', 'escalating'].includes(phase) ? 'waiting think-pulse' : (phase === 'waiting' ? 'warn' : (['generating', 'answering', 'running'].includes(phase) ? 'done' : ''))}`;
   }
 
   const genVal = sp.tg_tps != null ? sp.tg_tps : (sp.eval_tps != null ? sp.eval_tps : '–');
@@ -167,10 +170,10 @@ function renderAiThinking(p) {
   const draftRateEl = $('thinkDraftRate');
   if (draftRateEl) draftRateEl.innerHTML = `${draftVal}${draftMean}`;
 
-  const ch = p.chains?.running;
   let taskDesc = ops.task;
   if (!taskDesc && ch) {
-    taskDesc = `${ch.chain} · ${ch.step_name || 'step ' + ch.step} (${ch.item || ch.done}/${ch.items || ch.total})`;
+    const itemInfo = ch.items ? ` (${ch.item || 1}/${ch.items})` : (ch.total ? ` (${ch.done || 0}/${ch.total})` : '');
+    taskDesc = `${ch.chain} · ${ch.step_name || 'step ' + (ch.step || 1)}${itemInfo}`;
   }
   const taskDescEl = $('thinkTaskDesc');
   if (taskDescEl) taskDescEl.textContent = taskDesc || (ops.active ? 'Inferring…' : 'idle');
@@ -188,6 +191,15 @@ function renderAiThinking(p) {
       if (th.phase === 'thinking') {
         statusEl.textContent = `Thinking (inner reasoning)${elapsed ? ` · ${elapsed}s` : ''}…`;
         statusEl.style.color = 'var(--purple)';
+      } else if (th.phase === 'switching') {
+        statusEl.textContent = `Switching model${elapsed ? ` · ${elapsed}s` : ''}…`;
+        statusEl.style.color = 'var(--amber)';
+      } else if (th.phase === 'escalating') {
+        statusEl.textContent = `Escalating to larger context${elapsed ? ` · ${elapsed}s` : ''}…`;
+        statusEl.style.color = 'var(--amber)';
+      } else if (th.phase === 'generating') {
+        statusEl.textContent = `Generating${elapsed ? ` · ${elapsed}s` : ''}…`;
+        statusEl.style.color = 'var(--cyan)';
       } else {
         const thoughtInfo = th.thinking_s ? `Thought ${th.thinking_s}s · ` : '';
         statusEl.textContent = `${thoughtInfo}Answering${elapsed ? ` · ${elapsed}s` : ''}…`;
@@ -196,6 +208,10 @@ function renderAiThinking(p) {
       termCode.className = th.phase === 'thinking' ? 'is-thinking' : 'is-answering';
       if (th.text || th.preview) {
         setHTML(termCode, formatThinkingHtml(th.text, th.preview, th.phase === 'thinking', th.thinking_s));
+      } else if (th.phase === 'switching') {
+        termCode.textContent = `Switching router to ${modelName}…`;
+      } else if (th.phase === 'generating') {
+        termCode.textContent = `Waiting for first token from ${modelName}…`;
       } else {
         termCode.textContent = 'Generating reasoning tokens…';
       }
@@ -205,7 +221,19 @@ function renderAiThinking(p) {
       termCode.className = '';
       const spInfo = sp.tg_tps ? `${sp.tg_tps} tok/s` : (sp.prompt_tps ? `prompt eval: ${sp.prompt_tps} tok/s` : '');
       termCode.textContent = `Generating with ${ops.model || 'local model'}${spInfo ? ` at ${spInfo}` : ''}...\n(Inference active on port ${ops.port || ':11440'})`;
-    } else if (th.text && isRecent) {
+    } else if (ch) {
+      if (ch.waiting) {
+        statusEl.textContent = `Scheduled chain waiting · ${ch.chain}`;
+        statusEl.style.color = 'var(--amber)';
+        termCode.className = '';
+        termCode.textContent = `⏸ ${ch.chain} is waiting:\n${ch.waiting}`;
+      } else {
+        statusEl.textContent = `Running chain · ${ch.chain}`;
+        statusEl.style.color = 'var(--cyan)';
+        termCode.className = '';
+        termCode.textContent = `▶ Executing "${ch.step_name || 'step ' + (ch.step || 1)}" in ${ch.chain}...\n(Waiting for model output or tool step)`;
+      }
+    } else if ((th.text || th.preview) && isRecent) {
       const thoughtInfo = th.thinking_s ? `Thought ${th.thinking_s}s · ` : '';
       statusEl.textContent = `Completed reasoning session (${thoughtInfo}${agoShort(th.updated_at || Date.now() / 1000)})`;
       statusEl.style.color = 'var(--dim)';
