@@ -26,15 +26,52 @@ DENIED_LOG = LLM_DIR / "vram-denied.jsonl"
 HUD_SNAPSHOT_URL = os.environ.get("SOL_HUD_SNAPSHOT", "http://127.0.0.1:7900/api/snapshot")
 ABORT_FLAG = LLM_DIR / "abort_inference.flag"
 # Normal decode speeds (tok/s), matching OBVLT tools/ai-slow-check.ps1.
-EXPECTED_TPS = {
+# Fallback defaults; kept in sync with D:\OBVLT\tools\models.json (single source of truth).
+_DEFAULT_EXPECTED_TPS = {
     "sol-fast": 130.0,
     "sol-vision": 130.0,
     "sol-desk": 130.0,
     "sol-qwen9b": 130.0,
     "sol-smart": 33.0,
+    "sol-smart-vision": 33.0,
     "sol-long": 33.0,
     "sol-qwen4": 33.0,
 }
+_DEFAULT_CPU_MOE = {
+    "sol-smart",
+    "sol-smart-vision",
+    "sol-long",
+    "sol-qwen4",
+    "sol-specialist",
+    "sol-coder",
+    "sol-coder-next",
+}
+
+
+def _registry_tables() -> tuple[dict[str, float], set[str]]:
+    tps = dict(_DEFAULT_EXPECTED_TPS)
+    moe = set(_DEFAULT_CPU_MOE)
+    reg = load_registry()
+    if reg:
+        for name, cfg in reg.items():
+            if not isinstance(cfg, dict):
+                continue
+            if cfg.get("expected_tps") is not None:
+                tps[name] = float(cfg["expected_tps"])
+                for alias in cfg.get("aliases") or []:
+                    tps[alias] = float(cfg["expected_tps"])
+            if "cpu_moe" in cfg:
+                if cfg["cpu_moe"]:
+                    moe.add(name)
+                    moe.update(cfg.get("aliases") or [])
+                else:
+                    moe.discard(name)
+                    for alias in cfg.get("aliases") or []:
+                        moe.discard(alias)
+    return tps, moe
+
+
+EXPECTED_TPS, CPU_MOE_MODELS = _registry_tables()
 MIN_SPEED_FRACTION = 0.6  # deny when slowed by more than 40%
 SPILL_SHARED_GB = 1.0
 DESK_FALLBACK = {
@@ -98,16 +135,11 @@ def _record_vram_denial(source: str, model: str, reason: str, guard: dict, snap:
         swallow.note("router._record_vram_denial")
 
 
-def _unload_model(http: httpx.Client, base_url: str, model: str) -> None:
-    try:
-        http.post(f"{base_url}/models/unload", json={"model": model}, timeout=10)
-    except httpx.HTTPError:
-        from .. import swallow
-        swallow.note("router._unload_model")
-
-
-def check_vram_guard(model: str, http: httpx.Client, base_url: str) -> None:
-    """Fail-open gate: if the model is spilled to RAM and slowed >40%, log telemetry, unload, and deny."""
+def check_vram_guard(model: str, http: httpx.Client) -> None:
+    """Log only: note when a full-GPU model is spilled to RAM and slowed >40%. It never refuses or unloads: the HUD's
+    speed reading can be 30 minutes old, and an unload cuts off whoever else is generating."""
+    if model in CPU_MOE_MODELS:
+        return
     try:
         data = http.get(HUD_SNAPSHOT_URL, timeout=1.5).json()
     except (httpx.HTTPError, ValueError):
@@ -129,8 +161,6 @@ def check_vram_guard(model: str, http: httpx.Client, base_url: str) -> None:
         return
     reason = f"VRAM spill ({shared_gb:.2f} GB in RAM) slowed {model} to {tps} tok/s (normal ~{expected} tok/s)"
     _record_vram_denial("chains", model, reason, guard, snap, expected)
-    _unload_model(http, base_url, model)
-    raise ModelUnavailable(f"denied: {reason}; model unloaded")
 
 
 class RouterClient:
@@ -258,7 +288,7 @@ class RouterClient:
         if tools:
             raise LLMError("the router client doesn't do tool calls; use a tool step")
         engine_model = self.resolve(model)
-        check_vram_guard(engine_model, self.http, self.base_url)
+        check_vram_guard(engine_model, self.http)
         body = self.build_body(engine_model, messages, schema=schema, max_tokens=max_tokens, seed=seed,
                                reasoning=reasoning, temperature=temperature)
         content: list[str] = []
