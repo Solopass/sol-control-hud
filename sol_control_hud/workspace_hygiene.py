@@ -2455,10 +2455,10 @@ def _scan_outgoing_commits(repo: Path, sha: str, known: list[str]) -> str:
         return f"Push blocked: could not check unpushed commits: {exc}"
 
 
-def git_safe_push(repo: Path, target_branch: str | None = None) -> tuple[bool, str]:
+def git_safe_push(repo: Path, target_branch: str | None = None, workspace: Path | None = None) -> tuple[bool, str]:
     """Run risky-filename, secret, and remote checks before pushing (never --force).
     `target_branch` pushes HEAD to that remote branch and leaves the local branch's upstream as it is."""
-    if git_policy.mode_for(repo, DEFAULT_WORKSPACE, git_policy.load()) == "never":
+    if git_policy.mode_for(repo, workspace or DEFAULT_WORKSPACE, git_policy.load()) == "never":
         return False, f"Push blocked: this repo is set to never push ({git_policy.FILENAME})."
     try:
         ls = _git(repo, "ls-files")
@@ -2505,9 +2505,26 @@ def git_safe_push(repo: Path, target_branch: str | None = None) -> tuple[bool, s
     known = _remote_heads(repo, remote)
     if known is None:
         return False, f"Push blocked: could not ask '{remote}' which commits it already has (offline, or no access?)."
-    if sha in known and _git(repo, "rev-parse", "--verify", "-q", f"refs/remotes/{remote}/{remote_branch}").stdout.strip() == sha:
-        return True, f"nothing to push, {remote}/{remote_branch} is up to date"
-    count = _git(repo, "rev-list", "--count", "--ignore-missing", sha, *(f"^{k}" for k in known[:200])).stdout.strip() or "?"
+    if sha in known:
+        local_ref = _git(repo, "rev-parse", "--verify", "-q", f"refs/remotes/{remote}/{remote_branch}").stdout.strip()
+        if local_ref == sha:
+            return True, f"nothing to push, {remote}/{remote_branch} is up to date"
+        try:
+            lr = _git(repo, "ls-remote", "--heads", remote, f"refs/heads/{remote_branch}", timeout=15.0)
+            if lr.returncode == 0 and any(ln.split()[0] == sha for ln in lr.stdout.splitlines() if ln.strip()):
+                return True, f"nothing to push, {remote}/{remote_branch} is up to date"
+        except (subprocess.TimeoutExpired, OSError):
+            swallow.note("workspace_hygiene.git_safe_push")
+    revs = "\n".join([sha, *(f"^{k}" for k in known)]) + "\n"
+    try:
+        cnt_res = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(repo), "rev-list", "--count", "--ignore-missing", "--stdin"],
+            input=revs, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=12.0, creationflags=_NO_WINDOW,
+        )
+        count = cnt_res.stdout.strip() if cnt_res.returncode == 0 and cnt_res.stdout.strip() else "?"
+    except (subprocess.TimeoutExpired, OSError):
+        count = "?"
     blocked = _scan_outgoing_commits(repo, sha, known)
     if blocked:
         return False, blocked
@@ -3632,7 +3649,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Work branch: {policy['work_branch']}. Repos not listed: ask.")
         return 0
     if args.push_repo:
-        ok, msg = git_safe_push(Path(args.push_repo))
+        ok, msg = git_safe_push(Path(args.push_repo), workspace=workspace)
         print(f"[{'OK' if ok else 'FAIL'}] {msg}")
         return 0 if ok else 1
     if args.pull_repo:

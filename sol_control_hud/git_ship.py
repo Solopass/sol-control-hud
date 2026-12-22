@@ -44,10 +44,23 @@ def _hook_runs_tests(repo: Path) -> bool:
     except OSError:
         return False
     code = "\n".join(ln for ln in lines if not ln.lstrip().startswith("#"))
-    return bool(re.search(r"\bpytest\b|\b(run|go|cargo|bun|npm) (test|check)\b", code))
+    return bool(re.search(r"\bpytest\b|\bpython3?\s+-m\s+unittest\b|\b(run|go|cargo|bun|npm|pnpm|yarn)\s+(test|check)\b", code))
 
 
 def _outgoing_files(repo: Path, remote: str) -> list[str]:
+    known = wh._remote_heads(repo, remote)
+    if known is not None:
+        revs = "\n".join(["HEAD", *(f"^{k}" for k in known)]) + "\n"
+        try:
+            res = subprocess.run(
+                ["git", "--no-optional-locks", "-C", str(repo), "log", "-m", "--name-only", "--format=", "--ignore-missing", "--stdin"],
+                input=revs, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=12.0, creationflags=wh._NO_WINDOW,
+            )
+            if res.returncode == 0:
+                return [ln.strip('"') for ln in res.stdout.splitlines() if ln]
+        except (subprocess.TimeoutExpired, OSError):
+            pass
     out = _out(repo, "log", "-m", "--name-only", "--format=", "HEAD", "--not", f"--remotes={remote}")
     return [ln.strip('"') for ln in out.splitlines() if ln]
 
@@ -61,9 +74,12 @@ def _run_tests(repo: Path) -> tuple[bool, str]:
     if not isinstance(entry, dict) or not entry.get("cmd"):
         return True, "no test command listed"
     timeout = float(entry.get("timeout_s", 600))
-    proc = subprocess.Popen([GIT_BASH, "-lc", entry["cmd"]], cwd=repo, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
-                            creationflags=wh._NO_WINDOW)
+    try:
+        proc = subprocess.Popen([GIT_BASH, "-lc", entry["cmd"]], cwd=repo, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+                                creationflags=wh._NO_WINDOW)
+    except OSError as exc:
+        return False, f"could not launch {GIT_BASH}: {exc}"
     try:
         out, _ = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -90,10 +106,14 @@ def ship(repo: Path, workspace: Path, files: list[str] | None = None, message: s
         return code, f"{repo.name}: " + "; ".join([*done, text])
 
     branch = _out(repo, "rev-parse", "--abbrev-ref", "HEAD")
+    if not branch or branch == "HEAD":
+        return result(FAIL, "cannot ship from detached HEAD")
     remote, target = wh._get_upstream_ref(repo) or ("origin", branch)
     # Everything that would go out, not only `files`: earlier commits may never have been tested.
-    changed = [*(files or []), *_outgoing_files(repo, remote)]
-    if any(Path(f).suffix.lower() not in DOC_SUFFIXES for f in changed) and not _hook_runs_tests(repo):
+    needs_tests = any(Path(f).suffix.lower() not in DOC_SUFFIXES for f in (files or []))
+    if not needs_tests and mode != "never":
+        needs_tests = any(Path(f).suffix.lower() not in DOC_SUFFIXES for f in _outgoing_files(repo, remote))
+    if needs_tests and not _hook_runs_tests(repo):
         ok, text = _run_tests(repo)
         if not ok:
             return result(FAIL, f"tests failed, nothing committed or pushed\n{text}")
@@ -119,10 +139,23 @@ def ship(repo: Path, workspace: Path, files: list[str] | None = None, message: s
             if target in PROTECTED | {default}:
                 return result(FAIL, f"not pushed: work_branch '{target}' in {git_policy.FILENAME} is a main branch")
     if mode == "ask":
-        count = _out(repo, "rev-list", "--count", "HEAD", "--not", f"--remotes={remote}") or "?"
+        known = wh._remote_heads(repo, remote)
+        if known is not None:
+            revs = "\n".join(["HEAD", *(f"^{k}" for k in known)]) + "\n"
+            try:
+                cnt_res = subprocess.run(
+                    ["git", "--no-optional-locks", "-C", str(repo), "rev-list", "--count", "--ignore-missing", "--stdin"],
+                    input=revs, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    timeout=12.0, creationflags=wh._NO_WINDOW,
+                )
+                count = cnt_res.stdout.strip() if cnt_res.returncode == 0 and cnt_res.stdout.strip() else "?"
+            except (subprocess.TimeoutExpired, OSError):
+                count = "?"
+        else:
+            count = _out(repo, "rev-list", "--count", "HEAD", "--not", f"--remotes={remote}") or "?"
         if count == "0":
             return result(OK, "nothing to push")
         return result(NEEDS_OK, f"needs the owner's OK: {count} commit(s) for {remote}/{target}. After a yes: --push")
 
-    ok, text = wh.git_safe_push(repo, target_branch=target)
+    ok, text = wh.git_safe_push(repo, target_branch=target, workspace=workspace)
     return result(OK if ok else FAIL, text if ok else f"not pushed: {text}")
