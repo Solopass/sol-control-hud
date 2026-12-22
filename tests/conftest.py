@@ -47,3 +47,12 @@ def no_git_hook_environment(monkeypatch):
     object ... public/lib.js" (test_chains_engine's repo, 2026-11-22). Tests never get the hook's git variables."""
     for k in [k for k in os.environ if k.startswith("GIT_") and k not in ("GIT_EDITOR",)]:
         monkeypatch.delenv(k, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def no_obsidian_focus_stealing(monkeypatch):
+    """Never spawn the background thread that finds and raises the real Obsidian window during tests.
+    (`test_hub_notes` and `test_notes_collector` mock `os.startfile`, not `obsidian_open.open_uri`, so without this
+    the thread still ran `focus_when_ready()` and called `bring_to_front()` on the live Obsidian window.)"""
+    from sol_control_hud import obsidian_open
+    monkeypatch.setattr(obsidian_open, "open_uri", lambda uri, note, vault: os.startfile(uri))
