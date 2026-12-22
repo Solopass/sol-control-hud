@@ -57,6 +57,7 @@ WIDGETS: dict[str, tuple[str, dict[str, list[int]], str]] = {
     "c-virustotal": ("VirusTotal", {"XS": [1, 1], "S": [1, 1], "M": [1, 1], "L": [2, 1]}, "M"),
     "c-health": ("HUD health", {"XS": [1, 1], "M": [1, 1], "L": [2, 1]}, "M"),
     "c-work": ("Workspace", {"XS": [1, 1], "M": [1, 1]}, "M"),
+    "c-git-history": ("Git history", {"XS": [1, 1], "S": [1, 1], "M": [1, 1], "L": [2, 1], "XL": [3, 1]}, "L"),
     "c-notes": ("Obsidian Notes", {"XS": [1, 1], "M": [1, 1], "L": [2, 1], "XL": [3, 1]}, "L"),
     "c-week": ("This week", {"XS": [1, 1], "S": [1, 1], "M": [1, 1]}, "M"),
     "c-ai-usage": ("AI Usage", {"XS": [1, 1], "S": [1, 1], "M": [1, 1], "L": [2, 1]}, "L"),
@@ -106,6 +107,7 @@ def default_presets() -> list[dict]:
             ("c-ports", "L"),
             ("c-procs", "L"),
             ("c-work", "M"),
+            ("c-git-history", "L"),
             ("c-notes", "L"),
             ("c-media", "L"),
             ("c-gpu", "M"),
@@ -249,6 +251,10 @@ def merge(data: dict) -> dict:
                         if w["id"] == "c-deck":
                             w["hidden"] = False
                             w["size"] = "M"
+                if "c-git-history" not in {w.get("id") for w in p.get("widgets") or [] if isinstance(w, dict)}:
+                    for w in cp["widgets"]:
+                        if w["id"] == "c-git-history":
+                            w["hidden"] = False
             elif cp["name"] == "Overnight":
                 _inbox_first(p, cp)
                 known_shown = {w.get("id") for w in p.get("widgets") or [] if isinstance(w, dict) and not w.get("hidden")}

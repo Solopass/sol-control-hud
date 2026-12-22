@@ -274,10 +274,10 @@ def test_unpacked_clone_is_reported_as_such_and_cannot_be_committed(ws: Path) ->
     (repo / "new.txt").write_text("n\n", encoding="utf-8")
     assert wh._repo_status_snapshot(repo)["dirty"] == 1
     before, head = _heads(ws), _g(repo, "rev-parse", "HEAD")
-    for allow in (False, True):
-        ok, msg = wh.git_commit_selected(repo, ["new.txt"], "x", allow_mass_delete=allow)
+    for confirm in (None, lambda why: True):
+        ok, msg = wh.git_commit_selected(repo, ["new.txt"], "x", confirm=confirm)
         assert not ok and "not unpacked" in msg
-        code, msg = git_ship.ship(repo, ws, ["new.txt"], "x", allow_mass_delete=allow)
+        code, msg = git_ship.ship(repo, ws, ["new.txt"], "x", confirm=confirm)
         assert code == 1 and "not unpacked" in msg
     assert _heads(ws) == before and _g(repo, "rev-parse", "HEAD") == head and not (repo / ".git" / "index").exists()
     (repo / "new.txt").unlink()
@@ -319,14 +319,14 @@ def test_mass_delete_is_refused_at_commit_until_allowed(ws: Path) -> None:
     shutil.rmtree(repo / "docs")
     (repo / "new.txt").write_text("n\n", encoding="utf-8")
     code, msg = git_ship.ship(repo, ws, ["docs", "new.txt"], "clean out")
-    assert code == 1 and "delete 25 of the project's 26 files" in msg and "--allow-mass-delete" in msg
+    assert code == 1 and "delete 25 of the project's 26 files" in msg and "type the project's name" in msg
     assert _heads(ws) == before and "?? new.txt" in _g(repo, "status", "--short")  # nothing left staged
-    code, msg = git_ship.ship(repo, ws, ["docs", "new.txt"], "clean out", allow_mass_delete=True)
+    code, msg = git_ship.ship(repo, ws, ["docs", "new.txt"], "clean out", confirm=lambda why: True)
     assert code == 0 and "origin/dev" in msg
     assert _g(ws.parent / "remote.git", "ls-tree", "-r", "--name-only", "dev").split() == ["a.txt", "new.txt"]
 
 
-def test_mass_delete_made_with_plain_git_is_refused_at_push(ws: Path) -> None:
+def test_mass_delete_made_with_plain_git_is_refused_at_push(ws: Path, monkeypatch) -> None:
     repo = ws / "proj"
     _add_files(repo, "docs", 25)
     _set("auto")
@@ -338,7 +338,8 @@ def test_mass_delete_made_with_plain_git_is_refused_at_push(ws: Path) -> None:
         assert not ok and "delete 25 of the project's 26 files" in msg
     assert _heads(ws) == before
     assert wh.main(["--workspace", str(ws), "--push", str(repo)]) == 1
-    assert wh.main(["--workspace", str(ws), "--push", str(repo), "--allow-mass-delete"]) == 0
+    monkeypatch.setattr(wh, "_owner_confirm", lambda r: lambda why: True)
+    assert wh.main(["--workspace", str(ws), "--push", str(repo)]) == 0
     assert _heads(ws)["main"] == _g(repo, "rev-parse", "HEAD")
 
 

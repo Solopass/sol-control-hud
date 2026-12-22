@@ -130,6 +130,11 @@ def build_app(self):
         from .metrics import week
         return week(_hub.DATA_DIR / "metrics.sqlite")
 
+    @app.get("/api/git-history")
+    def git_history_read(limit: int = 300, repo: str = "", problems: int = 0) -> dict:
+        from . import git_history
+        return git_history.read(limit, repo, bool(problems))
+
     @app.get("/api/meta")
     def meta() -> dict:
         from .views.ticker import THEMES

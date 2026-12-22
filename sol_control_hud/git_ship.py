@@ -7,7 +7,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from . import git_policy, paths, workspace_hygiene as wh
+from . import git_history, git_policy, paths, workspace_hygiene as wh
 
 TEST_COMMANDS = Path.home() / ".claude" / "hooks" / "test-commands.json"  # shared with Claude's test-gate hook
 GIT_BASH = r"C:\Program Files\Git\bin\bash.exe"
@@ -94,7 +94,7 @@ def _run_tests(repo: Path) -> tuple[bool, str]:
 
 
 def ship(repo: Path, workspace: Path, files: list[str] | None = None, message: str = "", *,
-         allow_mass_delete: bool = False) -> tuple[int, str]:
+         confirm: wh.ConfirmFn | None = None) -> tuple[int, str]:
     repo = Path(os.path.abspath(repo))
     top = _out(repo, "rev-parse", "--show-toplevel") if repo.is_dir() else ""
     if not top or Path(top).resolve() != repo.resolve():
@@ -103,7 +103,10 @@ def ship(repo: Path, workspace: Path, files: list[str] | None = None, message: s
     mode = git_policy.mode_for(repo, workspace, policy)
     done: list[str] = []
 
-    def result(code: int, text: str) -> tuple[int, str]:
+    def result(code: int, text: str, *, logged: bool = False) -> tuple[int, str]:
+        """`logged`: the commit or push that failed has written its own line in the history."""
+        if code != OK and not logged:
+            git_history.record("ship", repo, git_history.WAITING if code == NEEDS_OK else git_history.FAILED, text.splitlines()[0])
         return code, f"{repo.name}: " + "; ".join([*done, text])
 
     branch = _out(repo, "rev-parse", "--abbrev-ref", "HEAD")
@@ -123,9 +126,9 @@ def ship(repo: Path, workspace: Path, files: list[str] | None = None, message: s
             return result(FAIL, f"tests failed, nothing committed or pushed\n{text}")
         done.append(text)
     if files:
-        ok, text = wh.git_commit_selected(repo, files, message, allow_mass_delete=allow_mass_delete)
+        ok, text = wh.git_commit_selected(repo, files, message, confirm=confirm)
         if not ok:
-            return result(FAIL, f"commit failed: {text}")
+            return result(FAIL, f"commit failed: {text}", logged=True)
         done.append(f"committed {_out(repo, 'rev-parse', '--short', 'HEAD')}")
     if mode == "never":
         return result(OK, "not pushed (setting: never)")
@@ -161,5 +164,5 @@ def ship(repo: Path, workspace: Path, files: list[str] | None = None, message: s
             return result(OK, "nothing to push")
         return result(NEEDS_OK, f"needs the owner's OK: {count} commit(s) for {remote}/{target}. After a yes: --push")
 
-    ok, text = wh.git_safe_push(repo, target_branch=target, workspace=workspace, allow_mass_delete=allow_mass_delete)
-    return result(OK if ok else FAIL, text if ok else f"not pushed: {text}")
+    ok, text = wh.git_safe_push(repo, target_branch=target, workspace=workspace, confirm=confirm)
+    return result(OK if ok else FAIL, text if ok else f"not pushed: {text}", logged=True)

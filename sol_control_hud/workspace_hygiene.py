@@ -38,7 +38,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from . import git_policy, paths, swallow
+import psutil
+
+from . import git_history, git_policy, paths, swallow
 
 DEFAULT_WORKSPACE = Path(os.environ.get("SOL_WORKSPACE_DIR") or r"D:\Workspace")
 ALLOWLIST_FILENAME = "hygiene-ignore.json"
@@ -121,6 +123,7 @@ BINARY_SUFFIXES = frozenset({
 })
 
 EmitFn = Callable[[str, str], None]
+ConfirmFn = Callable[[str], bool]  # asked with the reason for a refusal; True goes on anyway
 RunFn = Callable[[Path, EmitFn, threading.Event, bool], int]
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -2247,6 +2250,7 @@ def list_git_repos(workspace: Path) -> list[str]:
     return [r["name"] for r in list_git_repos_chronological(workspace)]
 
 
+@git_history.logged("branch")
 def git_create_or_switch_branch(repo: Path, branch: str, create: bool = True) -> tuple[bool, str]:
     name = branch.strip()
     if not name:
@@ -2287,6 +2291,12 @@ def _is_whole_repo(repo: Path, path: str) -> bool:
     return os.path.normcase(os.path.realpath(repo / path)) == os.path.normcase(os.path.realpath(repo))
 
 
+def _allowed(confirm: ConfirmFn | None, refused: str, again: Callable[[], str]) -> bool:
+    """Ask about a deletion that was counted, never about one that couldn't be checked. `again` counts once more after
+    the yes: files may have gone while the question was waiting."""
+    return bool(confirm and "this would delete" in refused and confirm(refused) and again() in ("", refused))
+
+
 def _mass_delete(repo: Path, base: str, *diff_args: str) -> str:
     """Why this diff against `base` deletes too much of the project, or "". Renamed files don't count as deleted."""
     try:
@@ -2300,11 +2310,12 @@ def _mass_delete(repo: Path, base: str, *diff_args: str) -> str:
     if gone < MASS_DELETE_MIN or gone * 2 < total:
         return ""
     return (f"Stopped: this would delete {gone} of the project's {total} files. "
-            "Only if the owner asked for that: add --allow-mass-delete.")
+            "Only the owner can allow it: run the same command in a PowerShell window and type the project's name.")
 
 
+@git_history.logged("commit")
 def git_commit_selected(
-    repo: Path, paths_to_commit: list[str], message: str, *, allow_mass_delete: bool = False,
+    repo: Path, paths_to_commit: list[str], message: str, *, confirm: ConfirmFn | None = None,
 ) -> tuple[bool, str]:
     clean_paths = [p.strip() for p in paths_to_commit if p.strip()]
     msg = message.strip()
@@ -2333,9 +2344,9 @@ def git_commit_selected(
             if add_res.returncode != 0:
                 return False, _compact_git_output(add_res.stderr or add_res.stdout or "git add failed")
         # After `add -N`, so that a moved file's new path is seen and the move isn't taken for a deletion.
-        if not allow_mass_delete and _git(repo, "rev-parse", "--verify", "-q", "HEAD").returncode == 0:
+        if _git(repo, "rev-parse", "--verify", "-q", "HEAD").returncode == 0:
             refused = _mass_delete(repo, "HEAD", "HEAD", "--", *clean_paths)
-            if refused:
+            if refused and not _allowed(confirm, refused, lambda: _mass_delete(repo, "HEAD", "HEAD", "--", *clean_paths)):
                 for i in range(0, len(new_paths), 100):
                     _git(repo, "--literal-pathspecs", "reset", "-q", "--", *new_paths[i:i + 100], timeout=60.0)
                 return False, refused
@@ -2600,8 +2611,9 @@ def _push_mass_delete(repo: Path, remote: str, branch: str, sha: str) -> str:
     return ""
 
 
+@git_history.logged("push")
 def git_safe_push(
-    repo: Path, target_branch: str | None = None, workspace: Path | None = None, *, allow_mass_delete: bool = False,
+    repo: Path, target_branch: str | None = None, workspace: Path | None = None, *, confirm: ConfirmFn | None = None,
 ) -> tuple[bool, str]:
     """Run risky-filename, secret, and remote checks before pushing (never --force).
     `target_branch` pushes HEAD to that remote branch and leaves the local branch's upstream as it is."""
@@ -2663,10 +2675,9 @@ def git_safe_push(
                 return True, f"nothing to push, {remote}/{remote_branch} is up to date"
         except (subprocess.TimeoutExpired, OSError):
             swallow.note("workspace_hygiene.git_safe_push")
-    if not allow_mass_delete:
-        refused = _push_mass_delete(repo, remote, remote_branch, sha)
-        if refused:
-            return False, refused
+    refused = _push_mass_delete(repo, remote, remote_branch, sha)
+    if refused and not _allowed(confirm, refused, lambda: refused):  # `sha` can't change
+        return False, refused
     revs = "\n".join([sha, *(f"^{k}" for k in known)]) + "\n"
     try:
         cnt_res = subprocess.run(
@@ -2701,6 +2712,7 @@ def git_safe_push(
     return True, f"pushed {count} new commit(s) to {remote}/{remote_branch}"
 
 
+@git_history.logged("pull")
 def git_safe_pull(repo: Path) -> tuple[bool, str]:
     """Pull fast-forward-only updates from the configured upstream branch (never merges/rebases)."""
     if not repo.is_dir():
@@ -2757,6 +2769,7 @@ def git_push_all_ready(
     return results
 
 
+@git_history.logged("merge")
 def git_merge_branch(repo: Path, source_branch: str, no_ff: bool = False) -> tuple[bool, str]:
     src = source_branch.strip()
     if not src:
@@ -2776,6 +2789,66 @@ def git_merge_branch(repo: Path, source_branch: str, no_ff: bool = False) -> tup
             return False, f"Merge conflict merging '{src}' into '{cur_name}'. Resolve in VS Code/GitHub Desktop or run `git merge --abort`."
         return False, out or "git merge failed"
     return True, (res.stdout or f"Merged '{src}' into '{cur_name}'.").strip().splitlines()[0]
+
+
+AGENT_PROGRAMS = ("claude", "antigravity", "language_server", "gemini", "codex", "cursor")
+
+
+def _started_by_agent() -> bool:
+    """True if an AI app is anywhere above this process, or if that can't be found out."""
+    if any(k in ("CLAUDECODE", "GEMINI_CLI") or k.startswith("ANTIGRAVITY_") for k in os.environ):
+        return True
+    try:
+        return any(p.name().lower().startswith(AGENT_PROGRAMS) for p in psutil.Process().parents())
+    except psutil.Error:
+        return True
+
+
+def _owner_confirm(repo: Path) -> ConfirmFn:
+    """Asks for the project's name to be typed, once for each different deletion. Refuses without asking when there is
+    no real terminal or an AI app started this. A strong hint that it is the owner, not proof."""
+    answers: dict[str, bool] = {}
+
+    def ask(why: str) -> bool:
+        if why not in answers:
+            name = Path(os.path.abspath(repo)).name
+            if not name or not (sys.stdin and sys.stdin.isatty() and sys.stdout.isatty()) or _started_by_agent():
+                return False
+            what = why.split(" Only the owner")[0]
+            print(what)
+            try:
+                typed = input(f"To allow it, type the project's name ({name}); anything else stops: ")
+            except (EOFError, KeyboardInterrupt):  # NUL also calls itself a terminal on Windows
+                typed = ""
+            answers[why] = typed.strip() == name
+            if answers[why]:
+                git_history.record("allow", repo, git_history.OK, f"Allowed by typing the name: {what}")
+        return answers[why]
+    return ask
+
+
+def _run_script(script: HygieneScript, workspace: Path, emit: EmitFn, stop: threading.Event, apply: bool) -> int:
+    """Run a check or fix; a fix that was applied goes into the history with what it changed."""
+    if not apply or script.safety != "CONFIRM":
+        return script.fn(workspace, emit, stop, apply)
+    done: list[str] = []
+    failed: list[str] = []
+
+    def watch(text: str, tag: str = "info") -> None:
+        line = text.strip()
+        for mark, found in (("[OK]", done), ("[FAIL]", failed)):
+            if line.startswith(mark):
+                found.append(line.removeprefix(mark).strip())
+        emit(text, tag)
+
+    try:
+        code = script.fn(workspace, watch, stop, True)
+    except Exception as exc:
+        git_history.record("fix", None, git_history.FAILED, f"{script.name}: stopped by {type(exc).__name__}")
+        raise
+    git_history.record("fix", None, git_history.FAILED if code or failed else git_history.OK,
+                       f"{script.name}: {'; '.join([*(f'failed: {f}' for f in failed), *done]) or 'nothing changed'}")
+    return code
 
 
 def _cli_emit(text: str, tag: str = "info") -> None:
@@ -2803,11 +2876,12 @@ def run_cli_interactive(workspace: Path) -> int:
             ans = input("Apply changes? [y = apply / Enter = dry-run preview]: ").strip().lower()
             do_apply = ans in ("y", "yes")
         start = time.monotonic()
-        rc = script.fn(workspace, _cli_emit, threading.Event(), do_apply)
+        rc = _run_script(script, workspace, _cli_emit, threading.Event(), do_apply)
         print(f"\n[Done in {time.monotonic() - start:.1f}s — exit code {rc}]")
 
 
 def launch_gui(workspace: Path) -> int:
+    git_history.in_window = True
     import tkinter as tk
     from tkinter import filedialog, messagebox, scrolledtext, ttk
 
@@ -3664,7 +3738,7 @@ def launch_gui(workspace: Path) -> int:
                 msg_queue.put((tag, text))
 
             try:
-                rc = script.fn(target_ws, q_emit, stop_event, do_apply)
+                rc = _run_script(script, target_ws, q_emit, stop_event, do_apply)
             except Exception as exc:
                 q_emit(f"[FAIL] Unexpected error: {exc}", "fail")
                 rc = 1
@@ -3767,7 +3841,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--files", nargs="+", metavar="PATH", help="Relative file path(s) to commit with --commit")
     parser.add_argument("--push", dest="push_repo", metavar="REPO_PATH", help="Run secret/filename/upstream checks and push REPO_PATH (never --force)")
     parser.add_argument("--ship", dest="ship_repo", metavar="REPO_PATH", help="Test, commit (with -m and --files) and push by the repo's setting in data/git-policy.json. Exit 3: needs the owner's OK")
-    parser.add_argument("--allow-mass-delete", action="store_true", help="With --commit, --ship or --push: allow deleting most of a project. Only when the owner asked for it")
     parser.add_argument("--policy", action="store_true", help="Show each repo's push setting")
     parser.add_argument("--full", action="store_true", help="With --run: also print the lines for repos that are OK")
     parser.add_argument("--pull", dest="pull_repo", metavar="REPO_PATH", help="Run git pull --ff-only on REPO_PATH")
@@ -3785,7 +3858,7 @@ def main(argv: list[str] | None = None) -> int:
         if not args.commit_msg or not args.files:
             print("Error: --commit requires both --message and --files.", file=sys.stderr)
             return 2
-        ok, msg = git_commit_selected(Path(args.commit_repo), args.files, args.commit_msg, allow_mass_delete=args.allow_mass_delete)
+        ok, msg = git_commit_selected(Path(args.commit_repo), args.files, args.commit_msg, confirm=_owner_confirm(Path(args.commit_repo)))
         print(f"[{'OK' if ok else 'FAIL'}] {msg}")
         return 0 if ok else 1
     if args.ship_repo:
@@ -3794,7 +3867,7 @@ def main(argv: list[str] | None = None) -> int:
             print("Error: --ship takes both --message and --files, or neither to push what is committed.", file=sys.stderr)
             return 2
         code, msg = git_ship.ship(Path(args.ship_repo), workspace, args.files, args.commit_msg or "",
-                                   allow_mass_delete=args.allow_mass_delete)
+                                   confirm=_owner_confirm(Path(args.ship_repo)))
         status = {0: "OK", 3: "ASK"}.get(code, "FAIL")
         print(f"[{status}] {msg}")
         return code
@@ -3806,7 +3879,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Work branch: {policy['work_branch']}. Repos not listed: ask.")
         return 0
     if args.push_repo:
-        ok, msg = git_safe_push(Path(args.push_repo), workspace=workspace, allow_mass_delete=args.allow_mass_delete)
+        ok, msg = git_safe_push(Path(args.push_repo), workspace=workspace, confirm=_owner_confirm(Path(args.push_repo)))
         print(f"[{'OK' if ok else 'FAIL'}] {msg}")
         return 0 if ok else 1
     if args.pull_repo:
@@ -3850,7 +3923,7 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 _cli_emit(text, tag)
 
-        code = script.fn(workspace, _brief_emit, threading.Event(), args.apply)
+        code = _run_script(script, workspace, _brief_emit, threading.Event(), args.apply)
         if hidden:
             print(f"({hidden} OK line(s) hidden; --full shows them)")
         return code

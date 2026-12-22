@@ -11,7 +11,7 @@ const lcard = (id) => document.getElementById(id);
 const LC = window.LayoutCore;    // the pure parts (layouts-core.js), tested with node
 
 // which loader feeds which card: a hidden card isn't polled, and is loaded at once when it comes back
-const LOADERS = { 'c-ports': 'loadPorts', 'c-notes': 'loadNotes', 'c-ai': 'loadGuard', 'c-gpu': 'loadDisplays', 'c-week': 'loadWeek',
+const LOADERS = { 'c-ports': 'loadPorts', 'c-notes': 'loadNotes', 'c-ai': 'loadGuard', 'c-gpu': 'loadDisplays', 'c-week': 'loadWeek', 'c-git-history': 'loadGitHistory',
   'c-ai-usage': 'loadAiUsage', 'c-procs': 'loadProcs', 'c-media-ctl': 'loadMediaSession',
   'c-health': 'loadHealth', 'c-projects': 'loadProjects', 'c-media': 'loadMedia', 'c-chains': 'loadControl', 'c-ask': 'loadControl',
   'c-awayq': 'loadControl', 'c-overnight': 'loadOvernight',
@@ -247,6 +247,7 @@ const CHIPS = {
     const sum = lcard('notesSummary')?.textContent?.trim() || '';
     return sum ? `<b>${esc(sum)}</b>` : (s.note_words ? `daily note: <b>${s.note_words} words</b>` : 'no edits yet');
   },
+  'c-git-history': () => `<b>${esc(lcard('ghCount')?.textContent?.trim() || 'Git actions')}</b>`,
   'c-week': () => {
     const h = lcard('weekHours')?.textContent?.trim() || '';
     return h ? `<b>${esc(h)}</b> this week` : 'weekly activity';
@@ -375,7 +376,7 @@ function renderLayoutButton() {
 const CARD_CATS = {
   hw: ['c-gpu', 'c-vram', 'c-system', 'c-disks'],
   ai: ['c-ai-inbox', 'c-ai', 'c-ai-thinking', 'c-chains', 'c-overnight', 'c-ask', 'c-awayq', 'c-ai-usage'],
-  dev: ['c-projects', 'c-ports', 'c-work', 'c-notes', 'c-media', 'c-solang', 'c-review'],
+  dev: ['c-projects', 'c-ports', 'c-work', 'c-git-history', 'c-notes', 'c-media', 'c-solang', 'c-review'],
   sys: ['c-security', 'c-deck', 'c-net', 'c-servers', 'c-torlink', 'c-virustotal', 'c-pad', 'c-svc', 'c-stab', 'c-health', 'c-week', 'c-activity'],
 };
 let activeQuickCat = 'all';

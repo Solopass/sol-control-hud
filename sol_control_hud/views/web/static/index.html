@@ -793,6 +793,18 @@
     <div class="media" id="media" hidden><span class="eq"><i></i><i></i><i></i><i></i></span><span id="mediaText"></span></div>
   </article>
 
+  <article class="card wide" id="c-git-history">
+    <h2>
+      <span>Git history <span class="dim" id="ghCount"></span></span>
+      <div class="notes-controls">
+        <select id="ghRepo" title="Show one project"><option value="">All projects</option></select>
+        <button class="mini ghost" id="ghProblems" aria-pressed="false" title="Only what was blocked, failed or needs your OK">problems only</button>
+      </div>
+    </h2>
+    <div class="ghlist" id="ghList" tabindex="0"><div class="empty">loading…</div></div>
+    <button class="mini ghost" id="ghMore" hidden>show older</button>
+  </article>
+
   <article class="card wide" id="c-notes">
     <h2>
       <span>Obsidian Notes <span class="dim" id="notesVaultCount">recently edited</span></span>
@@ -952,6 +964,7 @@
 <script src="/static/app/overnight.js"></script>
 <script src="/static/app/playground.js"></script>
 <script src="/static/app/procs.js"></script>
+<script src="/static/app/git-history.js"></script>
 <script src="/static/app/media-deck.js"></script>
 <script src="/static/app/quicksearch.js"></script>
 <script src="/static/app/servers.js"></script>
