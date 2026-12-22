@@ -141,6 +141,11 @@ class HygieneScript:
     fn: RunFn
 
 
+# A commit or push is stopped when it deletes at least this many files and at least half of the project.
+MASS_DELETE_MIN = 20
+BAD_WINDOWS_NAME = re.compile(r'[:*?"<>|\\]|[. ](/|$)|(^|/)(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.[^/]*)?(/|$)', re.IGNORECASE)
+
+
 def _fmt_bytes(size: int) -> str:
     value = float(size)
     for unit in ("B", "KB", "MB", "GB", "TB"):
@@ -251,6 +256,29 @@ def _parse_branch_line(line: str) -> tuple[str, int, int]:
     return line.removeprefix("## ").strip(), ahead, behind
 
 
+def _checkout_problem(repo: Path) -> str:
+    """"<label>: <what to do>" for a repo with commits but no index, where `git status` lists every file as deleted;
+    "" for any other. Usually a clone whose files were never written to disk."""
+    try:
+        index = _git(repo, "rev-parse", "--git-path", "index")
+        if index.returncode != 0 or (repo / index.stdout.rstrip("\n")).exists():
+            return ""
+        head = _git(repo, "ls-tree", "-r", "-z", "--name-only", "HEAD", timeout=60.0)
+    except (subprocess.TimeoutExpired, OSError):
+        return ""
+    names = [n for n in head.stdout.split("\0") if n] if head.returncode == 0 else []
+    if not names:
+        return ""
+    if any((repo / top).exists() for top in {n.split("/")[0] for n in names if not BAD_WINDOWS_NAME.search(n)}):
+        # Not `git checkout`: it can overwrite edits.
+        return "index missing: `git reset` in the repo rebuilds it and keeps your files."
+    bad = next((n for n in names if BAD_WINDOWS_NAME.search(n)), "") if os.name == "nt" else ""
+    if bad:
+        return (f"not unpacked: Windows can't use the file name '{bad}', so Git stopped before writing any file. "
+                "Nothing is lost, but don't force it: later commits would drop that file. Use WSL or GitHub for this repo.")
+    return "not unpacked: nothing is lost, the files are in .git. `git checkout HEAD` in the repo unpacks them."
+
+
 def _repo_status_snapshot(repo: Path) -> dict:
     info: dict = {
         "name": repo.name,
@@ -261,6 +289,7 @@ def _repo_status_snapshot(repo: Path) -> dict:
         "ahead": 0,
         "behind": 0,
         "dirty": 0,
+        "not_unpacked": "",
         "error": "",
         "dubious": False,
         "access_denied": False,
@@ -285,9 +314,12 @@ def _repo_status_snapshot(repo: Path) -> dict:
     lines = st.stdout.splitlines()
     if lines and lines[0].startswith("## "):
         info["branch"], info["ahead"], info["behind"] = _parse_branch_line(lines[0])
-        info["dirty"] = sum(1 for ln in lines[1:] if ln.strip())
-    else:
-        info["dirty"] = sum(1 for ln in lines if ln.strip())
+        lines = lines[1:]
+    if any(ln.startswith("D ") for ln in lines):
+        info["not_unpacked"] = _checkout_problem(repo)
+    if info["not_unpacked"]:
+        lines = [ln for ln in lines if not ln.startswith("D ")]
+    info["dirty"] = sum(1 for ln in lines if ln.strip())
 
     try:
         rem = _git(repo, "remote")
@@ -417,6 +449,7 @@ def _compute_hygiene_data(
         "local_only": [],
         "no_git": [],
         "dirty": [],
+        "not_unpacked": [],  # clones whose files were never written to disk; not counted as dirty
         "ahead": [],
         "not_on_main": [],  # ahead of main on purpose (git_policy): saved on the work branch, or set to never push
         "behind": [],
@@ -472,11 +505,12 @@ def _compute_hygiene_data(
             "has_remote": info["has_remote"],
             "ignored_local_only": not info["has_remote"] and folder.name in al["ignore_local_only"],
             "dirty": info["dirty"],
+            "not_unpacked": info["not_unpacked"],
             "ahead": info["ahead"],
             "parked": _parked_where(folder) if info["ahead"] else "",
             "behind": info["behind"],
             "branch": info["branch"],
-            "missing_gitignore": not (folder / ".gitignore").is_file(),
+            "missing_gitignore": not info["not_unpacked"] and not (folder / ".gitignore").is_file(),
             "risky": [],
             "ignored_risky": 0,
         }
@@ -522,6 +556,8 @@ def _compute_hygiene_data(
                 summary["local_only"].append(name)
             if item["dirty"]:
                 summary["dirty"].append({"repo": name, "count": item["dirty"]})
+            if item["not_unpacked"]:
+                summary["not_unpacked"].append({"repo": name, "why": item["not_unpacked"]})
             if item["parked"]:
                 summary["not_on_main"].append({"repo": name, "count": item["ahead"], "where": item["parked"]})
             elif item["ahead"]:
@@ -646,6 +682,11 @@ def format_markdown_report(data: dict) -> str:
         for item in data["not_on_main"]:
             lines.append(f"- `{item['repo']}` (+{item['count']}, {item['where']})")
         lines.append("")
+    if data.get("not_unpacked"):
+        lines.append("## Files Not Unpacked")
+        for item in data["not_unpacked"]:
+            lines.append(f"- `{item['repo']}`: {item['why']}")
+        lines.append("")
     if data["local_only"]:
         lines.append("## Local-Only Git Repos")
         lines.append(", ".join(f"`{r}`" for r in data["local_only"]))
@@ -682,6 +723,8 @@ def run_hygiene_score(workspace: Path, emit: EmitFn, stop: threading.Event, appl
     emit(f"Hygiene Score : {data['score']}/100  (Grade: {data['grade']})", tag)
     emit(f"Folders       : {data['total_folders']} total | {data['repos_with_remote']} w/ remote | {len(data['local_only'])} local-only | {len(data['no_git'])} no-.git", "info")
     emit(f"Dirty repos   : {len(data['dirty'])}", "warn" if data["dirty"] else "ok")
+    if data["not_unpacked"]:
+        emit(f"Not unpacked  : {', '.join(i['repo'] for i in data['not_unpacked'])}", "warn")
     emit(f"Ahead repos   : {len(data['ahead'])}", "warn" if data["ahead"] else "ok")
     emit(f"Risky files   : {len(data['risky_tracked_files'])}", "fail" if data["risky_tracked_files"] else "ok")
     emit(f"Bloated docs  : {len(data['bloated_ai_docs'])}", "warn" if data["bloated_ai_docs"] else "ok")
@@ -732,6 +775,7 @@ def run_git_health(workspace: Path, emit: EmitFn, stop: threading.Event, apply: 
     local_only: list[str] = []
     no_git: list[str] = []
     dirty_repos: list[tuple[str, int]] = []
+    not_unpacked: list[tuple[str, str]] = []
     ahead_repos: list[tuple[str, int, int, str]] = []
     dubious_repos: list[str] = []
     denied_repos: list[str] = []
@@ -766,6 +810,8 @@ def run_git_health(workspace: Path, emit: EmitFn, stop: threading.Event, apply: 
             local_only.append(name)
         if info["dirty"]:
             dirty_repos.append((name, info["dirty"]))
+        if info["not_unpacked"]:
+            not_unpacked.append((name, info["not_unpacked"]))
         if info["ahead"] or info["behind"]:
             ahead_repos.append((name, info["ahead"], info["behind"], info["branch"]))
 
@@ -778,7 +824,9 @@ def run_git_health(workspace: Path, emit: EmitFn, stop: threading.Event, apply: 
             badges.append(f"↓{info['behind']}")
         if info["dirty"]:
             badges.append(f"*{info['dirty']}")
-        tag = "ok" if not badges else ("warn" if info["dirty"] or info["ahead"] or not info["has_remote"] else "info")
+        if info["not_unpacked"]:
+            badges.append(info["not_unpacked"].split(":")[0])
+        tag = "ok" if not badges else ("warn" if info["dirty"] or info["not_unpacked"] or info["ahead"] or not info["has_remote"] else "info")
         label = " ".join(badges) if badges else "ok"
         emit(f"  {name:<30} [{label:<14}]  {info['branch']}", tag)
 
@@ -792,6 +840,8 @@ def run_git_health(workspace: Path, emit: EmitFn, stop: threading.Event, apply: 
     emit(f"Ahead/behind repos    : {len(ahead_repos)}", "warn" if ahead_repos else "ok")
     emit(f"SID/dubious ownership : {len(dubious_repos)}", "warn" if dubious_repos else "ok")
     emit(f"Access denied         : {len(denied_repos)}", "fail" if denied_repos else "ok")
+    for name, why in not_unpacked:
+        emit(f"{name}: {why}", "warn")
     if local_only:
         emit("Local-only: " + ", ".join(local_only), "warn")
     if ahead_repos:
@@ -1236,7 +1286,7 @@ def run_gitignore_repair(workspace: Path, emit: EmitFn, stop: threading.Event, a
             continue
         stacks, missing = _missing_gitignore_rules(folder)
         gi = folder / ".gitignore"
-        if gi.is_file() and not missing:
+        if (gi.is_file() and not missing) or _checkout_problem(folder):
             continue
         repos_needing += 1
         label = "MISSING FILE" if not gi.is_file() else f"{len(missing)} rule(s)"
@@ -1774,6 +1824,8 @@ def run_safe_push_cmds(workspace: Path, emit: EmitFn, stop: threading.Event, app
             ]
             if blocking_dirty:
                 reasons.append(f"{len(blocking_dirty)} dirty file(s)")
+        if info["not_unpacked"]:
+            reasons.append(info["not_unpacked"].split(":")[0])
         if info["behind"]:
             reasons.append(f"behind {info['behind']}")
         ls = _git(folder, "ls-files")
@@ -1905,6 +1957,8 @@ def run_all_audits(workspace: Path, emit: EmitFn, stop: threading.Event, apply: 
             emit(f"Hygiene Score : {score_data['score']}/100  (Grade: {score_data['grade']})", tag)
             emit(f"Folders       : {score_data['total_folders']} total | {score_data['repos_with_remote']} w/ remote | {len(score_data['local_only'])} local-only | {len(score_data['no_git'])} no-.git", "info")
             emit(f"Dirty repos   : {len(score_data['dirty'])}", "warn" if score_data["dirty"] else "ok")
+            if score_data["not_unpacked"]:
+                emit(f"Not unpacked  : {', '.join(i['repo'] for i in score_data['not_unpacked'])}", "warn")
             emit(f"Ahead repos   : {len(score_data['ahead'])}", "warn" if score_data["ahead"] else "ok")
             emit(f"Risky files   : {len(score_data['risky_tracked_files'])}", "fail" if score_data["risky_tracked_files"] else "ok")
             emit(f"Bloated docs  : {len(score_data['bloated_ai_docs'])}", "warn" if score_data["bloated_ai_docs"] else "ok")
@@ -2082,6 +2136,7 @@ def get_repo_git_details(repo: Path, *, include_branches: bool = True) -> dict:
         "behind": 0,
         "branches": [],
         "files": [],
+        "not_unpacked": "",
         "last_ts": 0.0,
         "error": "",
     }
@@ -2104,6 +2159,10 @@ def get_repo_git_details(repo: Path, *, include_branches: bool = True) -> dict:
         out["ahead"] = ahead
         out["behind"] = behind
     out["files"] = _parse_porcelain_z_files(st.stdout)
+    if any(code == "D" for code, _rel in out["files"]):
+        out["not_unpacked"] = _checkout_problem(repo)
+    if out["not_unpacked"]:
+        out["files"] = [(code, rel) for code, rel in out["files"] if code != "D"]
     out["last_ts"] = _repo_last_edited_ts(repo, out["files"])
     if include_branches:
         try:
@@ -2136,6 +2195,8 @@ def _scan_repo_entry(folder: Path) -> dict:
         hold_reason = details["error"]
     elif not safe_remote:
         hold_reason = remote_reason
+    elif details["not_unpacked"]:
+        hold_reason = details["not_unpacked"].split(":")[0]
     elif details["behind"] > 0:
         hold_reason = f"behind {details['behind']}"
     elif dirty > 0:
@@ -2152,6 +2213,7 @@ def _scan_repo_entry(folder: Path) -> dict:
         "ahead": details["ahead"],
         "behind": details["behind"],
         "dirty": dirty,
+        "not_unpacked": details["not_unpacked"],
         "last_ts": details["last_ts"],
         "last_label": _fmt_short_ts(details["last_ts"]),
         "safe_to_push": not hold_reason,
@@ -2218,13 +2280,43 @@ def _compact_git_output(text: str, max_lines: int = 14) -> str:
     return "\n".join(cleaned).strip()
 
 
-def git_commit_selected(repo: Path, paths_to_commit: list[str], message: str) -> tuple[bool, str]:
+def _is_whole_repo(repo: Path, path: str) -> bool:
+    """`.`, `*`, `:/` and the repo folder itself name everything, including deletions nobody looked at."""
+    if path.startswith(":") or not path.strip("*/\\."):
+        return True
+    return os.path.normcase(os.path.realpath(repo / path)) == os.path.normcase(os.path.realpath(repo))
+
+
+def _mass_delete(repo: Path, base: str, *diff_args: str) -> str:
+    """Why this diff against `base` deletes too much of the project, or "". Renamed files don't count as deleted."""
+    try:
+        tree = _git(repo, "ls-tree", "-r", "-z", "--name-only", base, timeout=60.0)
+        diff = _git(repo, "diff", "--no-ext-diff", "-M", "--diff-filter=D", "--name-only", "-z", *diff_args, timeout=60.0)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return f"Stopped: could not check for deleted files: {exc}"
+    if tree.returncode != 0 or diff.returncode != 0:
+        return f"Stopped: could not check for deleted files: {_compact_git_output(tree.stderr or diff.stderr)}"
+    total, gone = tree.stdout.count("\0"), diff.stdout.count("\0")
+    if gone < MASS_DELETE_MIN or gone * 2 < total:
+        return ""
+    return (f"Stopped: this would delete {gone} of the project's {total} files. "
+            "Only if the owner asked for that: add --allow-mass-delete.")
+
+
+def git_commit_selected(
+    repo: Path, paths_to_commit: list[str], message: str, *, allow_mass_delete: bool = False,
+) -> tuple[bool, str]:
     clean_paths = [p.strip() for p in paths_to_commit if p.strip()]
     msg = message.strip()
     if not clean_paths:
         return False, "No files selected to commit."
     if not msg:
         return False, "Commit message cannot be empty."
+    problem = _checkout_problem(repo)
+    if problem:
+        return False, f"Stopped, {problem}"
+    if any(_is_whole_repo(repo, p) for p in clean_paths):
+        return False, "Stopped: name the files or folders to commit, not the whole repo."
     try:
         # -N registers new files without staging their content: the index is shared, and during a slow pre-commit hook
         # another agent's plain `git commit` would otherwise take these files under its own message.
@@ -2232,11 +2324,21 @@ def git_commit_selected(repo: Path, paths_to_commit: list[str], message: str) ->
         new = _git(repo, "ls-files", "--others", "--exclude-standard", "-z", "--", *clean_paths, timeout=60.0)
         if new.returncode != 0:
             return False, _compact_git_output(new.stderr or "git ls-files failed")
-        new_paths = [n for n in new.stdout.split("\0") if n]
+        # A file taken out of Git with `git rm --cached` is untracked but still in HEAD: commit handles it, and
+        # touching it here would undo that. Literal: a name like `[id].tsx` would otherwise match `i.tsx` too.
+        in_head = set(_git(repo, "ls-tree", "-r", "-z", "--name-only", "HEAD", timeout=60.0).stdout.split("\0"))
+        new_paths = [n for n in new.stdout.split("\0") if n and n not in in_head]
         for i in range(0, len(new_paths), 100):
-            add_res = _git(repo, "add", "-N", "--", *new_paths[i:i + 100], timeout=60.0)
+            add_res = _git(repo, "--literal-pathspecs", "add", "-N", "--", *new_paths[i:i + 100], timeout=60.0)
             if add_res.returncode != 0:
                 return False, _compact_git_output(add_res.stderr or add_res.stdout or "git add failed")
+        # After `add -N`, so that a moved file's new path is seen and the move isn't taken for a deletion.
+        if not allow_mass_delete and _git(repo, "rev-parse", "--verify", "-q", "HEAD").returncode == 0:
+            refused = _mass_delete(repo, "HEAD", "HEAD", "--", *clean_paths)
+            if refused:
+                for i in range(0, len(new_paths), 100):
+                    _git(repo, "--literal-pathspecs", "reset", "-q", "--", *new_paths[i:i + 100], timeout=60.0)
+                return False, refused
         cm_res = _git_slow(repo, "commit", "-m", msg, "--", *clean_paths, timeout=COMMIT_TIMEOUT_S)
     except subprocess.TimeoutExpired as exc:
         return False, (
@@ -2465,7 +2567,42 @@ def _scan_outgoing_commits(repo: Path, sha: str, known: list[str]) -> str:
         return f"Push blocked: could not check unpushed commits: {exc}"
 
 
-def git_safe_push(repo: Path, target_branch: str | None = None, workspace: Path | None = None) -> tuple[bool, str]:
+def _push_mass_delete(repo: Path, remote: str, branch: str, sha: str) -> str:
+    """Why pushing `sha` to `branch` would delete too much of what is there, or "". A branch that is new on the remote
+    is compared with the default branch."""
+    try:
+        urls = _git(repo, "remote", "get-url", "--push", "--all", remote, timeout=5.0)
+        for url in urls.stdout.splitlines():
+            res = _git(repo, "ls-remote", "--symref", url, "HEAD", f"refs/heads/{branch}", timeout=60.0)
+            if res.returncode != 0:
+                return f"Push blocked: could not ask '{remote}' what is on {branch}."
+            rows = [ln.split("\t", 1) for ln in res.stdout.splitlines() if "\t" in ln]
+            tips = {ref: oid for oid, ref in rows if not oid.startswith("ref: ")}
+            default = next((oid[5:] for oid, ref in rows if ref == "HEAD" and oid.startswith("ref: ")), "")
+            ref = f"refs/heads/{branch}" if f"refs/heads/{branch}" in tips else default
+            tip = tips.get(f"refs/heads/{branch}") or tips.get("HEAD")
+            if not tip:
+                continue  # nothing there yet
+            if _git(repo, "cat-file", "-e", f"{tip}^{{commit}}").returncode != 0:  # newer than the last fetch
+                tip = f"refs/remotes/{remote}/{ref.removeprefix('refs/heads/')}"
+            # From where the work started: files added on the remote since then are not deletions.
+            base = _git(repo, "merge-base", tip, sha)
+            if base.returncode == 1:
+                continue  # unrelated history: as a new branch it deletes nothing, on an existing one git refuses it
+            if base.returncode != 0:
+                name = ref.removeprefix("refs/heads/")
+                return f"Push blocked: {remote}/{name} has commits this PC doesn't know. Run `git fetch {remote} {name}` first."
+            refused = _mass_delete(repo, base.stdout.strip(), base.stdout.strip(), sha)
+            if refused:
+                return refused
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return f"Push blocked: could not check for deleted files: {exc}"
+    return ""
+
+
+def git_safe_push(
+    repo: Path, target_branch: str | None = None, workspace: Path | None = None, *, allow_mass_delete: bool = False,
+) -> tuple[bool, str]:
     """Run risky-filename, secret, and remote checks before pushing (never --force).
     `target_branch` pushes HEAD to that remote branch and leaves the local branch's upstream as it is."""
     if git_policy.mode_for(repo, workspace or DEFAULT_WORKSPACE, git_policy.load()) == "never":
@@ -2526,6 +2663,10 @@ def git_safe_push(repo: Path, target_branch: str | None = None, workspace: Path 
                 return True, f"nothing to push, {remote}/{remote_branch} is up to date"
         except (subprocess.TimeoutExpired, OSError):
             swallow.note("workspace_hygiene.git_safe_push")
+    if not allow_mass_delete:
+        refused = _push_mass_delete(repo, remote, remote_branch, sha)
+        if refused:
+            return False, refused
     revs = "\n".join([sha, *(f"^{k}" for k in known)]) + "\n"
     try:
         cnt_res = subprocess.run(
@@ -2735,6 +2876,8 @@ def launch_gui(workspace: Path) -> int:
                 tags.append(f"↓{info['behind']}")
             if info["dirty"] > 0:
                 tags.append(f"{info['dirty']} dirty")
+            if info["not_unpacked"]:
+                tags.append(info["not_unpacked"].split(":")[0])
             if not tags:
                 tags.append("clean")
             return f"{info['name']}  [{' · '.join(tags)} | {info['last_label']}]"
@@ -2999,7 +3142,7 @@ def launch_gui(workspace: Path) -> int:
             if mode == "Dirty":
                 return [e for e in entries if e["dirty"] > 0]
             if mode == "Needs Attention":
-                return [e for e in entries if e["ahead"] > 0 or e["behind"] > 0 or e["dirty"] > 0]
+                return [e for e in entries if e["ahead"] > 0 or e["behind"] > 0 or e["dirty"] > 0 or e["not_unpacked"]]
             return list(entries)
 
         def _apply_repo_list(entries: list[dict], keep_name: str | None = None, *, allow_fallback: bool = True) -> None:
@@ -3323,7 +3466,8 @@ def launch_gui(workspace: Path) -> int:
                     info_var.set(f"Branch: {br}   |   {sync}   |   {len(details['files'])} changed file(s)")
                     _set_diff_text("", "DIFF PREVIEW (click 'Diff' on any file above)")
                     if not details["files"]:
-                        tk.Label(f_inner, text="Working tree clean.", bg=BG, fg=GREEN, font=("Consolas", 9)).pack(anchor="w", padx=8, pady=8)
+                        text, color = (details["not_unpacked"], AMBER) if details["not_unpacked"] else ("Working tree clean.", GREEN)
+                        tk.Label(f_inner, text=text, bg=BG, fg=color, font=("Consolas", 9)).pack(anchor="w", padx=8, pady=8)
                         return
                     for code, rel in details["files"]:
                         var = tk.BooleanVar(value=False)
@@ -3623,6 +3767,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--files", nargs="+", metavar="PATH", help="Relative file path(s) to commit with --commit")
     parser.add_argument("--push", dest="push_repo", metavar="REPO_PATH", help="Run secret/filename/upstream checks and push REPO_PATH (never --force)")
     parser.add_argument("--ship", dest="ship_repo", metavar="REPO_PATH", help="Test, commit (with -m and --files) and push by the repo's setting in data/git-policy.json. Exit 3: needs the owner's OK")
+    parser.add_argument("--allow-mass-delete", action="store_true", help="With --commit, --ship or --push: allow deleting most of a project. Only when the owner asked for it")
     parser.add_argument("--policy", action="store_true", help="Show each repo's push setting")
     parser.add_argument("--full", action="store_true", help="With --run: also print the lines for repos that are OK")
     parser.add_argument("--pull", dest="pull_repo", metavar="REPO_PATH", help="Run git pull --ff-only on REPO_PATH")
@@ -3640,7 +3785,7 @@ def main(argv: list[str] | None = None) -> int:
         if not args.commit_msg or not args.files:
             print("Error: --commit requires both --message and --files.", file=sys.stderr)
             return 2
-        ok, msg = git_commit_selected(Path(args.commit_repo), args.files, args.commit_msg)
+        ok, msg = git_commit_selected(Path(args.commit_repo), args.files, args.commit_msg, allow_mass_delete=args.allow_mass_delete)
         print(f"[{'OK' if ok else 'FAIL'}] {msg}")
         return 0 if ok else 1
     if args.ship_repo:
@@ -3648,7 +3793,8 @@ def main(argv: list[str] | None = None) -> int:
         if bool(args.commit_msg) != bool(args.files):
             print("Error: --ship takes both --message and --files, or neither to push what is committed.", file=sys.stderr)
             return 2
-        code, msg = git_ship.ship(Path(args.ship_repo), workspace, args.files, args.commit_msg or "")
+        code, msg = git_ship.ship(Path(args.ship_repo), workspace, args.files, args.commit_msg or "",
+                                   allow_mass_delete=args.allow_mass_delete)
         status = {0: "OK", 3: "ASK"}.get(code, "FAIL")
         print(f"[{status}] {msg}")
         return code
@@ -3660,7 +3806,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Work branch: {policy['work_branch']}. Repos not listed: ask.")
         return 0
     if args.push_repo:
-        ok, msg = git_safe_push(Path(args.push_repo), workspace=workspace)
+        ok, msg = git_safe_push(Path(args.push_repo), workspace=workspace, allow_mass_delete=args.allow_mass_delete)
         print(f"[{'OK' if ok else 'FAIL'}] {msg}")
         return 0 if ok else 1
     if args.pull_repo:

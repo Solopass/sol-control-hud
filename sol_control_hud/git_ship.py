@@ -93,7 +93,8 @@ def _run_tests(repo: Path) -> tuple[bool, str]:
     return False, "\n".join([ln[:200] for ln in out.splitlines() if ln.strip()][-12:] + [f"Full output: {log}"])
 
 
-def ship(repo: Path, workspace: Path, files: list[str] | None = None, message: str = "") -> tuple[int, str]:
+def ship(repo: Path, workspace: Path, files: list[str] | None = None, message: str = "", *,
+         allow_mass_delete: bool = False) -> tuple[int, str]:
     repo = Path(os.path.abspath(repo))
     top = _out(repo, "rev-parse", "--show-toplevel") if repo.is_dir() else ""
     if not top or Path(top).resolve() != repo.resolve():
@@ -108,6 +109,9 @@ def ship(repo: Path, workspace: Path, files: list[str] | None = None, message: s
     branch = _out(repo, "rev-parse", "--abbrev-ref", "HEAD")
     if not branch or branch == "HEAD":
         return result(FAIL, "cannot ship from detached HEAD")
+    problem = wh._checkout_problem(repo)
+    if problem:
+        return result(FAIL, f"nothing committed or pushed, {problem}")
     remote, target = wh._get_upstream_ref(repo) or ("origin", branch)
     # Everything that would go out, not only `files`: earlier commits may never have been tested.
     needs_tests = any(Path(f).suffix.lower() not in DOC_SUFFIXES for f in (files or []))
@@ -119,7 +123,7 @@ def ship(repo: Path, workspace: Path, files: list[str] | None = None, message: s
             return result(FAIL, f"tests failed, nothing committed or pushed\n{text}")
         done.append(text)
     if files:
-        ok, text = wh.git_commit_selected(repo, files, message)
+        ok, text = wh.git_commit_selected(repo, files, message, allow_mass_delete=allow_mass_delete)
         if not ok:
             return result(FAIL, f"commit failed: {text}")
         done.append(f"committed {_out(repo, 'rev-parse', '--short', 'HEAD')}")
@@ -157,5 +161,5 @@ def ship(repo: Path, workspace: Path, files: list[str] | None = None, message: s
             return result(OK, "nothing to push")
         return result(NEEDS_OK, f"needs the owner's OK: {count} commit(s) for {remote}/{target}. After a yes: --push")
 
-    ok, text = wh.git_safe_push(repo, target_branch=target, workspace=workspace)
+    ok, text = wh.git_safe_push(repo, target_branch=target, workspace=workspace, allow_mass_delete=allow_mass_delete)
     return result(OK if ok else FAIL, text if ok else f"not pushed: {text}")

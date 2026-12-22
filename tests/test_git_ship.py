@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
@@ -238,3 +241,188 @@ def test_only_the_exact_allowed_fake_secret_passes(ws: Path) -> None:
     before = _heads(ws)
     code, msg = _ship(ws, "k.py", f"k = '{fake} {other}'\n")
     assert code == 1 and "GitHub token" in msg and _heads(ws) == before
+
+
+def _add_files(repo: Path, folder: str, count: int) -> None:
+    (repo / folder).mkdir()
+    for i in range(count):
+        (repo / folder / f"f{i}.txt").write_text(f"file {i}\n", encoding="utf-8")
+    _g(repo, "add", folder)
+    _g(repo, "commit", "-q", "-m", f"add {folder}")
+    _g(repo, "push", "-q", "origin", "main")
+
+
+def _empty_clone(ws: Path) -> Path:
+    repo = ws / "proj"
+    _g(ws.parent, "clone", "-q", "--no-checkout", str(ws.parent / "remote.git"), str(ws / "empty"))
+    for k in ("user.email", "user.name"):
+        _g(ws / "empty", "config", k, _g(repo, "config", k))
+    return ws / "empty"
+
+
+def test_unpacked_clone_is_reported_as_such_and_cannot_be_committed(ws: Path) -> None:
+    repo = _empty_clone(ws)
+    (paths.DATA_DIR / git_policy.FILENAME).write_text(json.dumps({"repos": {"empty": "branch"}}), encoding="utf-8")
+    data = wh._compute_hygiene_data(ws)
+    assert [i["repo"] for i in data["not_unpacked"]] == ["empty"] and data["dirty"] == [] and "empty" not in data["missing_gitignore"]
+    assert "## Files Not Unpacked" in wh.format_markdown_report(data)
+    lines: list[str] = []
+    assert wh.run_git_health(ws, lambda text, tag="info": lines.append(text), threading.Event()) == 0
+    assert any("empty" in ln and "[not unpacked" in ln for ln in lines)
+    entry = next(e for e in wh.list_git_repos_chronological(ws) if e["name"] == "empty")
+    assert entry["not_unpacked"] and entry["dirty"] == 0 and entry["hold_reason"] == "not unpacked"
+    (repo / "new.txt").write_text("n\n", encoding="utf-8")
+    assert wh._repo_status_snapshot(repo)["dirty"] == 1
+    before, head = _heads(ws), _g(repo, "rev-parse", "HEAD")
+    for allow in (False, True):
+        ok, msg = wh.git_commit_selected(repo, ["new.txt"], "x", allow_mass_delete=allow)
+        assert not ok and "not unpacked" in msg
+        code, msg = git_ship.ship(repo, ws, ["new.txt"], "x", allow_mass_delete=allow)
+        assert code == 1 and "not unpacked" in msg
+    assert _heads(ws) == before and _g(repo, "rev-parse", "HEAD") == head and not (repo / ".git" / "index").exists()
+    (repo / "new.txt").unlink()
+    _g(repo, "checkout", "HEAD")  # the fix the message names
+    assert (repo / "a.txt").is_file() and not wh._checkout_problem(repo)
+
+
+def test_new_repo_and_partial_checkout_are_not_called_unpacked(ws: Path) -> None:
+    _add_files(ws / "proj", "docs", 25)
+    _g(ws.parent, "init", "-q", str(ws / "fresh"))
+    part = _empty_clone(ws)
+    _g(part, "sparse-checkout", "set", "--cone")
+    _g(part, "checkout", "HEAD")
+    assert not (part / "docs").exists() and (part / "a.txt").is_file()
+    data = wh._compute_hygiene_data(ws)
+    assert data["not_unpacked"] == [] and data["dirty"] == []
+    (part / "a.txt").write_text("changed\n", encoding="utf-8")
+    ok, msg = wh.git_commit_selected(part, ["a.txt"], "edit")
+    assert ok, msg
+    assert len(_g(part, "ls-tree", "-r", "--name-only", "HEAD").splitlines()) == 26
+
+
+@pytest.mark.parametrize("spec", [".", "./", "*", ":/", "sub/.."])
+def test_commit_refuses_the_whole_repo_as_a_path(ws: Path, spec: str) -> None:
+    repo = ws / "proj"
+    (repo / "sub").mkdir()
+    (repo / "b.txt").write_text("b\n", encoding="utf-8")
+    for path in (spec, str(repo)):
+        ok, msg = wh.git_commit_selected(repo, ["b.txt", path], "all")
+        assert not ok and "not the whole repo" in msg
+    assert _g(repo, "status", "--short") == "?? b.txt"
+
+
+def test_mass_delete_is_refused_at_commit_until_allowed(ws: Path) -> None:
+    _set("branch")
+    repo = ws / "proj"
+    _add_files(repo, "docs", 25)
+    before = _heads(ws)
+    shutil.rmtree(repo / "docs")
+    (repo / "new.txt").write_text("n\n", encoding="utf-8")
+    code, msg = git_ship.ship(repo, ws, ["docs", "new.txt"], "clean out")
+    assert code == 1 and "delete 25 of the project's 26 files" in msg and "--allow-mass-delete" in msg
+    assert _heads(ws) == before and "?? new.txt" in _g(repo, "status", "--short")  # nothing left staged
+    code, msg = git_ship.ship(repo, ws, ["docs", "new.txt"], "clean out", allow_mass_delete=True)
+    assert code == 0 and "origin/dev" in msg
+    assert _g(ws.parent / "remote.git", "ls-tree", "-r", "--name-only", "dev").split() == ["a.txt", "new.txt"]
+
+
+def test_mass_delete_made_with_plain_git_is_refused_at_push(ws: Path) -> None:
+    repo = ws / "proj"
+    _add_files(repo, "docs", 25)
+    _set("auto")
+    _g(repo, "rm", "-q", "-r", "docs")
+    _g(repo, "commit", "-q", "-m", "gone")
+    before = _heads(ws)
+    for target in (None, "dev"):  # an existing branch, and one that is new on the remote
+        ok, msg = wh.git_safe_push(repo, target_branch=target)
+        assert not ok and "delete 25 of the project's 26 files" in msg
+    assert _heads(ws) == before
+    assert wh.main(["--workspace", str(ws), "--push", str(repo)]) == 1
+    assert wh.main(["--workspace", str(ws), "--push", str(repo), "--allow-mass-delete"]) == 0
+    assert _heads(ws)["main"] == _g(repo, "rev-parse", "HEAD")
+
+
+def test_ordinary_deletes_and_a_moved_folder_still_go_through(ws: Path) -> None:
+    repo = ws / "proj"
+    _add_files(repo, "docs", 60)
+    _set("auto")
+    (repo / "docs").rename(repo / "manual")  # moved outside git: old paths missing, new ones untracked
+    ok, msg = wh.git_commit_selected(repo, ["docs", "manual"], "move")
+    assert ok, msg
+    for i in range(25):  # over the count, under half
+        (repo / "manual" / f"f{i}.txt").unlink()
+    ok, msg = wh.git_commit_selected(repo, ["manual"], "trim")
+    assert ok, msg
+    ok, msg = wh.git_safe_push(repo)
+    assert ok, msg
+
+
+def test_files_added_on_the_remote_meanwhile_are_not_deletions(ws: Path) -> None:
+    repo = ws / "proj"
+    _g(repo, "checkout", "-q", "-b", "feat/x")
+    (repo / "b.txt").write_text("b\n", encoding="utf-8")
+    _g(repo, "add", "b.txt")
+    _g(repo, "commit", "-q", "-m", "b")
+    _g(repo, "checkout", "-q", "main")
+    _add_files(repo, "docs", 25)
+    _g(repo, "checkout", "-q", "feat/x")
+    _set("auto")
+    ok, msg = wh.git_safe_push(repo)
+    assert ok and "origin/feat/x" in msg, msg
+
+
+def test_missing_index_with_files_present_gets_advice_that_keeps_edits(ws: Path) -> None:
+    repo = ws / "proj"
+    (repo / ".git" / "index").unlink()
+    (repo / "a.txt").write_text("my edit\n", encoding="utf-8")
+    ok, msg = wh.git_commit_selected(repo, ["a.txt"], "x")
+    assert not ok and "index missing" in msg and "git reset" in msg and "checkout" not in msg
+    _g(repo, "reset", "-q")
+    assert (repo / "a.txt").read_text(encoding="utf-8") == "my edit\n"
+    ok, msg = wh.git_commit_selected(repo, ["a.txt"], "x")
+    assert ok, msg
+
+
+@pytest.mark.skipif(os.name != "nt", reason="these names are fine elsewhere")
+def test_clone_with_a_name_windows_cannot_use_is_not_told_to_check_out(ws: Path) -> None:
+    repo = ws / "proj"
+    blob = _g(repo, "rev-parse", "HEAD:a.txt")
+    _g(repo, "-c", "core.protectNTFS=false", "update-index", "--add", "--cacheinfo", f"100644,{blob},es/es:g.csv")
+    _g(repo, "commit", "-q", "-m", "odd name")
+    _g(repo, "push", "-q", "origin", "main")
+    subprocess.run(["git", "clone", "-q", str(ws.parent / "remote.git"), str(ws / "odd")], capture_output=True)
+    why = wh._checkout_problem(ws / "odd")
+    assert why.startswith("not unpacked:") and "'es/es:g.csv'" in why and "checkout" not in why
+
+
+def test_refused_mass_delete_keeps_what_was_staged(ws: Path) -> None:
+    repo = ws / "proj"
+    _add_files(repo, "docs", 25)
+    shutil.rmtree(repo / "docs")
+    _g(repo, "rm", "-q", "--cached", "a.txt")
+    for name in ("i.tsx", "[id].tsx"):
+        (repo / name).write_text("x\n", encoding="utf-8")
+    _g(repo, "add", "i.tsx")
+    before = _g(repo, "status", "--short")
+    ok, msg = wh.git_commit_selected(repo, ["docs", "a.txt", "[id].tsx"], "x")
+    assert not ok and "delete" in msg
+    assert _g(repo, "status", "--short") == before
+
+
+def test_push_names_the_branch_to_fetch(ws: Path) -> None:
+    repo = ws / "proj"
+    _g(repo, "push", "-q", "origin", "main:side")
+    single = ws / "single"
+    _g(ws.parent, "clone", "-q", "--single-branch", "-b", "side", str(ws.parent / "remote.git"), str(single))
+    _add_files(repo, "docs", 2)  # main moves on; the single-branch clone never hears of it
+    _g(single, "checkout", "-q", "-b", "feat")
+    for k in ("user.email", "user.name"):
+        _g(single, "config", k, "t@example.com")
+    (single / "b.txt").write_text("b\n", encoding="utf-8")
+    ok, msg = wh.git_commit_selected(single, ["b.txt"], "b")
+    assert ok, msg
+    ok, msg = wh.git_safe_push(single)
+    assert not ok and "`git fetch origin main`" in msg
+    _g(single, "fetch", "-q", "origin", "main")
+    ok, msg = wh.git_safe_push(single)
+    assert ok, msg
