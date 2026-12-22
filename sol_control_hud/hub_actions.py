@@ -628,9 +628,24 @@ def review_action(self, target: str, body: dict | None = None) -> dict:
     if target == "open_note":
         note = w.state().get("note")
         if not note or not _hub.Path(note).exists():
-            return {"ok": False, "why": "no review note yet: it's made with the first missed question"}
+            return {"ok": False, "why": "no review note yet: it's made with the first solved question"}
         _hub.os.startfile(note)
         return {"ok": True, "why": "opening today's review note"}
+    if target in ("open_notes_dir", "open_folder", "notes_folder"):
+        folder = getattr(w, "_notes_dir", None) or exam_review.NOTES_DIR
+        folder = _hub.Path(folder)
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            _hub.os.startfile(str(folder))
+            return {"ok": True, "why": f"opening notes folder ({folder})"}
+        except OSError as e:
+            return {"ok": False, "why": f"could not open notes folder: {e}"}
+    if target in ("mark_wrong", "wrong"):
+        r = w.mark_wrong()
+        if r.get("ok") and r.get("item"):
+            self.cmds.put(("review_update_hud", r["item"]))
+        _hub.log(f"exam review: mark_wrong -> {r.get('why')}")
+        return r
     if target in ("retry_gemini", "bad", "verify"):
         r = w.retry_gemini()
         if r.get("ok") and r.get("item"):
@@ -672,8 +687,9 @@ def review_action(self, target: str, body: dict | None = None) -> dict:
         query = exam_review.build_brave_ai_query(cur)
         import urllib.parse
         url = f"https://search.brave.com/search?q={urllib.parse.quote_plus(query)}"
-        _hub.webbrowser.open_new_tab(url)
-        _hub.log(f"exam review: brave_search -> opened {url[:60]}...")
+        if not (body or {}).get("client_handled"):
+            _hub.webbrowser.open_new_tab(url)
+            _hub.log(f"exam review: brave_search -> opened {url[:60]}...")
         return {"ok": True, "why": "Opened Brave AI Search", "query": query, "text": text}
     if target in ("hud", "popup", "toggle_hud"):
         b = body or {}

@@ -49,7 +49,8 @@ function renderReview(p) {
   pill.style.color = ['reading', 'answering'].includes(st) ? 'var(--cyan)' : '';
   const countParts = [];
   if (r.answered) countParts.push(`${r.answered} solved`);
-  else if (r.correct || r.wrong) countParts.push(`${r.correct} ✓ · ${r.wrong} ✗`);
+  else if (r.correct) countParts.push(`${r.correct} ✓`);
+  if (r.wrong) countParts.push(`${r.wrong} ✗`);
   $('revCount').textContent = countParts.join(' · ');
   const tg = $('revToggle'); tg.dataset.target = r.running ? 'stop' : 'start'; tg.textContent = r.running ? 'Stop' : 'Start';
   tg.disabled = !r.running && !r.rect; tg.title = r.rect ? '' : 'Set the box first';
@@ -57,6 +58,13 @@ function renderReview(p) {
   $('revBox').textContent = r.rect ? `Box ${r.rect[2]}×${r.rect[3]} at (${r.rect[0]}, ${r.rect[1]}) · looks every 3 s · real-time exam solver` : 'No box yet: drag a box around the question area, then Set box & start.';
   const c = r.current, cur = $('revCurrent');
   const retryTop = $('revRetryBtn'); if (retryTop) retryTop.disabled = !c;
+  const wrongTop = $('revMarkWrongBtn');
+  if (wrongTop) {
+    wrongTop.disabled = !c;
+    const isWrong = !!(c && c.marked_wrong);
+    wrongTop.textContent = isWrong ? '✗ Marked wrong' : '✗ Mark wrong';
+    wrongTop.classList.toggle('danger', isWrong);
+  }
   const braveTop = $('revBraveTopBtn'); if (braveTop) braveTop.disabled = !c;
   const snipBtn = $('revSnipBtn'); if (snipBtn) { snipBtn.textContent = r.parts_count > 1 ? `➕ Add Snip (${r.parts_count} parts)` : '➕ Add Snip (Scroll)'; }
   const hudCb = $('revToggleHud'); if (hudCb && document.activeElement !== hudCb) { hudCb.checked = !!r.hud_enabled; }
@@ -95,6 +103,7 @@ function renderReview(p) {
     const typeLabel = qType === 'matching' ? 'Matching' : qType === 'fill_in_the_blank' ? 'Fill-in-Blank' : qType === 'ordering' ? 'Ordering' : '';
     const typeBadge = typeLabel ? ` <span class="pill" style="font-size:0.75rem;padding:2px 6px">${typeLabel}</span>` : '';
     const modelBadge = isGemini ? ' <span class="pill" style="background:#0284c7;color:#fff;font-size:0.75rem;padding:2px 6px">✨ Gemini 3.8 Flash</span>' : '';
+    const wrongBadge = c.marked_wrong ? ' <span class="pill bad" style="font-size:0.75rem;padding:2px 6px">✗ Marked wrong</span>' : '';
     let ansTitle = c.answer || (c.answer_labels || []).join(', ');
     if (qType === 'matching' && c.matching_pairs && c.matching_pairs.length) {
       ansTitle = `${c.matching_pairs.length} Pairs Matched`;
@@ -103,17 +112,19 @@ function renderReview(p) {
     } else if (qType === 'fill_in_the_blank' && c.blank_answers && c.blank_answers.length) {
       ansTitle = c.blank_answers[0];
     }
-    const head = `<span style="color:${isGemini ? 'var(--cyan)' : 'var(--green)'}">💡 Answer: ${esc(ansTitle)} · ${esc(c.topic || 'Solved')}</span>${typeBadge}${modelBadge}`;
+    const head = `<span style="color:${isGemini ? 'var(--cyan)' : 'var(--green)'}">💡 Answer: ${esc(ansTitle)} · ${esc(c.topic || 'Solved')}</span>${typeBadge}${modelBadge}${wrongBadge}`;
     const whyWrong = c.why_previous_wrong ? `<p class="rev-explain" style="color:var(--amber);margin-bottom:6px"><b>Previous attempt issue:</b> ${esc(c.why_previous_wrong)}</p>` : '';
     const body = `${whyWrong}<p class="rev-explain">${esc(c.explanation || '')}</p>`;
     const autoScrollBtn = `<button class="mini primary" style="margin-top:8px" data-act="review" data-target="auto_scroll" title="Simulate scroll down, stitch, and solve">⚡ Auto-Scroll & Solve</button>`;
     const retryBtn = isGemini ? '' : `<button class="mini danger" style="margin-top:8px" data-act="review" data-target="retry_gemini" title="Verify or re-solve with Gemini 3.8 Flash">🔍 Verify / Retry (Gemini)</button>`;
+    const wrongBtn = `<button class="mini${c.marked_wrong ? ' danger' : ''}" style="margin-top:8px" data-act="review" data-target="mark_wrong" title="Mark this question's answer as wrong (saved to notes)">${c.marked_wrong ? '✗ Marked wrong' : '✗ Mark wrong'}</button>`;
     const braveBtn = `<button class="mini" style="margin-top:8px;background:#ea580c;color:#fff" data-act="review" data-target="brave_search" title="Copy question & choices to clipboard and search in Brave using AI mode">🦁 Brave AI Search</button>`;
+    const folderBtn = `<button class="mini ghost" style="margin-top:8px" data-act="review" data-target="open_folder" title="Open the folder where all exam review notes are stored">📁 Notes folder</button>`;
     setHTML(cur, `<div class="row"><b>${head}</b><span class="dim small">${esc(c.at || '')}${c.seconds ? ` · ${c.seconds} s` : ''}</span></div>` +
-      `<div class="rev-q">${esc(c.question)}</div>${exhibitHtml}${contentHtml}${body}<div style="display:flex;gap:8px;flex-wrap:wrap">${autoScrollBtn}${retryBtn}${braveBtn}</div>`);
+      `<div class="rev-q">${esc(c.question)}</div>${exhibitHtml}${contentHtml}${body}<div style="display:flex;gap:8px;flex-wrap:wrap">${autoScrollBtn}${retryBtn}${wrongBtn}${braveBtn}${folderBtn}</div>`);
   }
   setHTML($('revHistory'), (r.history || []).map((h) => `<div class="item"><span>${h.n}. ${esc(h.topic || h.question)}</span>` +
-    `<span style="color:${h.gemini ? 'var(--cyan)' : 'var(--green)'}">${h.gemini ? '✨' : '✓'}</span></div>`).join('') || '<div class="empty">nothing yet</div>');
+    `<span style="color:${h.wrong ? 'var(--red, #ef4444)' : h.gemini ? 'var(--cyan)' : 'var(--green)'}">${h.wrong ? '✗' : h.gemini ? '✨' : '✓'}</span></div>`).join('') || '<div class="empty">nothing yet</div>');
   const topics = Object.entries(r.topics || {}).sort((a, b) => b[1] - a[1]);
   setHTML($('revTopics'), topics.map(([t, n]) => `<div class="item"><span>${esc(t)}</span><span style="color:var(--cyan)">${n}×</span></div>`).join('')
     || '<div class="empty">no topics recorded yet</div>');

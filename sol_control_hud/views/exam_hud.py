@@ -24,6 +24,7 @@ class ExamHudWindow:
         on_add_snip: Callable[[], None] | None = None,
         on_pick_snip: Callable[[], None] | None = None,
         on_auto_scroll: Callable[[], None] | None = None,
+        on_mark_wrong: Callable[[], None] | None = None,
         on_close: Callable[[], None] | None = None,
     ):
         self.parent = parent
@@ -31,6 +32,7 @@ class ExamHudWindow:
         self.on_add_snip = on_add_snip
         self.on_pick_snip = on_pick_snip
         self.on_auto_scroll = on_auto_scroll
+        self.on_mark_wrong = on_mark_wrong
         self.on_close = on_close
         self.win: tk.Toplevel | None = None
         self.title_lbl: tk.Label | None = None
@@ -38,6 +40,7 @@ class ExamHudWindow:
         self.topic_lbl: tk.Label | None = None
         self.ans_lbl: tk.Label | None = None
         self.bad_btn: tk.Button | None = None
+        self.wrong_btn: tk.Button | None = None
         self.snip_btn: tk.Button | None = None
         self.auto_scroll_btn: tk.Button | None = None
         self.copy_btn: tk.Button | None = None
@@ -173,7 +176,23 @@ class ExamHudWindow:
             font=("Segoe UI", 9, "bold"),
             cursor="hand2",
         )
-        self.bad_btn.pack(side=tk.LEFT)
+        self.bad_btn.pack(side=tk.LEFT, padx=(0, 8))
+
+        self.wrong_btn = tk.Button(
+            btn_frame,
+            text="✗ Wrong",
+            command=self._on_click_mark_wrong,
+            bg="#334155",
+            fg="#fca5a5",
+            activebackground="#991b1b",
+            activeforeground="#ffffff",
+            bd=0,
+            padx=8,
+            pady=4,
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+        )
+        self.wrong_btn.pack(side=tk.LEFT, padx=(0, 8))
 
         self.snip_btn = tk.Button(
             btn_frame,
@@ -318,6 +337,14 @@ class ExamHudWindow:
             self.badge_lbl.config(text=f"⚡ sol-vision ({type_label})", fg="#94a3b8")
             self.bad_btn.config(state=tk.NORMAL, text="🔍 Verify / Retry (Gemini)")
 
+        if self.wrong_btn:
+            is_wrong = bool(item.get("marked_wrong"))
+            self.wrong_btn.config(
+                text="✗ Marked" if is_wrong else "✗ Wrong",
+                bg="#991b1b" if is_wrong else "#334155",
+                fg="#ffffff" if is_wrong else "#fca5a5",
+            )
+
         if self.snip_btn:
             self.snip_btn.config(text="📜 Snip Scroll")
 
@@ -379,7 +406,7 @@ class ExamHudWindow:
             choices = item.get("choices") or []
             sel_labels = set(item.get("answer_labels") or item.get("correct_labels") or [])
             if not sel_labels and item.get("answer"):
-                sel_labels = set(re.findall(r"\b([A-Z])\b", str(item.get("answer"))))
+                sel_labels = set(re.findall(r"(?:^|[;,]\s*)([A-Z])\b", str(item.get("answer"))))
             for c in choices:
                 lb, txt = c.get("label", "").strip(), c.get("text", "")
                 is_sel = lb in sel_labels
@@ -458,6 +485,10 @@ class ExamHudWindow:
                             self.win.after(0, lambda: self.bad_btn.config(state=tk.NORMAL, text="🔍 Verify / Retry (Gemini)") if self.bad_btn else None)
             import threading
             threading.Thread(target=_worker, name="hud-retry-gemini", daemon=True).start()
+
+    def _on_click_mark_wrong(self) -> None:
+        if self.on_mark_wrong:
+            self.on_mark_wrong()
 
     def _on_click_snip(self) -> None:
         if self.on_add_snip:

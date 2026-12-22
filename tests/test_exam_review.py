@@ -582,6 +582,90 @@ def test_hub_review_action_brave_search(tmp_path, monkeypatch):
     assert "https://search.brave.com/search?q=" in opened_urls[0]
     assert "%3F%3F" in opened_urls[0] or "??" in opened_urls[0]
 
+    # When client_handled=True (dashboard already opened a tab), do not open a duplicate tab
+    res2 = hub.Hub.review_action(None, "brave_search", {"client_handled": True})
+    assert res2["ok"] is True
+    assert len(opened_urls) == 1
+
+
+def test_mark_wrong_toggles_and_notes(tmp_path):
+    items = []
+    w, _ = make(tmp_path, [graded()], on_item=lambda it: items.append(it))
+    assert w.mark_wrong()["ok"] is False
+
+    assert w._process(b"png", force=True) is True
+    res = w.mark_wrong()
+    assert res["ok"] is True and res["marked_wrong"] is True
+    s = w.state()
+    assert s["wrong"] == 1
+    assert s["current"]["marked_wrong"] is True
+    assert s["history"][0]["wrong"] is True and s["history"][0]["ok"] is False
+    assert items[-1]["marked_wrong"] is True
+
+    note = next((tmp_path / "School").glob("* practice exam.md")).read_text(encoding="utf-8")
+    assert "Marked Wrong" in note
+    assert "**Marked Answer:** C. 255.255.255.192" in note
+
+    # Ticker slide shows both solved and wrong counts
+    sl = sn.review_slide({**s, "running": True})
+    assert "1 solved · 1 ✗" in sl["text"]
+    assert "[Marked WRONG]" in sl["detail"]
+
+    # Toggle back off
+    res2 = w.mark_wrong()
+    assert res2["ok"] is True and res2["marked_wrong"] is False
+    assert w.state()["wrong"] == 0
+    assert w.state()["history"][0]["wrong"] is False
+
+
+def test_hub_review_action_open_folder(tmp_path, monkeypatch):
+    from sol_control_hud import hub
+
+    opened = []
+    monkeypatch.setattr("os.startfile", lambda p: opened.append(p), raising=False)
+    notes_dir = tmp_path / "SchoolNotes"
+    w, _ = make(tmp_path, [])
+    w._notes_dir = notes_dir
+    monkeypatch.setattr("sol_control_hud.exam_review.watcher", lambda: w)
+
+    res = hub.Hub.review_action(None, "open_folder")
+    assert res["ok"] is True
+    assert notes_dir.is_dir()
+    assert opened == [str(notes_dir)]
+
+
+def test_append_note_fallback_label_regex_ignores_prose(tmp_path):
+    item = {
+        "question": "Which article is used?",
+        "choices": [
+            {"label": "A", "text": "Wrong option"},
+            {"label": "B", "text": "Right option"},
+        ],
+        "answer_labels": [],
+        "correct_labels": [],
+        "answer": "I think A is incorrect; B",
+        "topic": "Regex test",
+    }
+    note_path = er.append_note(item, notes_dir=tmp_path)
+    content = note_path.read_text(encoding="utf-8")
+    assert "- [ ] A. Wrong option" in content
+    assert "- [x] **B.** Right option" in content
+
+
+def test_process_note_oserror_keeps_previous_note_path(tmp_path, monkeypatch):
+    w, _ = make(tmp_path, [graded(q="Q1?"), graded(q="Q2?")])
+    assert w._process(b"png1", force=True) is True
+    first_note = w.state()["note"]
+    assert first_note and first_note.endswith("practice exam.md")
+
+    def boom(*a, **kw):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(er, "append_note", boom)
+    assert w._process(b"png2", force=True) is True
+    assert w.state()["note"] == first_note
+    assert "note not saved" in w.state()["text"]
+
 
 
 

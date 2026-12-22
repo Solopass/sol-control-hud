@@ -962,6 +962,7 @@ class Hub:
                     on_add_snip=lambda: self.review_action("snip"),
                     on_pick_snip=lambda: self.review_action("pick_snip"),
                     on_auto_scroll=lambda: self.review_action("auto_scroll"),
+                    on_mark_wrong=lambda: self.review_action("mark_wrong"),
                     on_close=lambda: self.review_action("toggle_hud", {"enabled": False}),
                 )
             except Exception as e:

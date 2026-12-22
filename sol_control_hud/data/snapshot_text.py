@@ -434,7 +434,9 @@ def review_slide(r: dict) -> dict:
     else:
         segs += [(r.get("text") or "watching", MUTED)]
     count_str = (f"{r.get('answered', 0)} solved" if r.get("answered")
-                 else (f"{r.get('correct', 0)} ✓ {r.get('wrong', 0)} ✗" if (r.get("correct") or r.get("wrong")) else ""))
+                 else (f"{r.get('correct', 0)} ✓" if r.get("correct") else ""))
+    if r.get("wrong"):
+        count_str = f"{count_str} · {r['wrong']} ✗" if count_str else f"{r['wrong']} ✗"
     if count_str:
         segs += [SEP, (count_str, TEXT)]
     if busy:
@@ -442,10 +444,11 @@ def review_slide(r: dict) -> dict:
     elif not r.get("running"):
         segs += [SEP, ("stopped", MUTED)]
     if cur:
+        wrong_line = "[Marked WRONG]\n" if cur.get("marked_wrong") else ""
         model_line = f"[{cur.get('model', 'sol-vision')}]\n" if cur.get("model") else ""
         why_wrong = f"\nPrevious attempt issue: {cur['why_previous_wrong']}\n" if cur.get("why_previous_wrong") else ""
         exhibit = f"\n[Exhibit]:\n{cur['exhibit_text']}\n" if cur.get("exhibit_text") else ""
-        detail = (f"{model_line}{cur.get('question', '')}{exhibit}\nAnswer: {cur.get('answer', '')}\n"
+        detail = (f"{wrong_line}{model_line}{cur.get('question', '')}{exhibit}\nAnswer: {cur.get('answer', '')}\n"
                   f"{cur.get('explanation', '')}{why_wrong}")
     else:
         detail = r.get("text") or ""

@@ -486,7 +486,7 @@ def append_note(item: dict, notes_dir: Path | None = None, now: datetime | None 
         if choices:
             sel_labels = set(item.get("answer_labels") or item.get("correct_labels") or [])
             if not sel_labels and item.get("answer"):
-                sel_labels = set(re.findall(r"\b([A-Z])\b", str(item.get("answer"))))
+                sel_labels = set(re.findall(r"(?:^|[;,]\s*)([A-Z])\b", str(item.get("answer"))))
             c_lines = []
             for c in choices:
                 lb = c.get("label", "").strip()
@@ -536,6 +536,27 @@ def append_gemini_retry(item: dict, notes_dir: Path | None = None, now: datetime
     )
     with open(path, "a", encoding="utf-8") as f:
         f.write(body)
+    return path
+
+
+def append_marked_wrong(item: dict, notes_dir: Path | None = None, now: datetime | None = None) -> Path:
+    """Appends a 'Marked Wrong' callout to today's practice exam note."""
+    notes_dir, now = notes_dir or NOTES_DIR, now or datetime.now()
+    notes_dir.mkdir(parents=True, exist_ok=True)
+    path = notes_dir / f"{now:%Y-%m-%d} practice exam.md"
+    head = "" if path.exists() else (f"# Practice exam {now:%Y-%m-%d}\n\nQuestions from practice exam, "
+                                     f"solved and explained in real time by local AI ({MODEL}).\n")
+    ans = item.get("answer") or item.get("correct") or "(none)"
+    topic = item.get("topic") or "Question"
+    q = (item.get("question") or "").strip().replace("\n", "\n> ")
+    body = (
+        f"\n> [!FAILURE] **Marked Wrong** ({now:%H:%M})\n"
+        f"> **Question:** {q}\n"
+        f"> **Marked Answer:** {ans}\n"
+        f"> **Topic:** {topic}\n\n"
+    )
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(head + body)
     return path
 
 
@@ -712,6 +733,45 @@ class ReviewWatcher:
         self._last_cut_off_png = None
         self._set(current=None, history=[], correct=0, wrong=0, answered=0, topics={})
         return {"ok": True, "why": "cleared this session's list"}
+
+    def mark_wrong(self) -> dict:
+        """Toggle the current question's answer as marked wrong, update session count, and log to notes."""
+        note_path: str | None = None
+        with self._mu:
+            cur = self._s.get("current")
+            if not cur:
+                return {"ok": False, "why": "No current question to mark wrong"}
+            now_wrong = not bool(cur.get("marked_wrong"))
+            cur["marked_wrong"] = now_wrong
+            if now_wrong:
+                self._s["wrong"] = self._s.get("wrong", 0) + 1
+            else:
+                self._s["wrong"] = max(0, self._s.get("wrong", 0) - 1)
+            hist = self._s.get("history") or []
+            if hist:
+                q_prefix = str(cur.get("question") or "")[:140]
+                if not q_prefix or hist[0].get("question") == q_prefix:
+                    hist[0]["wrong"] = now_wrong
+                    hist[0]["ok"] = not now_wrong
+            cur_copy = dict(cur)
+        if now_wrong:
+            try:
+                note_path = str(append_marked_wrong(cur_copy, self._notes_dir))
+                with self._mu:
+                    self._s["note"] = note_path
+            except OSError:
+                from .swallow import note as swallow_note
+                swallow_note("exam_review.mark_wrong.append_note")
+        why = ("Marked answer as wrong (saved to notes)" if note_path
+               else ("Marked answer as wrong" if now_wrong else "Unmarked wrong"))
+        self._set(text=f"{'✗ Marked wrong' if now_wrong else 'Unmarked wrong'}: {cur_copy.get('answer') or cur_copy.get('topic') or 'current answer'}")
+        if self._on_item:
+            try:
+                self._on_item(cur_copy)
+            except Exception:
+                from .swallow import note as swallow_note
+                swallow_note("exam_review.mark_wrong.on_item")
+        return {"ok": True, "why": why, "item": cur_copy, "marked_wrong": now_wrong}
 
     def add_snip(self, rect: list[int] | None = None) -> dict:
         """Capture an additional in-memory snip for tall/scrolled multi-page questions, stitching vertically."""
@@ -915,7 +975,7 @@ class ReviewWatcher:
                 self.stop(why=f"Stopped by itself: no new question for {int(self.idle_stop // 60)} minutes.")
                 break
             self._set(next_look=time.strftime("%H:%M:%S", time.localtime(time.time() + self.interval)))
-            if self._s["status"] in ("reading", "explaining", "waiting"):
+            if self._s["status"] in ("reading", "answering", "explaining", "waiting"):
                 self._set(status="watching")
             self._wake.wait(self.interval)
             self._wake.clear()
@@ -1060,12 +1120,14 @@ class ReviewWatcher:
                     done_text = f"Ordered: {len(ordered_sequence)} steps ({item['seconds']:.0f} s)"
                 else:
                     done_text = f"Answer: {item['answer']} ({item['seconds']:.0f} s)"
+            note_err = ""
             try:
-                note = str(append_note(item, self._notes_dir))
+                note_path: str | None = str(append_note(item, self._notes_dir))
             except OSError as err:
-                note = f"(not saved: {err})"
-            self._record(item, note)
-            self._set(status="watching", text=done_text)
+                note_path = None
+                note_err = f" (note not saved: {err})"
+            self._record(item, note_path)
+            self._set(status="watching", text=done_text + note_err)
             if self._on_item:
                 try:
                     self._on_item(item)
