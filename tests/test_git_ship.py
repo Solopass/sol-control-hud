@@ -224,3 +224,17 @@ def test_older_push_tools_respect_the_setting(ws: Path) -> None:
         wh.run_safe_push_cmds(ws, lambda text, tag: out.append(text), threading.Event())
         text = "\n".join(out)
         assert "git -C" not in text and ("--ship" in text) is listed
+
+
+def test_only_the_exact_allowed_fake_secret_passes(ws: Path) -> None:
+    import hashlib
+
+    _set("branch")
+    fake, other = "ghp_" + "G" * 36, "ghp_" + "H" * 36
+    (paths.DATA_DIR / wh.ALLOWLIST_FILENAME).write_text(
+        json.dumps({"ignore_secrets_sha256": [hashlib.sha256(fake.encode()).hexdigest()]}), encoding="utf-8")
+    code, msg = _ship(ws, "k.py", f"k = '{fake}'\n")
+    assert code == 0, msg
+    before = _heads(ws)
+    code, msg = _ship(ws, "k.py", f"k = '{fake} {other}'\n")
+    assert code == 1 and "GitHub token" in msg and _heads(ws) == before

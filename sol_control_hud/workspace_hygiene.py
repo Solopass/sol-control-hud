@@ -22,6 +22,7 @@ Safety model:
 from __future__ import annotations
 
 import argparse
+import hashlib
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -353,6 +354,7 @@ def load_allowlist(config_path: Path | None = None) -> dict[str, set[str]]:
         "ignore_local_only": set(),
         "ignore_risky_files": set(),
         "ignore_ai_docs": set(),
+        "ignore_secrets_sha256": set(),
     }
     if not target.is_file():
         return empty
@@ -370,6 +372,16 @@ def load_allowlist(config_path: Path | None = None) -> dict[str, set[str]]:
     return empty
 
 
+def _secret_in(text: str, allowed: set[str]) -> str:
+    """The label of the first secret in `text`, or "". `allowed` holds SHA-256 hashes of exact values that are known
+    fakes (`ignore_secrets_sha256`), so the list itself never contains one; any other value still counts."""
+    for label, rx in SECRET_CONTENT_PATTERNS:
+        for m in rx.finditer(text):
+            if not allowed or hashlib.sha256(m[0].encode()).hexdigest() not in allowed:
+                return label
+    return ""
+
+
 def init_allowlist_file(config_path: Path | None = None) -> tuple[Path, bool]:
     """Create a starter git-ignored hygiene-ignore.json if missing. Returns (path, created)."""
     target = config_path or allowlist_path()
@@ -381,6 +393,7 @@ def init_allowlist_file(config_path: Path | None = None) -> tuple[Path, bool]:
         "ignore_local_only": [],
         "ignore_risky_files": [],
         "ignore_ai_docs": [],
+        "ignore_secrets_sha256": [],
     }
     target.write_text(json.dumps(template, indent=2) + "\n", encoding="utf-8")
     return target, True
@@ -860,11 +873,10 @@ def run_pre_push_scan(workspace: Path, emit: EmitFn, stop: threading.Event, appl
                 except OSError:
                     continue
                 if _COMBINED_SECRET_RX.search(text):
-                    for label, rx in SECRET_CONTENT_PATTERNS:
-                        if rx.search(text):
-                            msgs.append(("fail", f"[FAIL] {folder.name}: possible {label} -> {rel_posix}"))
-                            secrets += 1
-                            break
+                    label = _secret_in(text, al.get("ignore_secrets_sha256", set()))
+                    if label:
+                        msgs.append(("fail", f"[FAIL] {folder.name}: possible {label} -> {rel_posix}"))
+                        secrets += 1
 
         return {
             "kind": "ok",
@@ -2404,9 +2416,7 @@ def _scan_outgoing_commits(repo: Path, sha: str, known: list[str]) -> str:
             return f"Push blocked: checking unpushed commits took over {HISTORY_SCAN_TIMEOUT_S:.0f} s."
         return "" if rc == 0 else "Push blocked: could not read the unpushed commits to check them."
 
-    def _secret_in(text: str) -> str:
-        return next((label for label, rx in SECRET_CONTENT_PATTERNS if rx.search(text)), "")
-
+    allowed = load_allowlist().get("ignore_secrets_sha256", set())
     commit = path = ""
     in_message = in_header = False
 
@@ -2415,7 +2425,7 @@ def _scan_outgoing_commits(repo: Path, sha: str, known: list[str]) -> str:
         if line.startswith("\x01"):
             commit, in_message = line[1:], True
         elif in_message:
-            label = _secret_in(line)
+            label = _secret_in(line, allowed)
             if label:
                 return f"Push blocked: possible {label} in the message of unpushed commit {commit}"
             if line.endswith("\x02"):
@@ -2437,7 +2447,7 @@ def _scan_outgoing_commits(repo: Path, sha: str, known: list[str]) -> str:
         elif in_header and line.startswith("+++ "):
             path = line[4:].removeprefix("b/").rstrip("\t")
         elif not in_header and line.startswith("+"):
-            label = _secret_in(line[1:])
+            label = _secret_in(line[1:], allowed)
             if label:
                 return (f"Push blocked: possible {label} in '{path}' in unpushed commit {commit} "
                         "(removing it in a later commit does not take it out of the history)")
@@ -2466,6 +2476,7 @@ def git_safe_push(repo: Path, target_branch: str | None = None, workspace: Path 
         return False, f"git ls-files failed: {exc}"
     if ls.returncode != 0:
         return False, (ls.stderr or "git ls-files failed").strip()
+    allowed = load_allowlist().get("ignore_secrets_sha256", set())
     for rel in ls.stdout.splitlines():
         rp = rel.replace("\\", "/")
         if any(p.search(rp) for p in SUSPICIOUS_NAME_PATTERNS):
@@ -2474,9 +2485,9 @@ def git_safe_push(repo: Path, target_branch: str | None = None, workspace: Path 
         try:
             if fp.is_file() and fp.stat().st_size <= 1024 * 1024 and fp.suffix.lower() not in BINARY_SUFFIXES:
                 text = fp.read_text(encoding="utf-8", errors="ignore").replace("\0", "")  # NULs: UTF-16 text
-                for label, rx in SECRET_CONTENT_PATTERNS:
-                    if rx.search(text):
-                        return False, f"Push blocked: possible {label} in '{rp}'"
+                label = _secret_in(text, allowed)
+                if label:
+                    return False, f"Push blocked: possible {label} in '{rp}'"
         except OSError:
             continue
 
