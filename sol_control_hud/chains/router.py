@@ -22,7 +22,21 @@ from .llm import CHARS_PER_TOKEN, ChatResult, LLMError, load_registry
 ROUTER_URL = os.environ.get("SOL_ROUTER", "http://127.0.0.1:11440")
 LLM_DIR = Path(os.environ.get("SOL_LLM_DIR", r"D:\AI\Cache\llm"))
 STATE_FILE = Path(os.environ.get("SOL_LLM_STATE", str(LLM_DIR / "state.json")))
+DENIED_LOG = LLM_DIR / "vram-denied.jsonl"
+HUD_SNAPSHOT_URL = os.environ.get("SOL_HUD_SNAPSHOT", "http://127.0.0.1:7900/api/snapshot")
 ABORT_FLAG = LLM_DIR / "abort_inference.flag"
+# Normal decode speeds (tok/s), matching OBVLT tools/ai-slow-check.ps1.
+EXPECTED_TPS = {
+    "sol-fast": 130.0,
+    "sol-vision": 130.0,
+    "sol-desk": 130.0,
+    "sol-qwen9b": 130.0,
+    "sol-smart": 33.0,
+    "sol-long": 33.0,
+    "sol-qwen4": 33.0,
+}
+MIN_SPEED_FRACTION = 0.6  # deny when slowed by more than 40%
+SPILL_SHARED_GB = 1.0
 DESK_FALLBACK = {
     "sol-specialist": "sol-smart",
     "sol-coder": "sol-smart",
@@ -58,6 +72,65 @@ def engine_mode() -> str:
         return json.loads(STATE_FILE.read_text(encoding="utf-8-sig")).get("mode") or "unknown"
     except (OSError, ValueError):
         return "unknown"
+
+
+def _record_vram_denial(source: str, model: str, reason: str, guard: dict, snap: dict, expected_tps: float | None) -> None:
+    ai = guard.get("ai") or {}
+    entry = {
+        "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "source": source,
+        "model": model,
+        "reason": reason,
+        "ai_dedicated_gb": ai.get("dedicated_gb"),
+        "ai_shared_gb": ai.get("shared_gb"),
+        "others_gb": guard.get("others_gb"),
+        "room_gb": guard.get("room_gb"),
+        "ai_tps": snap.get("ai_tps"),
+        "expected_tps": expected_tps,
+        "top_consumers": (guard.get("top_consumers") or [])[:6],
+    }
+    try:
+        DENIED_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with DENIED_LOG.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(entry) + "\n")
+    except OSError:
+        from .. import swallow
+        swallow.note("router._record_vram_denial")
+
+
+def _unload_model(http: httpx.Client, base_url: str, model: str) -> None:
+    try:
+        http.post(f"{base_url}/models/unload", json={"model": model}, timeout=10)
+    except httpx.HTTPError:
+        from .. import swallow
+        swallow.note("router._unload_model")
+
+
+def check_vram_guard(model: str, http: httpx.Client, base_url: str) -> None:
+    """Fail-open gate: if the model is spilled to RAM and slowed >40%, log telemetry, unload, and deny."""
+    try:
+        data = http.get(HUD_SNAPSHOT_URL, timeout=1.5).json()
+    except (httpx.HTTPError, ValueError):
+        return
+    guard = data.get("vram_guard") or {}
+    snap = data.get("snapshot") or {}
+    if not guard.get("available"):
+        return
+    ai = guard.get("ai") or {}
+    loaded = [m for m in (ai.get("models") or [])]
+    shared_gb = float(ai.get("shared_gb") or 0.0)
+    if shared_gb <= SPILL_SHARED_GB or (loaded and model not in loaded):
+        return
+    expected = EXPECTED_TPS.get(model)
+    tps = snap.get("ai_tps")
+    impact = snap.get("vram_spill_impact")
+    too_slow = (impact == "slow") or (expected is not None and tps is not None and float(tps) < expected * MIN_SPEED_FRACTION)
+    if not too_slow:
+        return
+    reason = f"VRAM spill ({shared_gb:.2f} GB in RAM) slowed {model} to {tps} tok/s (normal ~{expected} tok/s)"
+    _record_vram_denial("chains", model, reason, guard, snap, expected)
+    _unload_model(http, base_url, model)
+    raise ModelUnavailable(f"denied: {reason}; model unloaded")
 
 
 class RouterClient:
@@ -185,6 +258,7 @@ class RouterClient:
         if tools:
             raise LLMError("the router client doesn't do tool calls; use a tool step")
         engine_model = self.resolve(model)
+        check_vram_guard(engine_model, self.http, self.base_url)
         body = self.build_body(engine_model, messages, schema=schema, max_tokens=max_tokens, seed=seed,
                                reasoning=reasoning, temperature=temperature)
         content: list[str] = []

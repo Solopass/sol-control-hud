@@ -270,13 +270,34 @@ function renderVram(p) {
                  SPLIT: `the engine put ${v.split?.cpu_gb ?? '?'} GB of ${v.split?.model || 'the model'} on the CPU when it started (too little room then): answers are ~3x slower until it reloads`,
                  TIGHT: 'little room left', OK: 'room for the model' }[verdict] || '';
   pill.className = `pill ${slowSpill || verdict === 'SPLIT' ? 'bad' : verdict === 'OK' ? 'ok' : 'warn'}`;
-  const card = v.card_gb || s.vram_total_gb || 16, parts = [];
+  const card = v.card_gb || s.vram_total_gb || 16, parts = [], used = s.vram_used_gb || 0;
+  const tints = ['var(--cyan)', 'var(--amber)', 'var(--purple)', 'var(--dim)', 'var(--muted)',
+                 'color-mix(in srgb, var(--cyan) 60%, var(--dim))', 'color-mix(in srgb, var(--amber) 60%, var(--dim))',
+                 'color-mix(in srgb, var(--purple) 60%, var(--dim))'];
+  const promoteFromOther = (items, offset) => {
+    const shown = parts.reduce((a, b) => a + b[1], 0);
+    const otherPool = Math.max(0, used - shown);
+    if (otherPool <= 0.05) return;
+    const minShare = Math.min(otherPool * 0.2, card * 0.2);
+    let idx = offset;
+    for (const [label, gb] of items) {
+      if (gb >= 0.05 && gb >= minShare) {
+        parts.push([label, gb, tints[idx % tints.length]]);
+        idx++;
+      }
+    }
+  };
   if (v.available) {
     if (v.ai?.dedicated_gb >= 0.05) parts.push([`AI ${(v.ai.models || []).join(', ') || 'model'}`, v.ai.dedicated_gb, 'var(--green)']);
-    const tints = ['var(--cyan)', 'var(--amber)', 'var(--dim)', 'var(--muted)'];
-    (v.top_consumers || []).filter((t) => !/llama/i.test(t.name)).slice(0, 4).forEach((t, i) => parts.push([t.label, t.gb, tints[i]]));
-  } else (s.vram_processes || []).slice(0, 4).forEach((t, i) => parts.push([t.name, t.dedicated_gb, ['var(--green)', 'var(--cyan)', 'var(--amber)', 'var(--dim)'][i]]));
-  const known = parts.reduce((a, b) => a + b[1], 0), used = s.vram_used_gb || 0;
+    const nonAi = (v.top_consumers || []).filter((t) => !/llama/i.test(t.name));
+    nonAi.slice(0, 4).forEach((t, i) => parts.push([t.label, t.gb, tints[i]]));
+    promoteFromOther(nonAi.slice(4).map((t) => [t.label, t.gb]), 4);
+  } else {
+    const procs = s.vram_processes || [];
+    procs.slice(0, 4).forEach((t, i) => parts.push([t.name, t.dedicated_gb, ['var(--green)', 'var(--cyan)', 'var(--amber)', 'var(--purple)'][i]]));
+    promoteFromOther(procs.slice(4).map((t) => [t.name, t.dedicated_gb]), 4);
+  }
+  const known = parts.reduce((a, b) => a + b[1], 0);
   if (used > known + 0.05) parts.push(['other', used - known, 'color-mix(in srgb, var(--dim) 50%, transparent)']);
   parts.push(['free', Math.max(0, card - Math.max(used, known)), 'transparent']);
   const stack = $('vramStack'); stack.classList.toggle('evicted', slowSpill);
