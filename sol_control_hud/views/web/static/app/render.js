@@ -324,6 +324,7 @@ function renderVram(p) {
       hr.hidden = true;
     }
   }
+  renderVramApps(p);
   // apps drawn on the Intel chip (Settings → Graphics chip per app); they keep only a sliver here for the monitors
   const g = p.gpu || {}, off = g.on_other_chips || [];
   const box = $('vramIntel');
@@ -334,6 +335,103 @@ function renderVram(p) {
     const list = Object.entries(byName).sort((a, b) => b[1] - a[1]).map(([n, gb]) => `${esc(n)} ${gb.toFixed(2)}`).join(' · ');
     setHTML(box, `<span class="chip intel">Intel</span> ${list ? `drawn there, off this card: ${list} GB` : 'no apps on the Intel chip right now'}`);
   }
+}
+
+let _vramAppsState = null;
+let _vramAppsFetchedAt = 0;
+let _vramAppsFetching = false;
+async function _refreshVramApps(force = false) {
+  const now = Date.now();
+  if (_vramAppsFetching || (!force && now - _vramAppsFetchedAt < 5000)) return;
+  _vramAppsFetching = true;
+  try {
+    const r = await fetch('/api/vram-apps');
+    if (r.ok) {
+      _vramAppsState = await r.json();
+      _vramAppsFetchedAt = Date.now();
+      _drawVramAppsRow();
+    }
+  } catch { /* ignore transient fetch errors */ }
+  finally { _vramAppsFetching = false; }
+}
+function _drawVramAppsRow() {
+  const anchor = $('vramHeadroom') || $('vramNote');
+  if (!anchor) return;
+  let row = $('vramAppsRow');
+  if (!row) {
+    row = document.createElement('div');
+    row.id = 'vramAppsRow';
+    row.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:8px;font-size:12px;';
+    anchor.after(row);
+  }
+  const st = _vramAppsState;
+  if (!st || !Array.isArray(st.apps)) return;
+  const btns = st.apps.map((a) => {
+    const mbTxt = a.mb > 0 ? ` ${a.mb}M` : '';
+    const dis = a.running ? '' : ' disabled';
+    const cls = a.running ? 'mini' : 'mini dim';
+    return `<button class="${cls}" data-va-close="${esc(a.id)}"${dis} title="${a.running ? `Close ${esc(a.label)} to free VRAM` : `${esc(a.label)} is not running`}">× ${esc(a.label)}${mbTxt}</button>`;
+  });
+  const runningCount = st.apps.filter((a) => a.running).length;
+  if (runningCount > 0) {
+    btns.push(`<button class="mini" data-va-close-all="1" title="Close running starter apps (Handy, Steam, Grok Bot)">Free ${runningCount}</button>`);
+  }
+  if ((st.closed || []).length > 0) {
+    btns.push(`<button class="mini" data-va-relaunch="1" title="Relaunch closed apps">↻ Relaunch (${st.closed.length})</button>`);
+  }
+  const chk = st.relaunch_on_done ? ' checked' : '';
+  btns.push(`<label style="display:inline-flex;align-items:center;gap:4px;margin-left:auto;cursor:pointer;color:var(--dim)" title="Automatically relaunch closed apps when AI is unloaded or turned off"><input type="checkbox" id="vaRelaunchChk"${chk}> Relaunch when AI finishes</label>`);
+  setHTML(row, btns.join(''));
+  row.querySelectorAll('[data-va-close]').forEach((b) => {
+    b.onclick = async () => {
+      b.disabled = true;
+      try {
+        const r = await post('/api/action', { action: 'vram_close_apps', target: b.dataset.vaClose });
+        if (r?.why && typeof toast === 'function') toast(r.why);
+        await _refreshVramApps(true);
+      } finally {
+        if (b.isConnected) b.disabled = false;
+      }
+    };
+  });
+  const freeAll = row.querySelector('[data-va-close-all]');
+  if (freeAll) {
+    freeAll.onclick = async () => {
+      freeAll.disabled = true;
+      try {
+        const r = await post('/api/action', { action: 'vram_close_apps' });
+        if (r?.why && typeof toast === 'function') toast(r.why);
+        await _refreshVramApps(true);
+      } finally {
+        if (freeAll.isConnected) freeAll.disabled = false;
+      }
+    };
+  }
+  const relBtn = row.querySelector('[data-va-relaunch]');
+  if (relBtn) {
+    relBtn.onclick = async () => {
+      relBtn.disabled = true;
+      try {
+        const r = await post('/api/action', { action: 'vram_relaunch_apps' });
+        if (r?.why && typeof toast === 'function') toast(r.why);
+        await _refreshVramApps(true);
+      } finally {
+        if (relBtn.isConnected) relBtn.disabled = false;
+      }
+    };
+  }
+  const chkEl = row.querySelector('#vaRelaunchChk');
+  if (chkEl) {
+    chkEl.onchange = async () => {
+      const r = await post('/api/action', { action: 'vram_relaunch_toggle', enabled: chkEl.checked });
+      if (r?.why && typeof toast === 'function') toast(r.why);
+      await _refreshVramApps(true);
+    };
+  }
+}
+function renderVramApps() {
+  _drawVramAppsRow();
+  _refreshVramApps(false);
 }
 function chipOf(p, pid) { return ((p?.gpu || {}).pid_chips || {})[pid]; }
 function chipTag(chip, warnIfIntel = false) {

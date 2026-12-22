@@ -16,8 +16,9 @@ document.addEventListener('click', async (e) => {
         if (q) {
           window.open('https://search.brave.com/search?q=' + encodeURIComponent(q), '_blank');
         }
-        toast('Copied to clipboard & opened Brave AI');
-        post('/api/action', { action: 'review', target: 'brave_search', client_handled: true });
+        const doubleTab = !!($('revBraveDoubleTab') && $('revBraveDoubleTab').checked);
+        toast(doubleTab ? 'Copied to clipboard & opened 2 Brave AI tabs' : 'Copied to clipboard & opened Brave AI');
+        post('/api/action', { action: 'review', target: 'brave_search', client_handled: !doubleTab });
         return;
       }
     }
@@ -39,4 +40,11 @@ $('stopAi').onclick = async () => {
 $('theme').onchange = (e) => { applyTheme(e.target.value); post('/api/action', { action: 'theme', target: e.target.value }); };
 const revHudCb = $('revToggleHud');
 if (revHudCb) revHudCb.onchange = (e) => { post('/api/action', { action: 'review', target: 'toggle_hud', enabled: e.target.checked }); };
+const revBraveDoubleCb = $('revBraveDoubleTab');
+if (revBraveDoubleCb) {
+  try { revBraveDoubleCb.checked = localStorage.getItem('sol.revBraveDoubleTab') === '1'; } catch (_) {}
+  revBraveDoubleCb.onchange = (e) => {
+    try { localStorage.setItem('sol.revBraveDoubleTab', e.target.checked ? '1' : '0'); } catch (_) {}
+  };
+}
 

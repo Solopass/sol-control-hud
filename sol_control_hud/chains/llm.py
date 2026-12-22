@@ -18,6 +18,8 @@ from typing import Protocol
 
 import httpx
 
+from .. import swallow
+
 REGISTRY_PATH = Path(os.environ.get("SOL_MODELS", r"D:\OBVLT\tools\models.json"))
 
 
@@ -42,10 +44,13 @@ class ChatClient(Protocol):
 
 
 def load_registry(path: Path = REGISTRY_PATH) -> dict[str, dict]:
-    """{name: settings} from models.json; empty if the file is missing (callers then use plain model names)."""
+    """{name: settings} from models.json; empty if the file is missing or unreadable (callers then use plain model names)."""
     try:
         return json.loads(path.read_text(encoding="utf-8-sig"))["models"]
     except FileNotFoundError:
+        return {}
+    except OSError:
+        swallow.note("llm.load_registry")
         return {}
 
 

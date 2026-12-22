@@ -149,6 +149,13 @@ def build_app(self):
     def action(body: dict = Body(default={})) -> dict:
         return self.do_action(str(body.get("action", "")), str(body.get("target", "")), body)
 
+    @app.get("/api/vram-apps")
+    def vram_apps_status() -> dict:
+        from . import vram_apps
+        snap = self.collector.get_snapshot() if hasattr(self, "collector") else None
+        procs = (snap.vram_processes if snap else []) or []
+        return vram_apps.status(procs)
+
     @app.get("/api/torlink/downloads")
     def torlink_downloads(refresh: int = 0) -> dict:
         from . import torlink_bridge

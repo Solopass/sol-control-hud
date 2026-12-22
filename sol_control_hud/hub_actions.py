@@ -137,16 +137,45 @@ def do_action(self, action: str, target: str = "", body: dict | None = None) -> 
                 why = models_ctl.model_op(target, str((body or {}).get("op", "")), [m.get("model") for m in running])
             elif action == "models_unload_all":
                 why = models_ctl.unload_all([m.get("model") for m in running if m.get("state") in ("loaded", "sleeping", "loading")])
+                from . import vram_apps
+                vs = vram_apps.load_state()
+                if vs.get("relaunch_on_done") and vs.get("closed"):
+                    rr = vram_apps.relaunch_apps()
+                    if rr.get("relaunched"):
+                        why = f"{why} · {rr['why']}"
             elif action == "ai_restart":
                 why = models_ctl.ai_restart()
             else:
                 why = models_ctl.ai_power(target == "on")
+                if target != "on":
+                    from . import vram_apps
+                    vs = vram_apps.load_state()
+                    if vs.get("relaunch_on_done") and vs.get("closed"):
+                        rr = vram_apps.relaunch_apps()
+                        if rr.get("relaunched"):
+                            why = f"{why} · {rr['why']}"
             if hasattr(self, "collectors"):
                 self.collectors["llama_swap"].value = None     # ask the router again on the next update
             _hub.log(f"models: {action} {target} {(body or {}).get('op', '')}".strip())
             return {"ok": True, "why": why}
         except models_ctl.ModelError as e:
             return {"ok": False, "why": str(e)}
+    if action in ("vram_close_apps", "vram_relaunch_apps", "vram_relaunch_toggle"):
+        from . import vram_apps
+        b = body or {}
+        if action == "vram_close_apps":
+            ids = b.get("apps") if isinstance(b.get("apps"), list) else ([target] if target else None)
+            res = vram_apps.close_apps(ids)
+            _hub.log(f"vram_apps: close {ids or 'all'} -> {res.get('why')}")
+            return res
+        if action == "vram_relaunch_apps":
+            ids = b.get("apps") if isinstance(b.get("apps"), list) else ([target] if target else None)
+            res = vram_apps.relaunch_apps(ids)
+            _hub.log(f"vram_apps: relaunch -> {res.get('why')}")
+            return res
+        res = vram_apps.set_relaunch_toggle(bool(b.get("enabled", False)))
+        _hub.log(f"vram_apps: relaunch_on_done={res['relaunch_on_done']}")
+        return res
     if action in ("pihole_pause", "pihole_resume"):
         from .data.collectors import network
         res = network.pihole_pause(300) if action == "pihole_pause" else network.pihole_resume()

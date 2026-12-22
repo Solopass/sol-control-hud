@@ -645,15 +645,21 @@ class Daemon:
             _swallowed("chain_daemon.fix_scrub")
             self._log(f"fix lane scrub error {type(e).__name__}: {e}")
         code_at_start = code_version()
+        pending_code_ver: float | None = None
         while True:
             try:
                 self.tick()
             except Exception as e:  # noqa: BLE001
                 self._log(f"tick error {type(e).__name__}: {e}")
-            if not self.current and code_version() != code_at_start:
-                # sol-hud was updated: exit between chains; the watcher starts the new code within 10 s
-                self._log("code changed -> restarting to load it")
-                return
+            now_ver = code_version()
+            if not self.current and now_ver != code_at_start:
+                # Debounce by one tick so multi-file edits / rapid saves trigger a single restart instead of two.
+                if pending_code_ver == now_ver:
+                    self._log("code changed -> restarting to load it")
+                    return
+                pending_code_ver = now_ver
+            else:
+                pending_code_ver = None
             time.sleep(TICK)
 
 
