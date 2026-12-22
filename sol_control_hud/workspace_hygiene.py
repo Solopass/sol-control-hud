@@ -37,7 +37,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from . import paths, swallow
+from . import git_policy, paths, swallow
 
 DEFAULT_WORKSPACE = Path(os.environ.get("SOL_WORKSPACE_DIR") or r"D:\Workspace")
 ALLOWLIST_FILENAME = "hygiene-ignore.json"
@@ -405,6 +405,7 @@ def _compute_hygiene_data(
         "no_git": [],
         "dirty": [],
         "ahead": [],
+        "not_on_main": [],  # ahead of main on purpose (git_policy): saved on the work branch, or set to never push
         "behind": [],
         "dubious": [],
         "access_denied": [],
@@ -421,6 +422,17 @@ def _compute_hygiene_data(
         summary["grade"] = "F"
         summary["deductions"].append("Workspace folder not found or empty (-100)")
         return summary
+
+    policy = git_policy.load()
+
+    def _parked_where(folder: Path) -> str:
+        mode = git_policy.mode_for(folder, workspace, policy)
+        if mode == "never":
+            return "set to never push"
+        ref = f"refs/remotes/origin/{policy['work_branch']}"
+        if mode == "branch" and _git(folder, "merge-base", "--is-ancestor", "HEAD", ref).returncode == 0:
+            return f"saved on origin/{policy['work_branch']}"
+        return ""
 
     def _inspect_scorecard_folder(folder: Path) -> dict:
         if stop and stop.is_set():
@@ -448,6 +460,7 @@ def _compute_hygiene_data(
             "ignored_local_only": not info["has_remote"] and folder.name in al["ignore_local_only"],
             "dirty": info["dirty"],
             "ahead": info["ahead"],
+            "parked": _parked_where(folder) if info["ahead"] else "",
             "behind": info["behind"],
             "branch": info["branch"],
             "missing_gitignore": not (folder / ".gitignore").is_file(),
@@ -496,7 +509,9 @@ def _compute_hygiene_data(
                 summary["local_only"].append(name)
             if item["dirty"]:
                 summary["dirty"].append({"repo": name, "count": item["dirty"]})
-            if item["ahead"]:
+            if item["parked"]:
+                summary["not_on_main"].append({"repo": name, "count": item["ahead"], "where": item["parked"]})
+            elif item["ahead"]:
                 summary["ahead"].append({"repo": name, "count": item["ahead"], "branch": item["branch"]})
             if item["behind"]:
                 summary["behind"].append({"repo": name, "count": item["behind"], "branch": item["branch"]})
@@ -612,6 +627,11 @@ def format_markdown_report(data: dict) -> str:
         lines.append("## Ahead of Remote")
         for item in data["ahead"]:
             lines.append(f"- `{item['repo']}` (+{item['count']} — `{item['branch']}`)")
+        lines.append("")
+    if data.get("not_on_main"):
+        lines.append("## Not on main yet (by setting)")
+        for item in data["not_on_main"]:
+            lines.append(f"- `{item['repo']}` (+{item['count']}, {item['where']})")
         lines.append("")
     if data["local_only"]:
         lines.append("## Local-Only Git Repos")
@@ -1605,7 +1625,7 @@ SCRIPTS: tuple[HygieneScript, ...] = (
         details=(
             "Never pushes blindly. Finds repos ahead of their remote, verifies each one has no "
             "dirty files and no risky tracked filenames, then outputs exact PowerShell "
-            "`git -C \"...\" push` commands ready to review and copy."
+            "`--ship` commands (they follow each repo's push setting) ready to review and copy."
         ),
         fn=lambda ws, emit, stop, apply=False: run_safe_push_cmds(ws, emit, stop, apply),
     ),
@@ -1718,6 +1738,7 @@ def run_safe_push_cmds(workspace: Path, emit: EmitFn, stop: threading.Event, app
         emit(f"[FAIL] Workspace folder not found or empty: {workspace}", "fail")
         return 1
 
+    policy = git_policy.load()
     ready_cmds: list[str] = []
     held: list[tuple[str, str]] = []
     for folder in dirs:
@@ -1729,6 +1750,8 @@ def run_safe_push_cmds(workspace: Path, emit: EmitFn, stop: threading.Event, app
             continue
         info = _repo_status_snapshot(folder)
         if info["error"] or not info["has_remote"] or info["ahead"] <= 0:
+            continue
+        if git_policy.mode_for(folder, workspace, policy) == "never":
             continue
         reasons: list[str] = []
         if info["dirty"]:
@@ -1750,13 +1773,13 @@ def run_safe_push_cmds(workspace: Path, emit: EmitFn, stop: threading.Event, app
             held.append((folder.name, ", ".join(reasons)))
             emit(f"[WARN] HOLD {folder.name} (↑{info['ahead']}): {', '.join(reasons)}", "warn")
         else:
-            cmd = f"git -C '{folder}' push"
+            cmd = f".venv\\Scripts\\python.exe -m sol_control_hud.workspace_hygiene --ship '{folder}'"
             ready_cmds.append(cmd)
             emit(f"[OK] READY {folder.name} (↑{info['ahead']}): {cmd}", "ok")
 
     emit("", "info")
     if ready_cmds:
-        emit("--- Ready to Copy into PowerShell ---", "header")
+        emit(f"--- Ready to Copy into PowerShell (run from {Path(__file__).resolve().parents[1]}) ---", "header")
         for c in ready_cmds:
             emit(c, "ok")
     else:
@@ -2107,6 +2130,9 @@ def _scan_repo_entry(folder: Path) -> dict:
         hold_reason = f"{dirty} dirty"
     elif details["ahead"] <= 0:
         hold_reason = "up to date"
+    else:  # "Push All" pushes the current branch itself, which these settings don't allow for main
+        mode = git_policy.mode_for(folder, folder.parent, git_policy.load())
+        hold_reason = {"branch": "goes to the work branch: use --ship", "never": "set to never push"}.get(mode, "")
     return {
         "name": folder.name,
         "path": folder,
@@ -2429,8 +2455,11 @@ def _scan_outgoing_commits(repo: Path, sha: str, known: list[str]) -> str:
         return f"Push blocked: could not check unpushed commits: {exc}"
 
 
-def git_safe_push(repo: Path) -> tuple[bool, str]:
-    """Run risky-filename, secret, and remote checks before pushing (never --force)."""
+def git_safe_push(repo: Path, target_branch: str | None = None) -> tuple[bool, str]:
+    """Run risky-filename, secret, and remote checks before pushing (never --force).
+    `target_branch` pushes HEAD to that remote branch and leaves the local branch's upstream as it is."""
+    if git_policy.mode_for(repo, DEFAULT_WORKSPACE, git_policy.load()) == "never":
+        return False, f"Push blocked: this repo is set to never push ({git_policy.FILENAME})."
     try:
         ls = _git(repo, "ls-files")
     except (subprocess.TimeoutExpired, OSError) as exc:
@@ -2465,6 +2494,7 @@ def git_safe_push(repo: Path) -> tuple[bool, str]:
 
     upstream = _get_upstream_ref(repo)
     remote, remote_branch = upstream if upstream is not None else ("origin", branch)
+    remote_branch = target_branch or remote_branch
     try:
         head = _git(repo, "rev-parse", "--verify", "HEAD^{commit}", timeout=5.0)
     except (subprocess.TimeoutExpired, OSError) as exc:
@@ -2475,6 +2505,9 @@ def git_safe_push(repo: Path) -> tuple[bool, str]:
     known = _remote_heads(repo, remote)
     if known is None:
         return False, f"Push blocked: could not ask '{remote}' which commits it already has (offline, or no access?)."
+    if sha in known and _git(repo, "rev-parse", "--verify", "-q", f"refs/remotes/{remote}/{remote_branch}").stdout.strip() == sha:
+        return True, f"nothing to push, {remote}/{remote_branch} is up to date"
+    count = _git(repo, "rev-list", "--count", "--ignore-missing", sha, *(f"^{k}" for k in known[:200])).stdout.strip() or "?"
     blocked = _scan_outgoing_commits(repo, sha, known)
     if blocked:
         return False, blocked
@@ -2491,13 +2524,12 @@ def git_safe_push(repo: Path) -> tuple[bool, str]:
 
     if res.returncode != 0:
         return False, _compact_git_output(res.stderr or res.stdout or "git push failed")
-    if upstream is None:
+    if upstream is None and remote_branch == branch:
         try:
             _git(repo, "branch", f"--set-upstream-to={remote}/{remote_branch}", branch, timeout=5.0)
         except (subprocess.TimeoutExpired, OSError):
             swallow.note("workspace_hygiene.git_safe_push")
-    out_lines = (res.stderr or res.stdout or "Pushed cleanly.").strip().splitlines()
-    return True, (out_lines[-1] if out_lines else "Pushed cleanly.")
+    return True, f"pushed {count} new commit(s) to {remote}/{remote_branch}"
 
 
 def git_safe_pull(repo: Path) -> tuple[bool, str]:
@@ -3562,6 +3594,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--message", "-m", dest="commit_msg", metavar="MSG", help="Commit message for --commit")
     parser.add_argument("--files", nargs="+", metavar="PATH", help="Relative file path(s) to commit with --commit")
     parser.add_argument("--push", dest="push_repo", metavar="REPO_PATH", help="Run secret/filename/upstream checks and push REPO_PATH (never --force)")
+    parser.add_argument("--ship", dest="ship_repo", metavar="REPO_PATH", help="Test, commit (with -m and --files) and push by the repo's setting in data/git-policy.json. Exit 3: needs the owner's OK")
+    parser.add_argument("--policy", action="store_true", help="Show each repo's push setting")
+    parser.add_argument("--full", action="store_true", help="With --run: also print the lines for repos that are OK")
     parser.add_argument("--pull", dest="pull_repo", metavar="REPO_PATH", help="Run git pull --ff-only on REPO_PATH")
     parser.add_argument("--format", choices=("text", "json", "markdown"), default="text", help="Output format for report/score exports")
     parser.add_argument("--fetch", action="store_true", help="With --save-report or --run: git fetch every repo first, so ahead/behind counts are current")
@@ -3580,6 +3615,22 @@ def main(argv: list[str] | None = None) -> int:
         ok, msg = git_commit_selected(Path(args.commit_repo), args.files, args.commit_msg)
         print(f"[{'OK' if ok else 'FAIL'}] {msg}")
         return 0 if ok else 1
+    if args.ship_repo:
+        from . import git_ship
+        if bool(args.commit_msg) != bool(args.files):
+            print("Error: --ship takes both --message and --files, or neither to push what is committed.", file=sys.stderr)
+            return 2
+        code, msg = git_ship.ship(Path(args.ship_repo), workspace, args.files, args.commit_msg or "")
+        status = {0: "OK", 3: "ASK"}.get(code, "FAIL")
+        print(f"[{status}] {msg}")
+        return code
+    if args.policy:
+        policy = git_policy.load()
+        for mode in git_policy.MODES:
+            names = sorted(n for n, m in policy["repos"].items() if m == mode)
+            print(f"{mode} ({len(names)}): {', '.join(names)}")
+        print(f"Work branch: {policy['work_branch']}. Repos not listed: ask.")
+        return 0
     if args.push_repo:
         ok, msg = git_safe_push(Path(args.push_repo))
         print(f"[{'OK' if ok else 'FAIL'}] {msg}")
@@ -3616,7 +3667,19 @@ def main(argv: list[str] | None = None) -> int:
         if not script:
             print(f"Unknown script id: {args.run_id}. Use --list to see valid ids.", file=sys.stderr)
             return 2
-        return script.fn(workspace, _cli_emit, threading.Event(), args.apply)
+        hidden = 0
+
+        def _brief_emit(text: str, tag: str = "info") -> None:
+            nonlocal hidden
+            if not args.full and re.match(r"\[OK\] |  \S.*\[ok\s*\]", text):
+                hidden += 1
+            else:
+                _cli_emit(text, tag)
+
+        code = script.fn(workspace, _brief_emit, threading.Event(), args.apply)
+        if hidden:
+            print(f"({hidden} OK line(s) hidden; --full shows them)")
+        return code
     if args.cli:
         return run_cli_interactive(workspace)
     return launch_gui(workspace)
