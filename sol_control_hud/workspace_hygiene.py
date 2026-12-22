@@ -10,6 +10,9 @@ Run one check directly:
     python -m sol_control_hud.workspace_hygiene --run git_health --workspace D:\\Workspace
     python -m sol_control_hud.workspace_hygiene --run hygiene_score --format json
 
+Fetch every remote first, so ahead/behind counts are current, and save the report:
+    python -m sol_control_hud.workspace_hygiene --save-report --fetch
+
 Safety model:
 - Read-only checks never modify files, git index, or remotes.
 - Confirm-gated fixes (`CONFIRM`) always preview changes first and require
@@ -121,6 +124,10 @@ RunFn = Callable[[Path, EmitFn, threading.Event, bool], int]
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
+COMMIT_TIMEOUT_S = 900.0  # pre-commit hooks may run a whole test suite (this repo's takes about 2.5 min)
+FETCH_TIMEOUT_S = 45.0
+HISTORY_SCAN_TIMEOUT_S = 180.0
+
 
 @dataclass(frozen=True)
 class HygieneScript:
@@ -174,6 +181,34 @@ def _git(repo: Path, *args: str, timeout: float = 12.0) -> subprocess.CompletedP
         timeout=timeout,
         creationflags=_NO_WINDOW,
     )
+
+
+def _kill_tree(proc: subprocess.Popen) -> None:
+    """End a process and its children (on Windows `git` may be a wrapper around the real git.exe)."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, creationflags=_NO_WINDOW)
+    proc.kill()
+
+
+def _git_slow(repo: Path, *args: str, timeout: float) -> subprocess.CompletedProcess[str]:
+    """Like `_git`, for commands that run hooks or use the network. On timeout it ends the whole process tree:
+    killing only git leaves its hook (a test run, say) working on and holding the output pipes open."""
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
+    cmd = ["git", "-C", str(repo), *args]
+    proc = subprocess.Popen(
+        cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8", errors="replace", env=env, creationflags=_NO_WINDOW,
+    )
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_tree(proc)
+        try:
+            proc.communicate(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            swallow.note("workspace_hygiene._git_slow")
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 
 def _iter_project_dirs(workspace: Path) -> list[Path]:
@@ -362,6 +397,8 @@ def _compute_hygiene_data(
     summary: dict = {
         "workspace": str(workspace),
         "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "fetched_at": None,  # set by --fetch; without it ahead/behind only know what the last fetch saw
+        "fetch_failed": [],
         "total_folders": len(dirs),
         "repos_with_remote": 0,
         "local_only": [],
@@ -531,11 +568,33 @@ def _compute_hygiene_data(
     return summary
 
 
+def fetch_all_remotes(workspace: Path) -> dict:
+    """`git fetch` in every repo with a remote (updates remote-tracking refs only, never files or branches)."""
+    ignored = load_allowlist()["ignore_repos"]
+
+    def _fetch_one(folder: Path) -> str | None:
+        if folder.name in ignored or not _has_git(folder)[0]:
+            return None
+        try:
+            rem = _git(folder, "remote")
+            if rem.returncode == 0 and not rem.stdout.strip():
+                return None
+            res = _git_slow(folder, "fetch", "--quiet", "--no-recurse-submodules", timeout=FETCH_TIMEOUT_S)
+        except (subprocess.TimeoutExpired, OSError):
+            return folder.name
+        return folder.name if res.returncode != 0 else None
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        failed = [name for name in pool.map(_fetch_one, _iter_project_dirs(workspace)) if name]
+    return {"fetched_at": datetime.now().isoformat(timespec="seconds"), "fetch_failed": failed}
+
+
 def format_markdown_report(data: dict) -> str:
     lines = [
         f"# Workspace Hygiene Report — `{data['workspace']}`",
         "",
         f"- **Generated:** {data['generated_at']}",
+        f"- **Remotes fetched:** {data.get('fetched_at') or 'no (ahead/behind as of the last fetch)'}",
         f"- **Hygiene Score:** **{data['score']}/100 ({data['grade']})**",
         f"- **Folders:** {data['total_folders']} total | {data['repos_with_remote']} w/ remote | {len(data['local_only'])} local-only | {len(data['no_git'])} no-`.git`",
         "",
@@ -544,6 +603,10 @@ def format_markdown_report(data: dict) -> str:
         lines.append("## Score Deductions")
         for d in data["deductions"]:
             lines.append(f"- {d}")
+        lines.append("")
+    if data.get("fetch_failed"):
+        lines.append("## Fetch Failed (ahead/behind may be old)")
+        lines.append(", ".join(f"`{r}`" for r in data["fetch_failed"]))
         lines.append("")
     if data["ahead"]:
         lines.append("## Ahead of Remote")
@@ -1589,8 +1652,8 @@ def _write_hygiene_snapshot(data: dict, data_dir: Path | None = None) -> tuple[P
     return json_path, md_path
 
 
-def save_hygiene_snapshot(workspace: Path, data_dir: Path | None = None) -> tuple[Path, Path, dict]:
-    data = _compute_hygiene_data(workspace)
+def save_hygiene_snapshot(workspace: Path, data_dir: Path | None = None, fetch_info: dict | None = None) -> tuple[Path, Path, dict]:
+    data = {**_compute_hygiene_data(workspace), **(fetch_info or {})}
     json_path, md_path = _write_hygiene_snapshot(data, data_dir=data_dir)
     return json_path, md_path, data
 
@@ -2124,13 +2187,33 @@ def git_commit_selected(repo: Path, paths_to_commit: list[str], message: str) ->
         return False, "No files selected to commit."
     if not msg:
         return False, "Commit message cannot be empty."
-    add_res = _git(repo, "add", "--", *clean_paths)
-    if add_res.returncode != 0:
-        return False, _compact_git_output(add_res.stderr or add_res.stdout or "git add failed")
-    cm_res = _git(repo, "commit", "-m", msg, "--", *clean_paths)
+    try:
+        # -N registers new files without staging their content: the index is shared, and during a slow pre-commit hook
+        # another agent's plain `git commit` would otherwise take these files under its own message.
+        # Only untracked paths: `add` fails on a path already removed with `git rm` or `git mv`; commit handles those.
+        new = _git(repo, "ls-files", "--others", "--exclude-standard", "-z", "--", *clean_paths, timeout=60.0)
+        if new.returncode != 0:
+            return False, _compact_git_output(new.stderr or "git ls-files failed")
+        new_paths = [n for n in new.stdout.split("\0") if n]
+        for i in range(0, len(new_paths), 100):
+            add_res = _git(repo, "add", "-N", "--", *new_paths[i:i + 100], timeout=60.0)
+            if add_res.returncode != 0:
+                return False, _compact_git_output(add_res.stderr or add_res.stdout or "git add failed")
+        cm_res = _git_slow(repo, "commit", "-m", msg, "--", *clean_paths, timeout=COMMIT_TIMEOUT_S)
+    except subprocess.TimeoutExpired as exc:
+        return False, (
+            f"git {'commit' if 'commit' in exc.cmd else 'file check'} timed out after {exc.timeout:.0f} s and was stopped; "
+            "nothing was committed. If Git now reports an index.lock, check no other Git command is running in this "
+            "repo before removing it."
+        )
+    except OSError as exc:
+        return False, f"git commit failed to launch: {exc}"
     if cm_res.returncode != 0:
         # Unstage only the paths we just staged so a failed pre-commit hook doesn't pollute the index
-        _git(repo, "reset", "-q", "--", *clean_paths)
+        try:
+            _git(repo, "reset", "-q", "--", *clean_paths)
+        except (subprocess.TimeoutExpired, OSError):
+            swallow.note("workspace_hygiene.git_commit_selected")
         raw = "\n".join(part for part in (cm_res.stdout, cm_res.stderr) if part and part.strip())
         return False, _compact_git_output(raw or "git commit failed")
     summary = (cm_res.stdout or "Committed successfully.").strip().splitlines()[0]
@@ -2237,6 +2320,115 @@ def batch_commit_gitignore(
     return results
 
 
+def _remote_heads(repo: Path, remote: str) -> list[str] | None:
+    """Commit ids of the branches that are on the push target right now, or None if it can't be asked. Local
+    `origin/*` refs aren't used: after `git remote set-url` they describe the old repository."""
+    try:
+        urls = _git(repo, "remote", "get-url", "--push", "--all", remote, timeout=5.0)
+        targets = urls.stdout.splitlines() if urls.returncode == 0 else []
+        known: set[str] | None = None
+        for url in targets:
+            res = _git(repo, "ls-remote", "--heads", url, timeout=60.0)
+            if res.returncode != 0:
+                return None
+            heads = {ln.split()[0] for ln in res.stdout.splitlines() if ln.strip()}
+            known = heads if known is None else known & heads
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    return None if known is None else sorted(known)
+
+
+def _scan_outgoing_commits(repo: Path, sha: str, known: list[str]) -> str:
+    """Check every commit reachable from `sha` but not from `known` for risky filenames and secrets (messages too).
+    Returns "" when clean, else why the push must stop. A secret removed in a later commit is still in the history."""
+    base = ["git", "--no-optional-locks", "-c", "core.quotePath=false", "-C", str(repo), "log", "-m", "--no-color",
+            "--ignore-missing", "--stdin"]
+    revs = "\n".join([sha, *(f"^{k}" for k in known)]) + "\n"
+    timed_out = threading.Event()
+
+    def _run(extra: list[str], check: Callable[[str], str]) -> str:
+        # Bytes, split on \n only: text mode also splits on a lone \r, and the rest of that line would lose its "+".
+        with subprocess.Popen(
+            [*base, *extra], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            creationflags=_NO_WINDOW,
+        ) as proc:
+            def _expire() -> None:
+                timed_out.set()
+                _kill_tree(proc)
+
+            timer = threading.Timer(HISTORY_SCAN_TIMEOUT_S, _expire)
+            timer.start()
+            try:
+                assert proc.stdin is not None and proc.stdout is not None
+                try:
+                    proc.stdin.write(revs.encode())
+                    proc.stdin.close()
+                except OSError:
+                    swallow.note("workspace_hygiene._scan_outgoing_commits")  # git ended early: its exit code decides
+                for raw in proc.stdout:
+                    # NULs dropped so UTF-16 text (PowerShell 5.1 `>`) matches too
+                    found = check(raw.replace(b"\0", b"").decode("utf-8", "replace").rstrip("\r\n"))
+                    if found:
+                        _kill_tree(proc)
+                        return found
+                rc = proc.wait()
+            finally:
+                timer.cancel()
+        if timed_out.is_set():
+            return f"Push blocked: checking unpushed commits took over {HISTORY_SCAN_TIMEOUT_S:.0f} s."
+        return "" if rc == 0 else "Push blocked: could not read the unpushed commits to check them."
+
+    def _secret_in(text: str) -> str:
+        return next((label for label, rx in SECRET_CONTENT_PATTERNS if rx.search(text)), "")
+
+    commit = path = ""
+    in_message = in_header = False
+
+    def _check_messages_and_names(line: str) -> str:
+        nonlocal commit, in_message
+        if line.startswith("\x01"):
+            commit, in_message = line[1:], True
+        elif in_message:
+            label = _secret_in(line)
+            if label:
+                return f"Push blocked: possible {label} in the message of unpushed commit {commit}"
+            if line.endswith("\x02"):
+                in_message = False
+        else:
+            name = line.strip('"')
+            if any(p.search(name) for p in SUSPICIOUS_NAME_PATTERNS):
+                return f"Push blocked: risky filename '{name}' in unpushed commit {commit}"
+        return ""
+
+    def _check_patch(line: str) -> str:
+        nonlocal commit, path, in_header
+        if line.startswith("\x01"):
+            commit = line[1:]
+        elif line.startswith("diff --git "):
+            in_header, path = True, ""
+        elif in_header and line.startswith("@@"):
+            in_header = False
+        elif in_header and line.startswith("+++ "):
+            path = line[4:].removeprefix("b/").rstrip("\t")
+        elif not in_header and line.startswith("+"):
+            label = _secret_in(line[1:])
+            if label:
+                return (f"Push blocked: possible {label} in '{path}' in unpushed commit {commit} "
+                        "(removing it in a later commit does not take it out of the history)")
+        return ""
+
+    # --text also covers files Git treats as binary (UTF-16, `-diff` in .gitattributes); real binaries are left out by
+    # suffix as elsewhere in this file. --full-history: a path filter must not make git skip reverted side branches.
+    patch_args = ["-p", "--text", "--full-history", "--unified=0", "--no-ext-diff", "--no-textconv",
+                  "--src-prefix=a/", "--dst-prefix=b/", "--format=%x01%h", "--", ":(top)",
+                  *(f":(top,exclude,icase)*{sfx}" for sfx in sorted(BINARY_SUFFIXES))]
+    try:
+        return (_run(["--name-only", "--diff-filter=ACMR", "--format=%x01%h%n%B%x02"], _check_messages_and_names)
+                or _run(patch_args, _check_patch))
+    except OSError as exc:
+        return f"Push blocked: could not check unpushed commits: {exc}"
+
+
 def git_safe_push(repo: Path) -> tuple[bool, str]:
     """Run risky-filename, secret, and remote checks before pushing (never --force)."""
     try:
@@ -2252,7 +2444,7 @@ def git_safe_push(repo: Path) -> tuple[bool, str]:
         fp = repo / rel
         try:
             if fp.is_file() and fp.stat().st_size <= 1024 * 1024 and fp.suffix.lower() not in BINARY_SUFFIXES:
-                text = fp.read_text(encoding="utf-8", errors="ignore")
+                text = fp.read_text(encoding="utf-8", errors="ignore").replace("\0", "")  # NULs: UTF-16 text
                 for label, rx in SECRET_CONTENT_PATTERNS:
                     if rx.search(text):
                         return False, f"Push blocked: possible {label} in '{rp}'"
@@ -2272,14 +2464,23 @@ def git_safe_push(repo: Path) -> tuple[bool, str]:
         return False, "Cannot push from detached HEAD."
 
     upstream = _get_upstream_ref(repo)
-    if upstream is not None:
-        remote, remote_branch = upstream
-        if remote_branch != branch:
-            push_args = ("push", remote, f"{branch}:{remote_branch}")
-        else:
-            push_args = ("push",)
-    else:
-        push_args = ("push", "-u", "origin", branch)
+    remote, remote_branch = upstream if upstream is not None else ("origin", branch)
+    try:
+        head = _git(repo, "rev-parse", "--verify", "HEAD^{commit}", timeout=5.0)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return False, f"git rev-parse failed: {exc}"
+    sha = head.stdout.strip()
+    if head.returncode != 0 or not sha:
+        return False, "Nothing to push: no commits yet."
+    known = _remote_heads(repo, remote)
+    if known is None:
+        return False, f"Push blocked: could not ask '{remote}' which commits it already has (offline, or no access?)."
+    blocked = _scan_outgoing_commits(repo, sha, known)
+    if blocked:
+        return False, blocked
+    # Push exactly the commit that was checked, to a named remote: another agent may have committed meanwhile, and a
+    # bare `git push` follows pushRemote/pushDefault.
+    push_args = ("push", remote, f"{sha}:refs/heads/{remote_branch}")
 
     try:
         res = _git(repo, *push_args, timeout=60.0)
@@ -2290,6 +2491,11 @@ def git_safe_push(repo: Path) -> tuple[bool, str]:
 
     if res.returncode != 0:
         return False, _compact_git_output(res.stderr or res.stdout or "git push failed")
+    if upstream is None:
+        try:
+            _git(repo, "branch", f"--set-upstream-to={remote}/{remote_branch}", branch, timeout=5.0)
+        except (subprocess.TimeoutExpired, OSError):
+            swallow.note("workspace_hygiene.git_safe_push")
     out_lines = (res.stderr or res.stdout or "Pushed cleanly.").strip().splitlines()
     return True, (out_lines[-1] if out_lines else "Pushed cleanly.")
 
@@ -2541,6 +2747,8 @@ def launch_gui(workspace: Path) -> int:
         branch_cb.pack(side="left", padx=6)
 
         def do_switch() -> None:
+            if busy["flag"]:
+                return
             target = branch_var.get().strip()
             if not target:
                 return
@@ -2556,6 +2764,8 @@ def launch_gui(workspace: Path) -> int:
         tk.Entry(br_row1, textvariable=new_branch_var, bg=BG, fg=FG, insertbackground=FG, relief="flat", font=("Consolas", 9), width=20).pack(side="left", padx=6, ipady=3)
 
         def do_new_branch() -> None:
+            if busy["flag"]:
+                return
             name = new_branch_var.get().strip()
             if not name:
                 messagebox.showwarning("New Branch", "Enter a new branch name first.", parent=win)
@@ -2581,6 +2791,8 @@ def launch_gui(workspace: Path) -> int:
         tk.Checkbutton(br_row2, text="--no-ff", variable=no_ff_var, bg=CARD, fg=DIM, selectcolor=BG, activebackground=CARD, activeforeground=FG).pack(side="left", padx=(0, 8))
 
         def do_merge() -> None:
+            if busy["flag"]:
+                return
             src = merge_branch_var.get().strip()
             if not src:
                 messagebox.showwarning("Merge Branch", "Select a source branch to merge.", parent=win)
@@ -2671,6 +2883,8 @@ def launch_gui(workspace: Path) -> int:
         tk.Entry(msg_row, textvariable=msg_var, bg=BG, fg=FG, insertbackground=FG, relief="flat", font=("Segoe UI", 9)).pack(side="left", fill="x", expand=True, padx=8, ipady=4)
 
         def do_commit() -> None:
+            if busy["flag"]:
+                return
             chosen = [p for v, p in file_vars if v.get()]
             msg = msg_var.get().strip()
             if not chosen:
@@ -2682,20 +2896,32 @@ def launch_gui(workspace: Path) -> int:
             preview = "\n".join(chosen[:10]) + ("\n…" if len(chosen) > 10 else "")
             if not messagebox.askyesno("Confirm Commit", f"Commit {len(chosen)} file(s) in {_cur_repo_name()}?\n\n{preview}\n\nMessage: {msg}", parent=win):
                 return
-            ok, out = git_commit_selected(_cur_repo(), chosen, msg)
-            _log(out, "ok" if ok else "fail")
-            status_var.set(out)
-            if ok:
-                msg_var.set("")
-            else:
-                messagebox.showerror("Commit Failed", out, parent=win)
-            refresh_repo()
+            rpath = _cur_repo()
+            _set_busy(True, f"Committing in {rpath.name} (its pre-commit checks may take minutes)…")
+
+            def _worker() -> None:
+                ok, out = git_commit_selected(rpath, chosen, msg)
+
+                def _done() -> None:
+                    _set_busy(False)
+                    _log(out, "ok" if ok else "fail")
+                    status_var.set(out)
+                    if ok:
+                        msg_var.set("")
+                    else:
+                        messagebox.showerror("Commit Failed", out, parent=win)
+                    refresh_repo()
+
+                _safe_after(_done)
+
+            threading.Thread(target=_worker, daemon=True).start()
 
         def _set_busy(state: bool, text: str = "") -> None:
             busy["flag"] = state
             btn_state = "disabled" if state else "normal"
             cb_state = "disabled" if (state or not label_to_name) else "readonly"
             repo_cb.configure(state=cb_state)
+            filter_cb.configure(state="disabled" if state else "readonly")
             pull_btn.configure(state=btn_state if label_to_name else "disabled")
             push_btn.configure(state=btn_state if label_to_name else "disabled")
             commit_push_btn.configure(state=btn_state if label_to_name else "disabled")
@@ -2752,7 +2978,7 @@ def launch_gui(workspace: Path) -> int:
             _set_busy(False)
 
         def _on_filter_changed(*_args: object) -> None:
-            if not all_entries_ref["items"]:
+            if busy["flag"] or not all_entries_ref["items"]:
                 return
             _apply_repo_list(all_entries_ref["items"], keep_name=_cur_repo_name(), allow_fallback=False)
             if label_to_name:
@@ -3338,9 +3564,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--push", dest="push_repo", metavar="REPO_PATH", help="Run secret/filename/upstream checks and push REPO_PATH (never --force)")
     parser.add_argument("--pull", dest="pull_repo", metavar="REPO_PATH", help="Run git pull --ff-only on REPO_PATH")
     parser.add_argument("--format", choices=("text", "json", "markdown"), default="text", help="Output format for report/score exports")
+    parser.add_argument("--fetch", action="store_true", help="With --save-report or --run: git fetch every repo first, so ahead/behind counts are current")
+    for stream in (sys.stdout, sys.stderr):  # piped output is cp1252 on Windows and can't print the arrows in reports
+        if (getattr(stream, "encoding", None) or "").lower().replace("-", "") != "utf8" and hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     args = parser.parse_args(argv)
 
     workspace = Path(args.workspace)
+    if args.fetch and not (args.save_report or args.run_id):
+        parser.error("--fetch needs --save-report or --run")
     if args.commit_repo:
         if not args.commit_msg or not args.files:
             print("Error: --commit requires both --message and --files.", file=sys.stderr)
@@ -3360,8 +3592,13 @@ def main(argv: list[str] | None = None) -> int:
         target, created = init_allowlist_file()
         print(f"{'Created' if created else 'Already exists'}: {target}")
         return 0
+    fetch_info: dict = {}
+    if args.fetch and (args.save_report or args.run_id in SCRIPT_MAP):
+        fetch_info = fetch_all_remotes(workspace)
+        if fetch_info["fetch_failed"]:
+            print(f"Fetch failed for: {', '.join(fetch_info['fetch_failed'])}", file=sys.stderr)
     if args.save_report:
-        jp, mp, data = save_hygiene_snapshot(workspace)
+        jp, mp, data = save_hygiene_snapshot(workspace, fetch_info=fetch_info)
         print(f"Saved hygiene snapshot: {data['score']}/100 ({data['grade']}) -> {jp.name}, {mp.name}")
         return 0
     if args.list:
@@ -3370,10 +3607,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.run_id:
         if args.format == "json" and args.run_id in ("hygiene_score", "export_report"):
-            print(json.dumps(_compute_hygiene_data(workspace), indent=2))
+            print(json.dumps({**_compute_hygiene_data(workspace), **fetch_info}, indent=2))
             return 0
         if args.format == "markdown" and args.run_id in ("hygiene_score", "export_report"):
-            print(format_markdown_report(_compute_hygiene_data(workspace)))
+            print(format_markdown_report({**_compute_hygiene_data(workspace), **fetch_info}))
             return 0
         script = SCRIPT_MAP.get(args.run_id)
         if not script:

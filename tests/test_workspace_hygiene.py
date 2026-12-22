@@ -338,6 +338,8 @@ def test_git_safe_push_blocks_upstream_handles_timeout_and_mismatch(tmp_path: Pa
     push_calls: list[tuple[str, ...]] = []
 
     def _timeout_git(r: Path, *args: str, timeout: float = 12.0):
+        if args and args[0] == "ls-remote":  # no network in tests
+            return subprocess.CompletedProcess(["git", *args], 0, stdout="", stderr="")
         if args and args[0] == "push":
             raise subprocess.TimeoutExpired(cmd=["git", *args], timeout=timeout)
         return real_git(r, *args, timeout=timeout)
@@ -350,6 +352,8 @@ def test_git_safe_push_blocks_upstream_handles_timeout_and_mismatch(tmp_path: Pa
         wh._git = real_git  # type: ignore[assignment]
 
     def _mismatch_git(r: Path, *args: str, timeout: float = 12.0):
+        if args and args[0] == "ls-remote":  # no network in tests
+            return subprocess.CompletedProcess(["git", *args], 0, stdout="", stderr="")
         if args and args[0] == "rev-parse" and "@{u}" in args:
             return subprocess.CompletedProcess(["git", *args], 0, stdout="origin/main\n", stderr="")
         if args and args[0] == "rev-parse" and "HEAD" in args:
@@ -363,7 +367,8 @@ def test_git_safe_push_blocks_upstream_handles_timeout_and_mismatch(tmp_path: Pa
     try:
         ok, out = wh.git_safe_push(repo2)
         assert ok, out
-        assert push_calls == [("push", "origin", "master:main")]
+        sha = _run_git(repo2, "rev-parse", "HEAD").strip()
+        assert push_calls == [("push", "origin", f"{sha}:refs/heads/main")]
     finally:
         wh._git = real_git  # type: ignore[assignment]
 
@@ -405,6 +410,8 @@ def test_list_chronological_and_push_all_ready(tmp_path: Path) -> None:
         return d
 
     def _fake_git(r: Path, *args: str, timeout: float = 12.0):
+        if args and args[0] == "ls-remote":  # no network in tests
+            return subprocess.CompletedProcess(["git", *args], 0, stdout="", stderr="")
         if args and args[0] == "push":
             pushed.append(r.name)
             return subprocess.CompletedProcess(["git", *args], 0, stdout="", stderr="ok\n")
@@ -580,3 +587,228 @@ def test_git_safe_pull_and_cli_commit_push_pull(tmp_path: Path, capsys) -> None:
     # --push blocks repo with no remote
     assert wh.main(["--push", str(repo)]) == 1
     assert "no git remote" in capsys.readouterr().out.lower()
+
+
+def _run_git(repo: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout
+
+
+def _repo_with_remote(tmp_path: Path) -> tuple[Path, Path]:
+    bare, repo = tmp_path / "remote.git", tmp_path / "work"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, capture_output=True)
+    _init_repo(repo)
+    _run_git(repo, "config", "core.autocrlf", "false")
+    _run_git(repo, "remote", "add", "origin", str(bare))
+    return bare, repo
+
+
+def _commit_file(repo: Path, name: str, text: str, msg: str) -> None:
+    (repo / name).write_text(text, encoding="utf-8")
+    ok, out = wh.git_commit_selected(repo, [name], msg)
+    assert ok, out
+
+
+def test_safe_push_blocks_secret_removed_in_a_later_commit(tmp_path: Path) -> None:
+    bare, repo = _repo_with_remote(tmp_path)
+    fake = "ghp_" + "A" * 36
+    _commit_file(repo, "conf.txt", f"token={fake}\n", "one")
+    _commit_file(repo, "conf.txt", "token=\n", "two")
+    ok, out = wh.git_safe_push(repo)
+    assert not ok and "GitHub token" in out and "conf.txt" in out and fake not in out
+    assert _run_git(bare, "for-each-ref") == ""
+
+
+def test_safe_push_blocks_risky_file_removed_in_a_later_commit(tmp_path: Path) -> None:
+    _, repo = _repo_with_remote(tmp_path)
+    _commit_file(repo, ".env", "A=1\n", "one")
+    _run_git(repo, "rm", "-q", ".env")
+    _run_git(repo, "commit", "-q", "-m", "two")
+    ok, out = wh.git_safe_push(repo)
+    assert not ok and "risky filename '.env'" in out
+
+
+def test_safe_push_checks_only_commits_the_remote_lacks(tmp_path: Path) -> None:
+    bare, repo = _repo_with_remote(tmp_path)
+    _commit_file(repo, "old.txt", "ghp_" + "B" * 36 + "\n", "already public")
+    _run_git(repo, "push", "-q", "-u", "origin", "main")
+    _commit_file(repo, "old.txt", "clean\n", "clean up")
+    ok, out = wh.git_safe_push(repo)
+    assert ok, out
+    assert _run_git(bare, "rev-parse", "main") == _run_git(repo, "rev-parse", "main")
+
+
+def test_safe_push_stops_when_history_check_cannot_finish(tmp_path: Path, monkeypatch) -> None:
+    bare, repo = _repo_with_remote(tmp_path)
+    _commit_file(repo, "a.txt", "a\n", "one")
+    monkeypatch.setattr(wh, "HISTORY_SCAN_TIMEOUT_S", 0.0)
+    ok, out = wh.git_safe_push(repo)
+    assert not ok and "Push blocked" in out
+    assert _run_git(bare, "for-each-ref") == ""
+
+
+def test_commit_waits_for_hook_and_does_not_stage_content(tmp_path: Path) -> None:
+    repo = tmp_path / "hooked"
+    _init_repo(repo)
+    (repo / "a.txt").write_text("a\n", encoding="utf-8")
+    seen: list[str] = []
+    real = wh._git_slow
+
+    def _spy(r: Path, *args: str, timeout: float):
+        assert timeout >= 600  # this repo's own hook takes about 2.5 min
+        seen.append(_run_git(r, "diff", "--cached", "--name-only"))
+        return real(r, *args, timeout=timeout)
+
+    wh._git_slow = _spy  # type: ignore[assignment]
+    try:
+        ok, out = wh.git_commit_selected(repo, ["a.txt"], "add a")
+    finally:
+        wh._git_slow = real  # type: ignore[assignment]
+    assert ok, out
+    assert seen == [""]
+    assert _run_git(repo, "show", "HEAD:a.txt").strip() == "a"
+    # deleting a tracked file by path still works
+    (repo / "a.txt").unlink()
+    ok, out = wh.git_commit_selected(repo, ["a.txt"], "drop a")
+    assert ok, out
+    assert _run_git(repo, "ls-files") == ""
+
+
+def test_commit_timeout_is_reported_and_stops_the_hook(tmp_path: Path, monkeypatch) -> None:
+    import time
+
+    repo = tmp_path / "stuck"
+    _init_repo(repo)
+    hook = repo / ".git" / "hooks" / "pre-commit"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_bytes(b"#!/bin/sh\nsleep 5\necho done > hook-finished.txt\n")
+    hook.chmod(0o755)
+    (repo / "a.txt").write_text("a\n", encoding="utf-8")
+    monkeypatch.setattr(wh, "COMMIT_TIMEOUT_S", 1.5)
+    ok, out = wh.git_commit_selected(repo, ["a.txt"], "x")
+    assert not ok and "commit timed out" in out and "nothing was committed" in out
+    time.sleep(5)
+    assert not (repo / "hook-finished.txt").exists()
+
+
+def test_piped_output_survives_cp1252() -> None:
+    import os
+    import sys
+
+    env = {**os.environ, "PYTHONIOENCODING": "cp1252"}
+    env.pop("PYTHONUTF8", None)
+    res = subprocess.run([sys.executable, "-m", "sol_control_hud.workspace_hygiene", "--list"],
+                         cwd=Path(__file__).resolve().parents[1], env=env, capture_output=True)
+    assert res.returncode == 0, res.stderr.decode("utf-8", "replace")
+    assert "safe_push_cmds" in res.stdout.decode("utf-8")
+
+
+def test_fetch_updates_behind_count_and_reports_failures(tmp_path: Path, monkeypatch, capsys) -> None:
+    import json
+
+    monkeypatch.setattr(wh, "load_allowlist", lambda *a: {
+        "ignore_repos": set(), "ignore_local_only": set(), "ignore_risky_files": set(), "ignore_ai_docs": set()})
+    remotes, ws = tmp_path / "remotes", tmp_path / "ws"
+    remotes.mkdir()
+    ws.mkdir()
+    bare, author = _repo_with_remote(remotes)
+    _commit_file(author, "a.txt", "1\n", "one")
+    _run_git(author, "push", "-q", "-u", "origin", "main")
+    subprocess.run(["git", "clone", "-q", str(bare), str(ws / "clone")], check=True, capture_output=True)
+    _commit_file(author, "a.txt", "2\n", "two")
+    _run_git(author, "push", "-q")
+    _init_repo(ws / "broken")
+    _run_git(ws / "broken", "remote", "add", "origin", str(tmp_path / "missing.git"))
+
+    base = ["--workspace", str(ws), "--run", "hygiene_score", "--format", "json"]
+    assert wh.main(base) == 0
+    stale = json.loads(capsys.readouterr().out)
+    assert stale["fetched_at"] is None and stale["behind"] == []
+    assert wh.main([*base, "--fetch"]) == 0
+    fresh = json.loads(capsys.readouterr().out)
+    assert fresh["fetched_at"] and [b["repo"] for b in fresh["behind"]] == ["clone"]
+    assert fresh["fetch_failed"] == ["broken"]
+
+
+def test_safe_push_finds_secrets_git_hides_from_plain_diffs(tmp_path: Path) -> None:
+    fake = "ghp_" + "C" * 36
+    cases = {
+        "cr": ("log.txt", f"progress\r{fake}\n".encode()),
+        "utf16": ("out.txt", f"token\r\n{fake}\r\n".encode("utf-16")),
+        "nodiff": ("deps.lock", f"{fake}\n".encode()),
+    }
+    for case, (name, data) in cases.items():
+        (tmp_path / case).mkdir()
+        bare, repo = _repo_with_remote(tmp_path / case)
+        _commit_file(repo, ".gitattributes", "*.lock -diff\n", "attrs")
+        (repo / name).write_bytes(data)
+        ok, out = wh.git_commit_selected(repo, [name], "one")
+        assert ok, out
+        _commit_file(repo, name, "clean\n", "two")
+        ok, out = wh.git_safe_push(repo)
+        assert not ok and "GitHub token" in out and name in out, (case, out)
+        assert _run_git(bare, "for-each-ref") == ""
+
+
+def test_safe_push_checks_commit_messages(tmp_path: Path) -> None:
+    _, repo = _repo_with_remote(tmp_path)
+    _commit_file(repo, "a.txt", "a\n", "subject\n\nused ghp_" + "D" * 36)
+    ok, out = wh.git_safe_push(repo)
+    assert not ok and "message of unpushed commit" in out
+
+
+def test_safe_push_finds_secret_in_a_reverted_side_branch(tmp_path: Path) -> None:
+    _, repo = _repo_with_remote(tmp_path)
+    _commit_file(repo, "a.txt", "a\n", "base")
+    _run_git(repo, "checkout", "-q", "-b", "side")
+    _commit_file(repo, "a.txt", "ghp_" + "E" * 36 + "\n", "leak")
+    _commit_file(repo, "a.txt", "a\n", "undo")
+    _run_git(repo, "checkout", "-q", "main")
+    _run_git(repo, "merge", "-q", "--no-ff", "-m", "merge side", "side")
+    ok, out = wh.git_safe_push(repo)
+    assert not ok and "GitHub token" in out
+
+
+def test_safe_push_sends_only_the_checked_commit_and_sets_upstream(tmp_path: Path, monkeypatch) -> None:
+    bare, repo = _repo_with_remote(tmp_path)
+    _commit_file(repo, "a.txt", "a\n", "checked")
+    checked = _run_git(repo, "rev-parse", "HEAD")
+    real = wh._scan_outgoing_commits
+
+    def _commit_during_scan(*a: object) -> str:
+        res = real(*a)  # type: ignore[arg-type]
+        _commit_file(repo, "b.txt", "b\n", "another agent")
+        return res
+
+    monkeypatch.setattr(wh, "_scan_outgoing_commits", _commit_during_scan)
+    ok, out = wh.git_safe_push(repo)
+    assert ok, out
+    assert _run_git(bare, "rev-parse", "main") == checked
+    assert wh._get_upstream_ref(repo) == ("origin", "main")
+
+
+def test_safe_push_ignores_tracking_refs_of_a_replaced_remote(tmp_path: Path) -> None:
+    _, repo = _repo_with_remote(tmp_path)
+    _commit_file(repo, "a.txt", "ghp_" + "F" * 36 + "\n", "private only")
+    _run_git(repo, "push", "-q", "-u", "origin", "main")
+    _commit_file(repo, "a.txt", "clean\n", "clean up")
+    public = tmp_path / "public.git"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(public)], check=True, capture_output=True)
+    _run_git(repo, "remote", "set-url", "origin", str(public))
+    ok, out = wh.git_safe_push(repo)
+    assert not ok and "GitHub token" in out
+    _run_git(repo, "remote", "set-url", "origin", str(tmp_path / "missing.git"))
+    ok, out = wh.git_safe_push(repo)
+    assert not ok and "could not ask 'origin'" in out
+
+
+def test_commit_staged_delete_and_rename_by_path(tmp_path: Path) -> None:
+    repo = tmp_path / "moves"
+    _init_repo(repo)
+    _commit_file(repo, "gone.txt", "x\n", "one")
+    _commit_file(repo, "old.txt", "y\n", "two")
+    _run_git(repo, "rm", "-q", "gone.txt")
+    _run_git(repo, "mv", "old.txt", "new.txt")
+    ok, out = wh.git_commit_selected(repo, ["gone.txt", "old.txt", "new.txt"], "move")
+    assert ok, out
+    assert _run_git(repo, "ls-files").split() == ["new.txt"]
+    assert _run_git(repo, "status", "--short") == ""
