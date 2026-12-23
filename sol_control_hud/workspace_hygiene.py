@@ -1736,8 +1736,8 @@ def _write_hygiene_snapshot(data: dict, data_dir: Path | None = None) -> tuple[P
     target_dir.mkdir(parents=True, exist_ok=True)
     json_path = target_dir / LATEST_REPORT_JSON
     md_path = target_dir / LATEST_REPORT_MD
-    json_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    md_path.write_text(format_markdown_report(data), encoding="utf-8")
+    paths.atomic_write_text(json_path, json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    paths.atomic_write_text(md_path, format_markdown_report(data), encoding="utf-8")
     return json_path, md_path
 
 

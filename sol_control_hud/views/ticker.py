@@ -26,7 +26,7 @@ except ImportError:
 
 from ..data.snapshot import (HOTSPOT_ALERT_C, Snapshot, TickerCollector, attention, format_multiline_rows, format_slides,
                           rotation)
-from ..paths import DATA_DIR, ROOT
+from ..paths import DATA_DIR, ROOT, atomic_write_json
 from .widgets import SegmentedBar, Sparkline
 
 from .ticker_base import (  # noqa: F401 - moved verbatim; old imports keep working
@@ -133,8 +133,7 @@ def write_crash_ack(path: Path, now: str | None = None) -> dict:
     if old.get("note"):
         note += f" Earlier ({old.get('acknowledged_until', '?')}): {old['note']}"
     data = {"acknowledged_until": stamp, "note": note}
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    atomic_write_json(path, data, indent=2)
     return data
 
 
@@ -600,9 +599,10 @@ class TickerApp(TickerLayoutMixin, TickerRenderMixin):
             if cur_x > 0 or cur_y > 0:
                 self.settings["x"] = cur_x
                 self.settings["y"] = cur_y
-            SETTINGS_FILE.write_text(json.dumps(self.settings, indent=2), encoding="utf-8")
+            atomic_write_json(SETTINGS_FILE, self.settings, indent=2)
         except OSError:
-            pass
+            from .. import swallow
+            swallow.note("ticker.save_settings")
 
 
         # No Esc-to-quit: the ticker has keyboard focus after any click on it, so an Esc meant for something else

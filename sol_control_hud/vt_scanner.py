@@ -15,7 +15,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-from .paths import DATA_DIR
+from .paths import DATA_DIR, atomic_write_json
 
 SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 MAX_DIRECT_BYTES = 32 * 1024 * 1024
@@ -48,8 +48,7 @@ def _load_json(path: Path, default):
 
 
 def _save_json(path: Path, data) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    atomic_write_json(path, data, indent=2)
 
 
 def _normalize_quota(q: dict, now: datetime.datetime) -> dict:

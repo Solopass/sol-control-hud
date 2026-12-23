@@ -21,7 +21,7 @@ from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
-from .paths import DATA_DIR
+from .paths import DATA_DIR, atomic_write_json
 
 SETTINGS_FILE = DATA_DIR / "exam-review.json"
 NOTES_DIR = Path(r"D:\OBVLT\1Notebook\School")
@@ -221,11 +221,10 @@ def load_settings(path: Path | None = None) -> dict:
 
 def save_settings(s: dict, path: Path | None = None) -> None:
     try:
-        p = path or SETTINGS_FILE
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(s, indent=2), encoding="utf-8")
+        atomic_write_json(path or SETTINGS_FILE, s, indent=2)
     except OSError:
-        pass
+        from . import swallow
+        swallow.note("exam_review.save_settings")
 
 
 def question_key(read: dict) -> str:

@@ -30,7 +30,7 @@ from pathlib import Path
 
 from fastapi import Request  # noqa: F401 - used by hub_web.py as _hub.Request (route annotations)
 
-from . import deck_services, health, heal, models_ctl
+from . import deck_services, health, heal, models_ctl, paths, swallow
 from .data.collectors import engines, vram
 from .data.snapshot import RED, TickerCollector, attention, format_multiline_rows, format_slides
 from .paths import DATA_DIR
@@ -78,9 +78,9 @@ class ClosedConnectionFilter(logging.Filter):
 def write_running_marker(path=None) -> None:
     path = path or RUNNING_FILE
     try:
-        path.write_text(json.dumps({"pid": os.getpid(), "started": time.strftime("%Y-%m-%dT%H:%M:%S")}), encoding="utf-8")
+        paths.atomic_write_json(path, {"pid": os.getpid(), "started": time.strftime("%Y-%m-%dT%H:%M:%S")})
     except OSError:
-        pass
+        swallow.note("hub.write_running_marker")
 
 
 def note_previous_end(path=None, boot_time: float | None = None) -> str | None:
@@ -133,10 +133,9 @@ def load_settings() -> dict:
 
 def save_settings(s: dict) -> None:
     try:
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        SETTINGS_FILE.write_text(json.dumps(s, indent=2), encoding="utf-8")
+        paths.atomic_write_json(SETTINGS_FILE, s, indent=2)
     except OSError:
-        pass
+        swallow.note("hub.save_settings")
 
 
 def port_of(settings: dict) -> int:

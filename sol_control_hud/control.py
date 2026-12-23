@@ -17,6 +17,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from . import paths
 from .chains import chain_note, file_tools
 
 QUEUE_DIR = Path(os.environ.get("SOL_QUEUE_DIR", r"D:\AI\Queue"))
@@ -102,7 +103,7 @@ def queue_ask(title: str, question: str, files: list[str] | None = None, model: 
            "outFile": str(answers_dir / f"{now:%Y-%m-%d} {name[len(ASK_PREFIX):]}.md"),
            "created": now.strftime("%Y-%m-%dT%H:%M:%S"),
            "ask": {"title": name[len(ASK_PREFIX):], "question": question[:4000], "files": files}}
-    (queue_dir / f"{name}.json").write_text(json.dumps(job, indent=2, ensure_ascii=False), encoding="utf-8")
+    paths.atomic_write_json(queue_dir / f"{name}.json", job, indent=2, ensure_ascii=False)
     return {"job": name, "answer": job["outFile"]}
 
 
