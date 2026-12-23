@@ -277,6 +277,19 @@ $('ghProblems').onclick = () => {
 };
 if ($('ghExport')) $('ghExport').onclick = _ghExportCsv;
 $('ghMore').onclick = () => { ghLimit += GH_PAGE; loadGitHistory(); };
+window.focusGitHistoryRepo = (repoName) => {
+  const name = String(repoName || '').trim();
+  const pick = $('ghRepo');
+  if (!name || !pick) return;
+  pick.dataset.pending = name;
+  ghLimit = GH_PAGE;
+  if ($('ghList')) $('ghList').scrollTop = 0;
+  const card = $('c-git-history');
+  if (card && typeof card.scrollIntoView === 'function') {
+    card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+  loadGitHistory().then(_ghSavePrefs);
+};
 setInterval(() => { if (!document.hidden) loadGitHistory(); }, 15000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) loadGitHistory(); });
 loadGitHistory();

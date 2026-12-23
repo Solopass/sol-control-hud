@@ -515,7 +515,7 @@
 
   <article class="card wide" id="c-procs">
     <h2>
-      <span><svg class="ui-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 16v-5M12 16V8M17 16v-3"/></svg> Process Radar <span class="dim" id="procSummary">top resource users</span></span>
+      <span><svg class="ui-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><path d="M7 16v-5M12 16V8M17 16v-3"/></svg> Process Radar <span class="dim" id="procSummary">top resource users</span><span class="gh-stale" id="procStale" title="Process refresh failed; showing last loaded list" hidden></span></span>
       <div class="notes-controls">
         <button class="mini ghost" id="procFilterMine" title="Show only your projects, APIs, dev tools, and WSL processes (scrollable)">My Work</button>
         <button class="mini active" id="procSortCpu" data-sort="cpu">CPU%</button>
@@ -579,8 +579,9 @@
 
   <article class="card wide" id="c-ports">
     <h2>
-      <span>Localhost <span class="dim" id="portsSummary">what listens on this PC</span></span>
+      <span>Localhost <span class="dim" id="portsSummary">what listens on this PC</span><span class="gh-stale" id="portsStale" title="Ports refresh failed; showing last loaded list" hidden></span></span>
       <div class="notes-controls">
+        <input type="search" id="portsQuery" placeholder="Filter…" class="mini-search gh-search" title="Filter by port, process, or label (Esc clears)">
         <button class="mini ghost" id="portsAll" aria-pressed="false" title="Also list apps and Windows services">+ apps · Windows</button>
         <button class="mini ghost" id="portsRefresh" title="Check again now">⟳</button>
       </div>
@@ -848,7 +849,12 @@
     <div class="note" id="aiUsageSub"></div>
   </article>
   <article class="card wide tier-quiet" id="c-activity">
-    <h2>Activity</h2>
+    <h2>
+      <span>Activity <span class="dim" id="feedCount"></span></span>
+      <div class="notes-controls">
+        <input type="search" id="feedQuery" placeholder="Filter…" class="mini-search gh-search" title="Filter activity feed (Esc clears)">
+      </div>
+    </h2>
     <ol class="feed" id="feed"></ol>
   </article>
 </main>
@@ -928,6 +934,7 @@
   <div class="sheet sheet-sm">
     <header>
       <b id="gitModalTitle">Git Status</b>
+      <button id="gitModalHistory" class="mini ghost" title="Filter Git history card to this repo">history</button>
       <button id="gitModalClose" class="ghost">✕</button>
     </header>
     <pre class="git-status-pre" id="gitModalBody"></pre>

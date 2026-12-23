@@ -155,7 +155,7 @@ def _run_tests(repo: Path) -> tuple[bool, str]:
     if proc.returncode == 0:
         if key and _files_key(repo) == key:  # not when something was edited while the tests ran
             try:
-                memory.write_text(json.dumps({"key": key, "cmd": entry["cmd"], "at": time.time()}), encoding="utf-8")
+                paths.atomic_write_json(memory, {"key": key, "cmd": entry["cmd"], "at": time.time()})
             except OSError:
                 pass  # only means the tests run again next time
         return True, "tests passed"

@@ -43,6 +43,14 @@ by path instead: `git add -N <new files>` (registers them without staging conten
 - Errors you deliberately carry on after: `swallow.note("<module>.<function>")`, not `except Exception: pass`.
 - The dashboard's static files are served with `Cache-Control: no-cache`, so a reload picks up your change.
 
+## Shipping & Git hygiene CLI
+- `.\.venv\Scripts\python.exe -m sol_control_hud.workspace_hygiene --ship <repo> -m "<msg>" --files <paths...>`
+  Runs tests, commits only those paths, and pushes according to the repo's setting in `data/git-policy.json`
+  (`auto`, `branch`, `ask`, `never`). Exit code `3` means push needs the owner's OK (the commit is still local).
+- `.\.venv\Scripts\python.exe -m sol_control_hud.workspace_hygiene --policy` prints each repo's current push setting.
+- `.\.venv\Scripts\python.exe -m sol_control_hud.workspace_hygiene --run git_health` runs the brief git health check.
+- `scripts/ship.py` is the short entry point for `sol_control_hud.git_ship:main` (run from inside the project to ship).
+
 ## Where things are
 README.md (what each file does), `D:\OBVLT\plans\` (plans and their logs), `data/hub.log` and `data/ticker.log` (the
 HUD's own logs; `data/swallowed.log` for errors it carried on after).

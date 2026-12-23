@@ -9,11 +9,19 @@ async function loadProcs() {
   if (document.hidden) return;
   if (typeof cardShown === 'function' && !cardShown('c-procs')) return;
   try {
-    const d = await (await fetch('/api/top-processes', { cache: 'no-store' })).json();
-    if (!d.ok) return;
+    const r = await fetch('/api/top-processes', { cache: 'no-store' });
+    if (!r.ok) throw new Error(r.status);
+    const d = await r.json();
+    if (!d.ok) {
+      if ($('procStale')) $('procStale').hidden = false;
+      return;
+    }
+    if ($('procStale')) $('procStale').hidden = true;
     lastProcData = d;
     renderProcTable(d);
-  } catch (e) { /* ignore */ }
+  } catch (e) {
+    if ($('procStale')) $('procStale').hidden = false;
+  }
 }
 
 function sortedMyProcs(list) {
@@ -55,7 +63,7 @@ function renderProcTable(data) {
       ? '<span class="dim" style="font-size:10px" title="Running inside WSL">WSL</span>'
       : `<button class="mini danger ghost" data-kill-pid="${p.pid}" data-proc-name="${esc(p.name)}" title="End task">✕</button>`;
     return `<tr>` +
-      `<td class="dim">${p.pid}</td>` +
+      `<td class="dim" data-copy-pid="${p.pid}" style="cursor:pointer" title="Click to copy PID">${p.pid}</td>` +
       `<td class="proc-name-cell" title="${esc(title)}"><b>${esc(p.name)}</b>${detail}</td>` +
       `<td class="num" style="color:${p.cpu > 25 ? 'var(--amber)' : 'inherit'}">${p.cpu}%</td>` +
       `<td class="num">${Math.round(p.mem_mb)} MB</td>` +
@@ -70,6 +78,15 @@ function initProcs() {
   if (table && !table._inited) {
     table._inited = true;
     table.addEventListener('click', async (e) => {
+      const copyEl = e.target.closest('[data-copy-pid]');
+      if (copyEl) {
+        const pid = copyEl.dataset.copyPid;
+        try {
+          await navigator.clipboard.writeText(pid);
+          if (typeof toast === 'function') toast(`Copied PID ${pid}`);
+        } catch { /* ignore clipboard errors */ }
+        return;
+      }
       const btn = e.target.closest('[data-kill-pid]');
       if (!btn) return;
       const pid = parseInt(btn.dataset.killPid, 10);

@@ -23,6 +23,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from ..paths import atomic_write_json
 from . import file_tools as ft
 from .runner import ToolContext, ToolError
 
@@ -730,7 +731,7 @@ def prepare_takeout_file(source_path: str | Path | None = None, output_dir: str 
     json_path = out_d / "prepared_music_history.json"
     txt_path = out_d / "prepared_music_history.txt"
 
-    json_path.write_text(json.dumps(items, indent=2, ensure_ascii=False), encoding="utf-8")
+    atomic_write_json(json_path, items, indent=2, ensure_ascii=False)
     txt_path.write_text("\n".join(it["url"] for it in items), encoding="utf-8")
 
     state = StateManager.load(DEFAULT_STATE_FILE)

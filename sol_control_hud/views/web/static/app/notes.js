@@ -170,11 +170,13 @@ if ($('composerForm')) {
 }
 
 // Git Status Modal
+let gitModalRepo = '';
 document.addEventListener('click', async (e) => {
   const repoChip = e.target.closest('#gitRepos span');
   if (repoChip) {
     const repoName = repoChip.textContent.replace(/\*$/, '').trim();
     if (!repoName) return;
+    gitModalRepo = repoName;
     $('gitModalTitle').textContent = `Git Status: ${repoName}`;
     $('gitModalBody').textContent = 'Loading status…';
     $('gitModal').hidden = false;
@@ -186,6 +188,14 @@ document.addEventListener('click', async (e) => {
     }
   }
 });
+if ($('gitModalHistory')) {
+  $('gitModalHistory').onclick = () => {
+    $('gitModal').hidden = true;
+    if (gitModalRepo && typeof window.focusGitHistoryRepo === 'function') {
+      window.focusGitHistoryRepo(gitModalRepo);
+    }
+  };
+}
 if ($('gitModalClose')) $('gitModalClose').onclick = () => { $('gitModal').hidden = true; };
 if ($('gitModal')) {
   $('gitModal').addEventListener('click', (e) => { if (e.target.id === 'gitModal') $('gitModal').hidden = true; });

@@ -123,12 +123,44 @@ function renderDisks(s) {
   if (box._html !== html) { box.innerHTML = html; box._html = html; }
 }
 
+let feedQuery = '';
+let feedSearchTimer = null;
+let lastFeedItems = [];
+
 function renderFeed(items) {
+  lastFeedItems = items || [];
   const ol = $('feed');
-  setHTML(ol, items.map((it) => {
+  if (!ol) return;
+  const q = feedQuery.trim().toLowerCase();
+  const shown = q ? lastFeedItems.filter((it) => String(it.text || '').toLowerCase().includes(q)) : lastFeedItems;
+  if ($('feedCount')) {
+    $('feedCount').textContent = lastFeedItems.length
+      ? (q ? `${shown.length}/${lastFeedItems.length}` : `${lastFeedItems.length}`)
+      : '';
+  }
+  setHTML(ol, shown.map((it) => {
     const key = it.time + it.text, fresh = !firstFeed && !seenFeed.has(key); seenFeed.add(key);
     return `<li class="${fresh ? 'new' : ''}"><time>${esc(when(it.time))}</time><span style="color:${col(it.color)}">${esc(it.text)}</span></li>`;
-  }).join('') || '<li class="dim">nothing yet</li>');
+  }).join('') || `<li class="dim">${q ? 'nothing matches this filter' : 'nothing yet'}</li>`);
   firstFeed = false;
+}
+
+if ($('feedQuery')) {
+  $('feedQuery').oninput = () => {
+    clearTimeout(feedSearchTimer);
+    feedSearchTimer = setTimeout(() => {
+      feedQuery = $('feedQuery').value;
+      renderFeed(lastFeedItems);
+    }, 180);
+  };
+  $('feedQuery').onkeydown = (ev) => {
+    if (ev.key === 'Escape' && $('feedQuery').value) {
+      ev.stopPropagation();
+      clearTimeout(feedSearchTimer);
+      $('feedQuery').value = '';
+      feedQuery = '';
+      renderFeed(lastFeedItems);
+    }
+  };
 }
 
