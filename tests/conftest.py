@@ -47,6 +47,14 @@ def no_git_hook_environment(monkeypatch):
     object ... public/lib.js" (test_chains_engine's repo, 2026-11-22). Tests never get the hook's git variables."""
     for k in [k for k in os.environ if k.startswith("GIT_") and k not in ("GIT_EDITOR",)]:
         monkeypatch.delenv(k, raising=False)
+    # Provide default author/committer identity and autocrlf=false via env so fixtures avoid extra `git config` spawns.
+    monkeypatch.setenv("GIT_AUTHOR_NAME", "Test")
+    monkeypatch.setenv("GIT_AUTHOR_EMAIL", "test@example.com")
+    monkeypatch.setenv("GIT_COMMITTER_NAME", "Test")
+    monkeypatch.setenv("GIT_COMMITTER_EMAIL", "test@example.com")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.autocrlf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "false")
 
 
 @pytest.fixture(autouse=True)

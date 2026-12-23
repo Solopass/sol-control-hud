@@ -11,9 +11,7 @@ from sol_control_hud import workspace_hygiene as wh
 
 def _init_repo(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", "-b", "main", str(path)], check=True, capture_output=True)
-    subprocess.run(["git", "-C", str(path), "config", "user.email", "test@example.com"], check=True, capture_output=True)
-    subprocess.run(["git", "-C", str(path), "config", "user.name", "Test"], check=True, capture_output=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(path)], check=True, capture_output=True)
 
 
 def _collect(fn, ws: Path, apply: bool = False) -> tuple[int, list[tuple[str, str]]]:
@@ -596,9 +594,8 @@ def _run_git(repo: Path, *args: str) -> str:
 
 def _repo_with_remote(tmp_path: Path) -> tuple[Path, Path]:
     bare, repo = tmp_path / "remote.git", tmp_path / "work"
-    subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, capture_output=True)
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True, capture_output=True)
     _init_repo(repo)
-    _run_git(repo, "config", "core.autocrlf", "false")
     _run_git(repo, "remote", "add", "origin", str(bare))
     return bare, repo
 

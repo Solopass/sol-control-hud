@@ -25,8 +25,6 @@ def repo(tmp_path: Path, monkeypatch) -> Path:
     monkeypatch.setattr(git_history, "in_window", False)
     r = tmp_path / "proj"
     subprocess.run(["git", "init", "-q", "-b", "main", str(r)], check=True)
-    for k, v in (("user.email", "t@example.com"), ("user.name", "T"), ("core.autocrlf", "false")):
-        _g(r, "config", k, v)
     (r / "a.txt").write_text("a\n", encoding="utf-8")
     return r
 

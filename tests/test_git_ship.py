@@ -17,8 +17,34 @@ def _g(repo: Path, *args: str) -> str:
     return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout.strip()
 
 
+@pytest.fixture(scope="session")
+def _ws_template(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path, str]:
+    """Build remote.git + proj once per session; tests copy them instead of spawning 9 git processes each."""
+    base = tmp_path_factory.mktemp("git-ship-tpl")
+    bare, repo = base / "remote.git", base / "proj"
+    env = {
+        **{k: v for k, v in os.environ.items() if not k.startswith("GIT_") or k == "GIT_EDITOR"},
+        "GIT_AUTHOR_NAME": "T",
+        "GIT_AUTHOR_EMAIL": "t@example.com",
+        "GIT_COMMITTER_NAME": "T",
+        "GIT_COMMITTER_EMAIL": "t@example.com",
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "core.autocrlf",
+        "GIT_CONFIG_VALUE_0": "false",
+    }
+    tpl_url = bare.as_posix()
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True, env=env)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True, env=env)
+    subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", tpl_url], check=True, env=env)
+    (repo / "a.txt").write_text("a\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "a.txt"], check=True, env=env)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True, env=env)
+    subprocess.run(["git", "-C", str(repo), "push", "-q", "-u", "origin", "main"], check=True, env=env)
+    return bare, repo, tpl_url
+
+
 @pytest.fixture
-def ws(tmp_path: Path, monkeypatch) -> Path:
+def ws(tmp_path: Path, monkeypatch, _ws_template: tuple[Path, Path, str]) -> Path:
     data = tmp_path / "data"
     data.mkdir()
     monkeypatch.setattr(paths, "DATA_DIR", data)
@@ -28,16 +54,15 @@ def ws(tmp_path: Path, monkeypatch) -> Path:
     root = tmp_path / "ws"
     root.mkdir()
     monkeypatch.setattr(wh, "DEFAULT_WORKSPACE", root)
+    tpl_bare, tpl_repo, tpl_url = _ws_template
     bare, repo = tmp_path / "remote.git", root / "proj"
-    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
-    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
-    for k, v in (("user.email", "t@example.com"), ("user.name", "T"), ("core.autocrlf", "false")):
-        _g(repo, "config", k, v)
-    _g(repo, "remote", "add", "origin", str(bare))
-    (repo / "a.txt").write_text("a\n", encoding="utf-8")
-    _g(repo, "add", "a.txt")
-    _g(repo, "commit", "-q", "-m", "base")
-    _g(repo, "push", "-q", "-u", "origin", "main")
+    shutil.copytree(tpl_bare, bare)
+    shutil.copytree(tpl_repo, repo)
+    cfg = repo / ".git" / "config"
+    old_cfg = cfg.read_text(encoding="utf-8")
+    new_cfg = old_cfg.replace(tpl_url, bare.as_posix())
+    assert new_cfg != old_cfg, f"failed to rewrite remote url {tpl_url!r} in .git/config"
+    cfg.write_text(new_cfg, encoding="utf-8")
     return root
 
 
