@@ -57,5 +57,23 @@
   loadMediaSession();
   setInterval(() => { if (!document.hidden) loadOvernight(); }, 4000);
   setInterval(() => { if (!document.hidden) { loadProcs(); loadMediaSession(); } }, 4000);
+  const widthBtn = $('qbWidthBtn');
+  if (widthBtn) {
+    const applyViewMode = (mode) => {
+      const wide = mode === 'wide';
+      document.body.classList.toggle('view-wide', wide);
+      widthBtn.setAttribute('aria-pressed', wide ? 'true' : 'false');
+      widthBtn.textContent = wide ? '◧ Half' : '⊞ Full';
+      if (typeof packCards === 'function') requestAnimationFrame(packCards);
+    };
+    let savedMode = 'half';
+    try { savedMode = localStorage.getItem('sch-view-mode') || 'half'; } catch (e) { /* storage optional */ }
+    applyViewMode(savedMode);
+    widthBtn.addEventListener('click', () => {
+      const next = document.body.classList.contains('view-wide') ? 'half' : 'wide';
+      try { localStorage.setItem('sch-view-mode', next); } catch (e) { /* storage optional */ }
+      applyViewMode(next);
+    });
+  }
   if (!document.hidden) connect();
 })();
