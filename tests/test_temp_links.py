@@ -59,3 +59,23 @@ def test_find_and_clear_broken_symlink(tmp_path: Path):
     res = temp_links.clear_stuck_link(str(link), temp_root=tmp_path, allow_uac=False)
     assert res["ok"] is True
     assert not link.exists() and not link.is_symlink()
+
+
+def test_windows_dir_symlink_uses_rmdir(tmp_path: Path):
+    import stat as _stat
+    from types import SimpleNamespace
+
+    parent = tmp_path / "pytest-of-tester"
+    parent.mkdir()
+    link = parent / "pytest-current"
+    fake_stat = SimpleNamespace(
+        st_mode=_stat.S_IFLNK | 0o777,
+        st_file_attributes=temp_links._REPARSE_ATTR | temp_links._DIR_ATTR,
+    )
+    with mock.patch("os.lstat", return_value=fake_stat), \
+         mock.patch("os.rmdir") as mock_rmdir, \
+         mock.patch("os.unlink") as mock_unlink:
+        res = temp_links.clear_stuck_link(str(link), temp_root=tmp_path, allow_uac=False)
+    assert res["ok"] is True
+    mock_rmdir.assert_called_once_with(link)
+    mock_unlink.assert_not_called()

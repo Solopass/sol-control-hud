@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 _REPARSE_ATTR = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+_DIR_ATTR = getattr(stat, "FILE_ATTRIBUTE_DIRECTORY", 0x0010)
 
 
 def _temp_root(override: Path | None = None) -> Path:
@@ -21,8 +22,9 @@ def _is_reparse_or_link(path: Path) -> tuple[bool, bool]:
         st = os.lstat(path)
     except OSError:
         return False, False
-    is_link = stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & _REPARSE_ATTR)
-    is_dir = stat.S_ISDIR(st.st_mode)
+    attrs = getattr(st, "st_file_attributes", 0)
+    is_link = stat.S_ISLNK(st.st_mode) or bool(attrs & _REPARSE_ATTR)
+    is_dir = stat.S_ISDIR(st.st_mode) or bool(attrs & _DIR_ATTR)
     return is_link, is_dir
 
 
