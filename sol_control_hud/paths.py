@@ -11,12 +11,12 @@ DATA_DIR = Path(os.environ.get("SOL_CONTROL_DATA", ROOT / "data"))   # settings,
 WORKFLOWS = ROOT / "workflows"
 
 
-def atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> None:
+def atomic_write_text(path: Path, text: str, encoding: str = "utf-8", *, newline: str | None = None) -> None:
     """Write text atomically using a PID+thread-unique temp file next to `path`."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.stem}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
-        tmp.write_text(text, encoding=encoding)
+        tmp.write_text(text, encoding=encoding, newline=newline)
         tmp.replace(path)
     except OSError:
         try:

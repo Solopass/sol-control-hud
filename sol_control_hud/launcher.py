@@ -691,22 +691,36 @@ def pack_project(reg: dict, name: str, compress: bool = False, split: bool = Fal
                    creationflags=NO_WINDOW, timeout=120)
     except (subprocess.SubprocessError, OSError) as e:
         if tmp_full is not None:
-            tmp_full.unlink(missing_ok=True)
+            try:
+                tmp_full.unlink(missing_ok=True)
+            except OSError:
+                pass
         return {"ok": False, "why": f"repomix failed: {e}"}
     finally:
         if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     if getattr(proc, "returncode", 1) != 0 or not out_file.exists():
         err = (getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or f"repomix exited {getattr(proc, 'returncode', 1)}").strip()
         err = re.sub(r"\x1b\[[0-9;]*m", "", err)
         if tmp_full is not None:
-            tmp_full.unlink(missing_ok=True)
+            try:
+                tmp_full.unlink(missing_ok=True)
+            except OSError:
+                pass
         return {"ok": False, "why": err[:240]}
 
-    text = out_file.read_text(encoding="utf-8", errors="replace")
-    if tmp_full is not None:
-        tmp_full.unlink(missing_ok=True)
+    try:
+        text = out_file.read_text(encoding="utf-8", errors="replace")
+    finally:
+        if tmp_full is not None:
+            try:
+                tmp_full.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     if split:
         split_parts = _split_repomix_markdown(text, name)

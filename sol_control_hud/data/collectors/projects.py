@@ -23,6 +23,8 @@ from pathlib import Path
 import psutil
 import yaml
 
+from ...paths import atomic_write_json
+
 from .. import gitcache
 
 REGISTRY_FILE = Path(__file__).resolve().parents[2] / "launchpad.yaml"
@@ -94,11 +96,8 @@ def load_user(path: Path | str | None = None) -> dict:
 
 def save_user(projects_: dict, path: Path | str | None = None) -> None:
     p = Path(path or user_file_path())
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".json.tmp")
     clean = {k: v for k, v in sorted(projects_.items()) if v}
-    tmp.write_text(json.dumps({"projects": clean}, indent=1), encoding="utf-8")
-    tmp.replace(p)
+    atomic_write_json(p, {"projects": clean}, indent=1)
 
 
 def set_user(name: str, op: str, tag: str = "", path: Path | str | None = None,

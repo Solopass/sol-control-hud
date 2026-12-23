@@ -13,8 +13,10 @@ no name to add. The watcher re-reads its config every cycle (10 s), so a change 
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
+import threading
 from pathlib import Path
 
 import psutil
@@ -127,13 +129,17 @@ def ignore(name: str, config: Path = CONFIG, running: set[str] | None = None) ->
         json.loads(new)                       # never leave the machine's config unparseable
     except ValueError:
         return {"ok": False, "why": "the edit would have broken the config, so nothing was written"}
-    tmp = config.with_suffix(".json.tmp")
+    tmp = config.with_name(f"{config.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         # newline="": the text already carries the file's own endings, and letting Python translate them again
         # turns every CRLF into CR CRLF - the file still parses, so nothing complains until it is unreadable
         tmp.write_text(new, encoding=encoding, newline="")
         tmp.replace(config)
     except OSError as e:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
         return {"ok": False, "why": f"could not write the config: {type(e).__name__}"}
     return {"ok": True, "ignored": items,
             "why": f"{name} is not a game any more — the watcher picks that up within 10 s"}

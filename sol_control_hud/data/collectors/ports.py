@@ -19,7 +19,8 @@ from pathlib import Path
 
 import psutil
 
-from ...paths import DATA_DIR
+from ... import swallow
+from ...paths import DATA_DIR, atomic_write_json
 
 HISTORY_FILE = DATA_DIR / "ports-history.json"
 KEEP_CLOSED = 40           # the card shows a handful; keep enough to answer "what was on :3000 yesterday?"
@@ -180,13 +181,10 @@ class History:
             return {"open": {}, "closed": []}
 
     def _save(self) -> None:
-        tmp = self.path.with_suffix(".json.tmp")
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp.write_text(json.dumps(self.state, indent=1), encoding="utf-8")
-            tmp.replace(self.path)
+            atomic_write_json(self.path, self.state, indent=1)
         except OSError:
-            pass            # the history is a nicety: a read-only disk must not break the card
+            swallow.note("ports._save")  # history is a nicety: a read-only disk must not break the card
 
     def update(self, rows: list[dict], now: float | None = None) -> list[dict]:
         """Fold one sample in and return the closed list, newest first. Written out only when the set of listeners

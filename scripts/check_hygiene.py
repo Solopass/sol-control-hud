@@ -49,19 +49,52 @@ def _is_bare_oserror_pass(node: ast.ExceptHandler) -> bool:
     return False
 
 
+def _is_fixed_tmp_path(node: ast.Call) -> bool:
+    """True for `.with_name(... + ".tmp")` or `.with_suffix("...tmp...")` without PID/thread uniqueness."""
+    if not (isinstance(node.func, ast.Attribute) and node.func.attr in ("with_name", "with_suffix")):
+        return False
+    if not node.args:
+        return False
+    arg = node.args[0]
+    if node.func.attr == "with_suffix" and isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+        return ".tmp" in arg.value.lower()
+    if node.func.attr == "with_name" and isinstance(arg, ast.BinOp) and isinstance(arg.op, ast.Add):
+        right = arg.right
+        return isinstance(right, ast.Constant) and isinstance(right.value, str) and right.value.lower().endswith(".tmp")
+    return False
+
+
+def _is_unlink_call(stmt: ast.stmt) -> bool:
+    return (
+        isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Call)
+        and isinstance(stmt.value.func, ast.Attribute)
+        and stmt.value.func.attr == "unlink"
+    )
+
+
 def scan_file(path: Path) -> list[tuple[int, str]]:
+    hits: list[tuple[int, str]] = []
     try:
-        src = path.read_text(encoding="utf-8-sig", errors="replace")
+        raw = path.read_bytes()
+        if raw.startswith(b"\xef\xbb\xbf"):
+            hits.append((1, "UTF-8 BOM (U+FEFF) — save file as UTF-8 without BOM"))
+        src = raw.decode("utf-8-sig", errors="replace")
         tree = ast.parse(src, filename=str(path))
     except (OSError, SyntaxError) as exc:
         return [(0, f"unreadable/syntax error: {exc}")]
 
-    hits: list[tuple[int, str]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and _is_direct_json_write(node):
             hits.append((node.lineno, "direct write_text(json.dumps(...)) — prefer paths.atomic_write_json/text"))
+        elif isinstance(node, ast.Call) and _is_fixed_tmp_path(node):
+            hits.append((node.lineno, "fixed .tmp filename — use PID+thread suffix or paths.atomic_write_text"))
         elif isinstance(node, ast.ExceptHandler) and _is_bare_oserror_pass(node):
             hits.append((node.lineno, "bare except OSError: pass — consider swallow.note(...) if not harmless cleanup"))
+        elif isinstance(node, ast.Try):
+            for stmt in node.finalbody:
+                if _is_unlink_call(stmt):
+                    hits.append((stmt.lineno, "unguarded .unlink() in finally — wrap in try/except OSError: pass"))
     return sorted(hits)
 
 

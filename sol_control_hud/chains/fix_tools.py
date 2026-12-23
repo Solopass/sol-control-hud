@@ -762,11 +762,18 @@ def edit_queue(path: Path, mutate, retries: int = 3) -> bool:
             return True
         import threading
         tmp = path.with_name(f"{path.stem}.{os.getpid()}.{threading.get_ident()}.tmp")
-        tmp.write_text(new, encoding="utf-8", newline="")
-        if os.stat(path).st_mtime_ns == before:
-            os.replace(tmp, path)
-            return True
-        tmp.unlink(missing_ok=True)
+        try:
+            tmp.write_text(new, encoding="utf-8", newline="")
+            if os.stat(path).st_mtime_ns == before:
+                os.replace(tmp, path)
+                return True
+        except OSError:
+            return False
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
         time.sleep(0.5)
     return False
 

@@ -7,12 +7,12 @@ See D:\\OBVLT\\plans\\LOCAL_AI_SPEED_FIX.md and HUD_VRAM_GUARD_PLAN.md."""
 from __future__ import annotations
 
 import json
-import os
 import threading
 import re
 import time
 from pathlib import Path
-from ...paths import DATA_DIR
+from ... import swallow
+from ...paths import DATA_DIR, atomic_write_json
 
 RUNNER = re.compile(r"^(llama-server|ollama)$", re.IGNORECASE)
 EVICTED_SHARED_GB = 1.0      # runner memory in system RAM above this = evicted (0.3 until 10-02: with the new Vulkan
@@ -86,14 +86,11 @@ class NeedStore:
         self.learned[key] = round(gb, 2)
         if self.path:
             try:
-                self.path.parent.mkdir(parents=True, exist_ok=True)
                 # write beside it and rename: a crash or power loss mid-write would otherwise leave half a JSON file
                 # and the learned model sizes would be gone (found by the Code review chain, 2026-09-29)
-                tmp = self.path.with_suffix(self.path.suffix + ".tmp")
-                tmp.write_text(json.dumps(self.learned, indent=1, sort_keys=True), encoding="utf-8")
-                os.replace(tmp, self.path)
+                atomic_write_json(self.path, self.learned, indent=1, sort_keys=True)
             except OSError:
-                pass
+                swallow.note("vram._learn")
 
 
 class GuardLoop:

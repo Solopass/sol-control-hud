@@ -11,10 +11,11 @@ import hashlib
 import json
 import os
 import re
+import threading
 import time
 from pathlib import Path
 
-from ...paths import DATA_DIR
+from ...paths import DATA_DIR, atomic_write_json
 from ...swallow import note as _swallowed
 
 DIGESTS_DIR = Path(r"D:\OBVLT\1Notebook\Digests")
@@ -218,10 +219,7 @@ def _load_dismissed(path: Path) -> dict[str, float]:
 
 
 def _save_dismissed(path: Path, data: dict[str, float]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    atomic_write_json(path, data, indent=2)
 
 
 def collect(digests: Path | None = None, tasks: Path | None = None, briefings: Path | None = None,
@@ -332,7 +330,7 @@ def tick_task(text: str, line: int, tasks: Path | None = None) -> dict:
     ln = lines[line]
     cr = "\r" if ln.endswith("\r") else ""
     lines[line] = f"{m.group(1)}- [x] {m.group(2)}{cr}"
-    tmp = path.with_name(path.name + ".tmp")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         tmp.write_bytes("\n".join(lines).encode("utf-8"))
         if os.stat(path).st_mtime_ns != before:
@@ -400,7 +398,7 @@ def add_task(text: str, tasks: Path | None = None) -> dict:
     if not clean:
         return {"ok": False, "why": "task text is empty"}
     path = tasks or TASKS_FILE
-    tmp = path.with_name(path.name + ".tmp")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         before = os.stat(path).st_mtime_ns if path.is_file() else None
@@ -417,7 +415,10 @@ def add_task(text: str, tasks: Path | None = None) -> dict:
         _swallowed("ai_inbox.add_task")
         return {"ok": False, "why": f"could not write Tasks.md: {e}"}
     finally:
-        tmp.unlink(missing_ok=True)
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
     return {"ok": True, "why": f"added task: {clean}"}
 
 

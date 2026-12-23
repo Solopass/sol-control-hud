@@ -20,6 +20,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -230,9 +231,16 @@ def save_note(args: dict, ctx=None, policy: Policy | None = None) -> dict:
     body = str(args.get("text") or "")
     text = "---\n" + yaml.safe_dump(front, sort_keys=False, allow_unicode=True).strip() + "\n---\n" + body.rstrip() + "\n"
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(p.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, p)  # atomic: Obsidian never sees a half-written note
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, p)  # atomic: Obsidian never sees a half-written note
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     if ctx is not None:
         ctx.note(f"wrote {p}")
     return {"path": str(p)}
@@ -519,7 +527,6 @@ def sync_tasks(args: dict, ctx=None, policy: Policy | None = None) -> dict:
             else:
                 new_text = existing_text.rstrip("\r\n") + f"{eol}{eol}## Open{eol}" + eol.join(lines_to_add) + eol
 
-        import threading
         p.parent.mkdir(parents=True, exist_ok=True)
         tmp = p.with_name(f"{p.stem}.{os.getpid()}.{threading.get_ident()}.tmp")
         try:
@@ -529,7 +536,10 @@ def sync_tasks(args: dict, ctx=None, policy: Policy | None = None) -> dict:
                 raise FileToolError(f"{p.name} changed on disk during sync_tasks")
             os.replace(tmp, p)
         finally:
-            tmp.unlink(missing_ok=True)
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     total_open = len(existing_open)
     if ctx is not None:
