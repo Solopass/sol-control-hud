@@ -28,7 +28,36 @@ async function loadHealth() {
     ? `<details><summary><span class="dim">handled quietly, last 24 h:</span> ${q.day} at ${q.places} place${q.places === 1 ? '' : 's'}</summary>`
       + `<pre>${esc((q.recent || []).map((e) => `${when(e.at)} ${e.where}: ${e.text}`).join('\n'))}</pre></details>`
     : '');
+  const tl = $('healthTempLinks');
+  if (tl) {
+    let items = [];
+    try {
+      const tr = await (await fetch('/api/temp-links', { cache: 'no-store' })).json();
+      if (tr && tr.ok && Array.isArray(tr.items)) items = tr.items;
+    } catch (e) { /* optional check */ }
+    setHTML(tl, items.length
+      ? items.map((it) =>
+          `<div class="row" style="align-items:center;gap:6px">`
+          + `<span class="dim" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(it.path)}">`
+          + `🧹 ${esc(it.parent)}\\${esc(it.name)} <span style="color:var(--amber)">(${esc(it.reason)})</span></span>`
+          + `<button class="mini danger ghost" data-clear-temp-link="${esc(it.path)}" title="Remove stuck link (prompts UAC if access denied)">Clear</button>`
+          + `</div>`
+        ).join('')
+      : '');
+  }
 }
+$('healthTempLinks')?.addEventListener('click', async (e) => {
+  const btn = e.target.closest('[data-clear-temp-link]');
+  if (!btn) return;
+  btn.disabled = true;
+  try {
+    const r = await post('/api/action', { action: 'clear_temp_link', target: btn.dataset.clearTempLink });
+    if (typeof toast === 'function') toast(r?.why || (r?.ok ? 'Cleared stuck temp link' : 'Could not clear link'));
+  } catch (err) {
+    if (typeof toast === 'function') toast('Clear failed: ' + err.message);
+  }
+  setTimeout(loadHealth, 1200);
+});
 loadHealth();
 setInterval(loadHealth, 15000);
 

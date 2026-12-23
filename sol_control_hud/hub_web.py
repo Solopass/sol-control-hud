@@ -305,6 +305,12 @@ def build_app(self):
         """The HUD health card (health.py)."""
         return {"ok": True, **self.health_report()}
 
+    @app.get("/api/temp-links")
+    def temp_links_list() -> dict:
+        """Scan %TEMP%\\pytest-of-* for stuck/broken pytest symlinks or junctions."""
+        from . import temp_links
+        return {"ok": True, "items": temp_links.find_stuck_pytest_links()}
+
     @app.get("/api/doctor")
     def run_doctor() -> dict:
         """Instant non-blocking sol-doctor check using the hub's live collectors."""

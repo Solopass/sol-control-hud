@@ -563,6 +563,11 @@ def do_action(self, action: str, target: str = "", body: dict | None = None) -> 
         if hasattr(self, "collectors") and "ports" in self.collectors:
             self.collectors["ports"].value = None      # the card lists what's left on its next poll
         return r
+    if action == "clear_temp_link":
+        from . import temp_links
+        r = temp_links.clear_stuck_link(target or str((body or {}).get("path", "")))
+        _hub.log(f"clear temp link {target}: {r.get('why')}")
+        return r
     if action == "media_target":
         from .data.collectors import media
         new_target = str(target or (body or {}).get("target", "")).strip()
