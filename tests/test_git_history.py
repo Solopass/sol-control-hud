@@ -233,3 +233,12 @@ def test_read_filters_by_range_action_who_query_and_summarizes(repo: Path) -> No
     assert git_history.read(action="push", now=now)["total"] == 2
     assert git_history.read(who="manual", now=now)["entries"][0]["repo"] == "beta"
     assert git_history.read(q="def5678", now=now)["entries"][0]["who"] == "Gemini"
+
+
+def test_policy_of_a_repo_listed_by_full_path(repo: Path) -> None:
+    import json
+    from sol_control_hud import git_policy
+    git_history.log_path().parent.mkdir(parents=True, exist_ok=True)
+    git_history.log_path().write_text(json.dumps({"repo": "OBVLT", "action": "push", "result": "ok"}) + "\n", encoding="utf-8")
+    (paths.DATA_DIR / git_policy.FILENAME).write_text(json.dumps({"repos": {"D:/OBVLT": "auto"}}), encoding="utf-8")
+    assert git_history.read()["policy"] == {"OBVLT": "auto"}

@@ -232,7 +232,8 @@ def read(
         "failed": sum(1 for e in hits if e.get("result") == FAILED),
         "waiting": sum(1 for e in hits if e.get("result") == WAITING),
     }
-    raw_policy = git_policy.load().get("repos", {})
+    listed = git_policy.load()["repos"]
+    raw_policy = {**{k.rsplit("/", 1)[-1]: v for k, v in listed.items()}, **listed}  # the log has names, not full paths
     policy = {r: raw_policy.get(r.lower(), "ask") for r in repos}
     return {
         "entries": hits[:max(1, min(limit, KEEP))],

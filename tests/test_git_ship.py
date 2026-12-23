@@ -427,3 +427,125 @@ def test_push_names_the_branch_to_fetch(ws: Path) -> None:
     _g(single, "fetch", "-q", "origin", "main")
     ok, msg = wh.git_safe_push(single)
     assert ok, msg
+
+
+def test_a_repo_outside_the_workspace_is_set_by_its_full_path(tmp_path: Path) -> None:
+    outside, f = tmp_path / "Vault", tmp_path / "p.json"
+    f.write_text(json.dumps({"repos": {outside.as_posix(): "auto", "proj": "branch"}}), encoding="utf-8")
+    policy = git_policy.load(f)
+    assert git_policy.mode_for(outside, tmp_path / "ws", policy) == "auto"
+    assert git_policy.mode_for(tmp_path / "other" / "Vault", tmp_path / "ws", policy) == "ask"
+    assert git_policy.mode_for(tmp_path / "ws" / "Vault", tmp_path / "ws", policy) == "ask"
+    assert git_policy.mode_for(tmp_path / "ws" / "proj", tmp_path / "ws", policy) == "branch"
+
+
+@pytest.fixture
+def counted(ws: Path) -> Path:
+    """A project whose test command adds a line to a file outside it each time it runs."""
+    if not Path(git_ship.GIT_BASH).is_file():
+        pytest.skip("Git Bash not installed")
+    runs = ws.parent / "runs.txt"
+    git_ship.TEST_COMMANDS.write_text(json.dumps({"proj": {"cmd": f"echo x >> '{runs.as_posix()}'; test ! -f bad.py"}}), encoding="utf-8")
+    _set("branch")
+    return runs
+
+
+def _runs(runs: Path) -> int:
+    return len(runs.read_text().splitlines()) if runs.exists() else 0
+
+
+def test_tests_run_once_for_the_same_files(ws: Path, counted: Path) -> None:
+    repo = ws / "proj"
+    (repo / "b.py").write_text("b\n", encoding="utf-8")
+    (repo / "c.py").write_text("c\n", encoding="utf-8")
+    assert "tests passed" in git_ship.ship(repo, ws, ["b.py"], "b")[1]
+    code, msg = git_ship.ship(repo, ws, ["c.py"], "c")  # same files on disk, only more of them committed
+    assert code == 0 and "already passed" in msg and _runs(counted) == 1
+    (repo / "c.py").write_text("c2\n", encoding="utf-8")
+    git_ship.ship(repo, ws, ["c.py"], "c2")
+    assert _runs(counted) == 2
+    (repo / "new.py").write_text("n\n", encoding="utf-8")  # untracked files count too
+    assert git_ship._run_tests(repo) == (True, "tests passed")
+    (repo / "b.py").unlink()
+    assert git_ship._run_tests(repo) == (True, "tests passed") and _runs(counted) == 4
+
+
+def test_a_pass_is_forgotten_after_a_failure_an_hour_or_a_new_command(ws: Path, counted: Path, monkeypatch) -> None:
+    repo = ws / "proj"
+    assert git_ship._run_tests(repo)[0]
+    (repo / "bad.py").write_text("x\n", encoding="utf-8")
+    assert not git_ship._run_tests(repo)[0] and not git_ship._run_tests(repo)[0]
+    (repo / "bad.py").unlink()
+    assert git_ship._run_tests(repo) == (True, "tests passed") and _runs(counted) == 4
+    now = git_ship.time.time()
+    monkeypatch.setattr(git_ship.time, "time", lambda: now + git_ship.PASS_SECONDS + 60)
+    assert git_ship._run_tests(repo) == (True, "tests passed") and _runs(counted) == 5
+    git_ship.TEST_COMMANDS.write_text(json.dumps({"proj": {"cmd": "true"}}), encoding="utf-8")
+    assert git_ship._run_tests(repo) == (True, "tests passed")
+
+
+def test_files_changed_during_the_tests_are_not_remembered(ws: Path) -> None:
+    if not Path(git_ship.GIT_BASH).is_file():
+        pytest.skip("Git Bash not installed")
+    git_ship.TEST_COMMANDS.write_text(json.dumps({"proj": {"cmd": "echo x >> a.txt"}}), encoding="utf-8")
+    assert git_ship._run_tests(ws / "proj") == (True, "tests passed")
+    assert not (ws / "proj" / ".git" / git_ship.PASS_FILE).exists()
+
+
+def test_a_nested_repo_is_never_remembered(ws: Path) -> None:
+    assert git_ship._files_key(ws / "proj")
+    subprocess.run(["git", "init", "-q", str(ws / "proj" / "inner")], check=True)
+    (ws / "proj" / "inner" / "x.py").write_text("x\n", encoding="utf-8")
+    assert git_ship._files_key(ws / "proj") == ""
+
+
+def test_short_command_ships_the_project_of_the_current_folder(ws: Path, monkeypatch, capsys) -> None:
+    _set("branch")
+    sub = ws / "proj" / "sub"
+    sub.mkdir()
+    (sub / "b.py").write_text("b\n", encoding="utf-8")
+    monkeypatch.chdir(sub)
+    assert git_ship.main(["-m", "add b", "-m", "why", "--files", "b.py"]) == 0
+    assert capsys.readouterr().out.startswith("[OK] proj: ")
+    assert _g(ws / "proj", "log", "-1", "--format=%B") == "add b\n\nwhy"
+    assert _g(ws / "proj", "show", "--name-only", "--format=", "HEAD") == "sub/b.py"
+    assert git_ship.main([]) == 0 and "nothing to push" in capsys.readouterr().out
+    assert git_ship.main(["-m", "x", "--files", "../../out.py"]) == 1 and "outside" in capsys.readouterr().out
+    with pytest.raises(SystemExit) as stop:
+        git_ship.main(["-m", "x"])
+    assert stop.value.code == 2
+
+
+def test_short_command_push_and_a_folder_without_its_own_repo(ws: Path, monkeypatch, capsys) -> None:
+    (ws / "proj" / "b.md").write_text("b\n", encoding="utf-8")
+    monkeypatch.chdir(ws / "proj")
+    assert git_ship.main(["-m", "b", "--files", "b.md"]) == 3 and capsys.readouterr().out.startswith("[ASK]")
+    assert git_ship.main(["--push"]) == 0
+    assert _heads(ws)["main"] == _g(ws / "proj", "rev-parse", "HEAD")
+    subprocess.run(["git", "init", "-q", str(ws)], check=True)
+    (ws / "loose").mkdir()
+    capsys.readouterr()
+    assert git_ship.main(["-C", str(ws / "loose")]) == 1 and "of its own" in capsys.readouterr().out
+
+
+def test_tests_are_found_when_the_folder_is_typed_in_another_case(ws: Path, counted: Path) -> None:
+    assert git_ship._run_tests(ws / "PROJ") == (True, "tests passed") and _runs(counted) == 1
+
+
+def test_files_hidden_from_git_are_never_remembered(ws: Path) -> None:
+    for flag in ("--assume-unchanged", "--skip-worktree"):
+        _g(ws / "proj", "update-index", flag, "a.txt")
+        assert git_ship._files_key(ws / "proj") == ""
+        _g(ws / "proj", "update-index", flag.replace("--", "--no-"), "a.txt")
+    assert git_ship._files_key(ws / "proj")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="folder junctions are a Windows thing")
+def test_short_command_refuses_a_link_into_another_project(ws: Path, capsys) -> None:
+    other = ws / "other"
+    (other / "m" / "n").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(other)], check=True)
+    (ws / "proj" / "sub").mkdir()
+    link = ws / "proj" / "sub" / "j"
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(other / "m" / "n")], check=True, capture_output=True)
+    assert git_ship.main(["-C", str(link)]) == 1 and "another project" in capsys.readouterr().out
