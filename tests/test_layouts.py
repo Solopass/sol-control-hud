@@ -9,11 +9,14 @@ from sol_control_hud import layouts as L
 def test_everyday_is_the_dashboard_as_it_was():
     every = L.default_presets()[0]
     assert every["name"] == "Everyday" and every["ticker_slides"] is None and every["auto_when"] is None
-    assert [w["id"] for w in every["widgets"]] == list(L.WIDGETS)                 # today's order
-    assert all(not w["hidden"] for w in every["widgets"])
-    assert {w["id"]: w["size"] for w in every["widgets"]}["c-gpu"] == "L"          # tall, as before
+    assert len(every["widgets"]) == len(L.WIDGETS)
+    shown = [w for w in every["widgets"] if not w["hidden"]]
+    assert shown[0]["id"] == "c-ai-inbox"
+    assert [w["id"] for w in shown[:5]] == ["c-ai-inbox", "c-gpu", "c-vram", "c-ai", "c-system"]
+    assert {w["id"]: w["size"] for w in shown}["c-gpu"] == "M"
+    assert "c-git-history" in {w["id"] for w in shown}
     for w in every["widgets"]:
-        assert w["size"] == L.WIDGETS[w["id"]][2]
+        assert w["size"] in L.WIDGETS[w["id"]][1]
 
 
 def test_every_card_has_its_sizes_and_the_starters_are_valid():

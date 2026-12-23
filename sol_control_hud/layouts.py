@@ -45,7 +45,7 @@ WIDGETS: dict[str, tuple[str, dict[str, list[int]], str]] = {
     "c-awayq": ("Away & queue", {"XS": [1, 1], "M": [1, 1], "L": [2, 1]}, "M"),
     "c-system": ("Memory · Network", {"XS": [1, 1], "S": [1, 1], "M": [1, 1], "L": [2, 1]}, "M"),
     "c-disks": ("Disks", {"XS": [1, 1], "M": [1, 1]}, "M"),
-    "c-ports": ("Localhost", {"XS": [1, 1], "S": [1, 1], "L": [2, 1], "XL": [3, 1]}, "L"),
+    "c-ports": ("Localhost", {"XS": [1, 1], "S": [1, 1], "M": [1, 1], "L": [2, 1], "XL": [3, 1]}, "L"),
     "c-security": ("Cyber Security & Canary", {"XS": [1, 1], "S": [1, 1], "M": [1, 1], "L": [2, 1], "XL": [3, 1]}, "L"),
     "c-stab": ("Stability & backups", {"XS": [1, 1], "M": [1, 1]}, "M"),
     "c-svc": ("Services", {"XS": [1, 1], "M": [1, 1]}, "M"),
@@ -81,7 +81,29 @@ def _preset(name: str, icon: str, cards: list[tuple[str, str]] | None, auto_when
 
 def default_presets() -> list[dict]:
     return [
-        _preset("Everyday", "◧", None),
+        _preset("Everyday", "◧", [
+            ("c-ai-inbox", "L"),
+            ("c-gpu", "M"),
+            ("c-vram", "M"),
+            ("c-ai", "M"),
+            ("c-system", "M"),
+            ("c-projects", "L"),
+            ("c-git-history", "L"),
+            ("c-notes", "L"),
+            ("c-ports", "M"),
+            ("c-procs", "M"),
+            ("c-ai-thinking", "L"),
+            ("c-chains", "L"),
+            ("c-playground", "L"),
+            ("c-media-ctl", "M"),
+            ("c-disks", "M"),
+            ("c-ai-usage", "L"),
+            ("c-work", "M"),
+            ("c-week", "M"),
+            ("c-activity", "L"),
+            ("c-health", "M"),
+            ("c-svc", "M"),
+        ]),
         _preset("Gaming", "🎮", [
             ("c-gpu", "S"),
             ("c-vram", "S"),
@@ -92,27 +114,28 @@ def default_presets() -> list[dict]:
         ], auto_when="game", ticker=["HW", "MEDIA", "SYS"]),
         _preset("AI work", "🧠", [
             ("c-ai-inbox", "L"),
-            ("c-playground", "XL"),
             ("c-ai-thinking", "XL"),
-            ("c-ai", "L"),
-            ("c-vram", "L"),
+            ("c-playground", "XL"),
+            ("c-ai", "M"),
+            ("c-vram", "M"),
             ("c-chains", "XL"),
             ("c-ask", "L"),
             ("c-awayq", "M"),
+            ("c-overnight", "M"),
             ("c-ai-usage", "L"),
             ("c-activity", "L"),
         ], ticker=["HW", "AI", "RUN", "NOTE"]),
         _preset("Dev", "‹/›", [
             ("c-projects", "XL"),
-            ("c-ports", "L"),
-            ("c-procs", "L"),
-            ("c-work", "M"),
             ("c-git-history", "L"),
             ("c-notes", "L"),
-            ("c-media", "L"),
+            ("c-ports", "M"),
+            ("c-procs", "M"),
+            ("c-work", "M"),
             ("c-gpu", "M"),
             ("c-net", "M"),
             ("c-deck", "M"),
+            ("c-media", "L"),
         ], ticker=["HW", "GIT", "APPS", "NOTE", "NET"]),
         _preset("Overnight", "🌙", [
             ("c-ai-inbox", "L"),
@@ -122,9 +145,8 @@ def default_presets() -> list[dict]:
             ("c-stab", "M"),
             ("c-disks", "M"),
             ("c-security", "L"),
-            ("c-deck", "M"),
             ("c-health", "M"),
-            ("c-week", "M"),
+            ("c-svc", "M"),
         ], auto_when="away", ticker=["AI", "RUN", "DISK", "SYS"]),
         _preset("Minimal", "·", [
             ("c-gpu", "XS"),
@@ -207,8 +229,6 @@ def merge(data: dict) -> dict:
                 for w in cp["widgets"]:
                     if w["id"] not in known:
                         w["hidden"] = False              # a brand-new card: show it in the everyday view
-                w_order = {wid: i for i, wid in enumerate(WIDGETS)}
-                cp["widgets"].sort(key=lambda x: w_order.get(x["id"], 999))
             elif cp["name"] == "AI work":
                 _inbox_first(p, cp)
                 known_shown = {w.get("id") for w in p.get("widgets") or [] if isinstance(w, dict) and not w.get("hidden")}

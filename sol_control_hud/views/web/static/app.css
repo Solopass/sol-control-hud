@@ -1461,6 +1461,13 @@ main.grid.masonry > .card { margin-bottom:16px; }
 .pg-input-row textarea { flex:1; background:var(--well); border:1px solid var(--line); border-radius:9px; padding:8px 10px;
   color:var(--text); font-family:inherit; font-size:12.5px; resize:vertical; min-height:56px; }
 .pg-input-row textarea:focus { border-color:var(--cyan); outline:none; }
+/* Zero-loss Card Tab Groups */
+.card-tab-hidden { display:none !important; }
+.card-tabs { display:flex; flex-wrap:wrap; gap:4px; margin:0 0 8px; padding-bottom:6px; border-bottom:1px solid var(--line); }
+.card-tab-btn { background:var(--badge); border:1px solid var(--line); border-radius:7px; padding:2px 9px; font-size:11px; color:var(--dim); cursor:pointer; }
+.card-tab-btn:hover { color:var(--text); border-color:color-mix(in srgb, var(--cyan) 35%, transparent); }
+.card-tab-btn.on { background:color-mix(in srgb, var(--cyan) 18%, var(--card)); border-color:color-mix(in srgb, var(--cyan) 50%, transparent); color:var(--cyan); font-weight:600; }
+
 /* Phase 2: half-screen default layout (Win + Right Arrow) with Full-screen toggle (body.view-wide) */
 #qbWidthBtn[aria-pressed="true"] { color:var(--cyan); border-color:color-mix(in srgb, var(--cyan) 45%, transparent); }
 main.grid { grid-template-columns:repeat(auto-fill, minmax(300px, 1fr)); gap:12px; padding:12px 14px 10px; }

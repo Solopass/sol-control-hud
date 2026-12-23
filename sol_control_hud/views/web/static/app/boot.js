@@ -75,5 +75,87 @@
       applyViewMode(next);
     });
   }
+  // Zero-loss Card Tab Groups: collapse overlapping visible cards into one tabbed slot
+  // without removing any DOM id, loader, preset entry, or feature.
+  const CARD_TAB_GROUPS = [
+    { key: 'ports-procs', items: [['c-ports', 'Localhost'], ['c-procs', 'Processes']] },
+    { key: 'health-suite', items: [['c-health', 'HUD health'], ['c-stab', 'Stability'], ['c-svc', 'Services']] },
+    { key: 'overnight-suite', items: [['c-overnight', 'Overnight'], ['c-ask', 'Ask'], ['c-awayq', 'Queue']] },
+    { key: 'deck-suite', items: [['c-deck', 'Deck'], ['c-pad', 'iPad 2']] },
+  ];
+  const syncCardTabs = () => {
+    for (const g of CARD_TAB_GROUPS) {
+      const members = g.items.map(([id, label]) => ({ id, label, el: $(id) })).filter((m) => m.el);
+      const visible = members.filter((m) => !m.el.hidden);
+      if (visible.length < 2) {
+        for (const m of members) {
+          m.el.classList.remove('card-tab-hidden');
+          const oldBar = m.el.querySelector(':scope > .card-tabs');
+          if (oldBar) oldBar.remove();
+        }
+        continue;
+      }
+      let activeId = visible[0].id;
+      try {
+        const saved = localStorage.getItem(`sch-card-tab-${g.key}`);
+        if (saved && visible.some((m) => m.id === saved)) activeId = saved;
+      } catch (e) { /* storage optional */ }
+      for (const m of members) {
+        const oldBar = m.el.querySelector(':scope > .card-tabs');
+        if (oldBar) oldBar.remove();
+        if (m.el.hidden) {
+          m.el.classList.remove('card-tab-hidden');
+          continue;
+        }
+        const isActive = m.id === activeId;
+        m.el.classList.toggle('card-tab-hidden', !isActive);
+        if (isActive) {
+          const bar = document.createElement('div');
+          bar.className = 'card-tabs';
+          bar.setAttribute('role', 'tablist');
+          for (const t of visible) {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = `card-tab-btn${t.id === activeId ? ' on' : ''}`;
+            b.setAttribute('role', 'tab');
+            b.setAttribute('aria-selected', t.id === activeId ? 'true' : 'false');
+            b.textContent = t.label;
+            b.addEventListener('click', () => {
+              try { localStorage.setItem(`sch-card-tab-${g.key}`, t.id); } catch (e) { /* storage optional */ }
+              syncCardTabs();
+              const fnName = (typeof LOADERS === 'object' && LOADERS) ? LOADERS[t.id] : null;
+              if (fnName && typeof window[fnName] === 'function') window[fnName]();
+              if (typeof packCards === 'function') requestAnimationFrame(packCards);
+            });
+            bar.appendChild(b);
+          }
+          m.el.prepend(bar);
+        }
+      }
+    }
+    if (typeof packCards === 'function') requestAnimationFrame(packCards);
+  };
+  syncCardTabs();
+  window.activateCardTab = (cardId) => {
+    for (const g of CARD_TAB_GROUPS) {
+      if (g.items.some(([id]) => id === cardId)) {
+        try { localStorage.setItem(`sch-card-tab-${g.key}`, cardId); } catch (e) { /* storage optional */ }
+        syncCardTabs();
+        const fnName = (typeof LOADERS === 'object' && LOADERS) ? LOADERS[cardId] : null;
+        if (fnName && typeof window[fnName] === 'function') window[fnName]();
+        break;
+      }
+    }
+  };
+  const tabGrid = document.querySelector('main.grid');
+  if (tabGrid && typeof MutationObserver === 'function') {
+    let tabTimer = null;
+    const obs = new MutationObserver((muts) => {
+      if (!muts.some((m) => m.target.matches?.('article.card'))) return;
+      clearTimeout(tabTimer);
+      tabTimer = setTimeout(syncCardTabs, 60);
+    });
+    obs.observe(tabGrid, { subtree: true, attributes: true, attributeFilter: ['hidden'] });
+  }
   if (!document.hidden) connect();
 })();
