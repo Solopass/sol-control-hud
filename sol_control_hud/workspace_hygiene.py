@@ -404,7 +404,10 @@ def load_allowlist(config_path: Path | None = None) -> dict[str, set[str]]:
     for key in empty:
         vals = raw.get(key)
         if isinstance(vals, list):
-            empty[key] = {str(v).strip().replace("\\", "/") for v in vals if str(v).strip()}
+            if key == "ignore_secrets_sha256":
+                empty[key] = {str(v).strip().lower() for v in vals if str(v).strip()}
+            else:
+                empty[key] = {str(v).strip().replace("\\", "/") for v in vals if str(v).strip()}
     return empty
 
 
@@ -2363,7 +2366,7 @@ def git_commit_selected(
     if cm_res.returncode != 0:
         # Unstage only the paths we just staged so a failed pre-commit hook doesn't pollute the index
         try:
-            _git(repo, "reset", "-q", "--", *clean_paths)
+            _git(repo, "--literal-pathspecs", "reset", "-q", "--", *clean_paths)
         except (subprocess.TimeoutExpired, OSError):
             swallow.note("workspace_hygiene.git_commit_selected")
         raw = "\n".join(part for part in (cm_res.stdout, cm_res.stderr) if part and part.strip())
@@ -2596,13 +2599,16 @@ def _push_mass_delete(repo: Path, remote: str, branch: str, sha: str) -> str:
             if not tip:
                 continue  # nothing there yet
             if _git(repo, "cat-file", "-e", f"{tip}^{{commit}}").returncode != 0:  # newer than the last fetch
-                tip = f"refs/remotes/{remote}/{ref.removeprefix('refs/heads/')}"
+                name = ref.removeprefix("refs/heads/")
+                if not name:
+                    return f"Push blocked: {remote}'s default branch has commits this PC doesn't know. Run `git fetch {remote}` first."
+                tip = f"refs/remotes/{remote}/{name}"
             # From where the work started: files added on the remote since then are not deletions.
             base = _git(repo, "merge-base", tip, sha)
             if base.returncode == 1:
                 continue  # unrelated history: as a new branch it deletes nothing, on an existing one git refuses it
             if base.returncode != 0:
-                name = ref.removeprefix("refs/heads/")
+                name = ref.removeprefix("refs/heads/") or "HEAD"
                 return f"Push blocked: {remote}/{name} has commits this PC doesn't know. Run `git fetch {remote} {name}` first."
             refused = _mass_delete(repo, base.stdout.strip(), base.stdout.strip(), sha)
             if refused:
@@ -3831,7 +3837,9 @@ def _prefer_git_for_windows() -> None:
     """Put Git for Windows first on this run's PATH, hooks included. devkitPro's own git comes first on this PC and
     answers with paths like /d/Workspace/x, which Windows programs can't use."""
     path = os.environ.get("PATH", "")
-    if (GIT_FOR_WINDOWS / "git.exe").is_file() and path.split(os.pathsep)[0] != str(GIT_FOR_WINDOWS):
+    first = os.path.normcase(os.path.normpath(path.split(os.pathsep)[0])) if path else ""
+    want = os.path.normcase(os.path.normpath(str(GIT_FOR_WINDOWS)))
+    if (GIT_FOR_WINDOWS / "git.exe").is_file() and first != want:
         os.environ["PATH"] = f"{GIT_FOR_WINDOWS}{os.pathsep}{path}"
 
 

@@ -151,6 +151,9 @@ def read(limit: int = 300, repo: str = "", problems: bool = False) -> dict:
         lines = log_path().read_text(encoding="utf-8", errors="replace").splitlines()[-KEEP:]
     except FileNotFoundError:
         lines = []
+    except OSError:
+        swallow.note("git_history.read")
+        lines = []
     entries = []
     for ln in reversed(lines):
         try:
