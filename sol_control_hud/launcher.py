@@ -82,7 +82,8 @@ def spawn(cmd: list[str], cwd: Path | str | None, log_name: str, popen=subproces
             pids_dir.mkdir(parents=True, exist_ok=True)
             (pids_dir / f"{log_name}.pid").write_text(str(p.pid), encoding="utf-8")
         except OSError:
-            pass
+            from . import swallow
+            swallow.note("launcher.spawn_detached.pid")
         return p.pid
     finally:
         log.close()

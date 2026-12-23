@@ -300,7 +300,8 @@ def load(path: Path | None = None) -> dict:
         try:                                             # never lose it silently: keep the bad file beside it
             path.replace(path.with_suffix(".json.bad"))
         except OSError:
-            pass
+            from . import swallow
+            swallow.note("layouts.load.quarantine")
         from .hub import log
         log(f"layouts.json unreadable ({type(e).__name__}: {e}): kept as layouts.json.bad, using the defaults")
         return default_data()

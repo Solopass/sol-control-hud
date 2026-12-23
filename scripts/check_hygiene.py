@@ -51,7 +51,7 @@ def _is_bare_oserror_pass(node: ast.ExceptHandler) -> bool:
 
 def scan_file(path: Path) -> list[tuple[int, str]]:
     try:
-        src = path.read_text(encoding="utf-8", errors="replace")
+        src = path.read_text(encoding="utf-8-sig", errors="replace")
         tree = ast.parse(src, filename=str(path))
     except (OSError, SyntaxError) as exc:
         return [(0, f"unreadable/syntax error: {exc}")]

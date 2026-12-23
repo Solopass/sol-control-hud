@@ -6,6 +6,7 @@ Starter set: Handy, Steam, Grok Bot. Tracks closed apps and an optional
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -16,12 +17,13 @@ from .paths import DATA_DIR, atomic_write_json
 from . import swallow
 
 STATE_FILE = DATA_DIR / "vram-closed-apps.json"
+_LOCAL_APPDATA = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
 
 APPS: dict[str, dict] = {
     "handy": {
         "label": "Handy",
         "names": ("handy.exe",),
-        "default_path": r"C:\Users\cohen\AppData\Local\Handy\handy.exe",
+        "default_path": str(_LOCAL_APPDATA / "Handy" / "handy.exe"),
         "relaunch_args": [],
         "shutdown": "terminate",
     },
@@ -35,7 +37,7 @@ APPS: dict[str, dict] = {
     "grok-bot": {
         "label": "Grok Bot",
         "names": ("grok bot.exe",),
-        "default_path": r"C:\Users\cohen\AppData\Local\Programs\Grok Bot\Grok Bot.exe",
+        "default_path": str(_LOCAL_APPDATA / "Programs" / "Grok Bot" / "Grok Bot.exe"),
         "relaunch_args": [],
         "shutdown": "terminate",
     },

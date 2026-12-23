@@ -326,7 +326,8 @@ class Daemon:
             try:
                 cn.set_chain_status(path, "queued")
             except OSError:
-                pass
+                from .. import swallow
+                swallow.note("chain_daemon.enqueue")
         self._log(f"queued {path.name}: {reason}")
 
     def scan(self) -> None:
@@ -633,7 +634,8 @@ class Daemon:
             from ..paths import atomic_write_json
             atomic_write_json(self.status_file, status, indent=1)
         except OSError:
-            pass
+            from .. import swallow
+            swallow.note("chain_daemon._write_status")
 
     def run_forever(self) -> None:
         self._log(f"chain runner started (pid {os.getpid()})")

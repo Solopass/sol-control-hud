@@ -360,7 +360,8 @@ class AwayScreen:
         try:
             STOP_FLAG.write_text(datetime.now().isoformat(timespec="seconds"), encoding="utf-8")
         except OSError:
-            pass
+            from .. import swallow
+            swallow.note("away.screen.stop_ai")
         self.p_stop.configure(text="Stopping…", state="disabled")
 
     def back_to_full(self) -> None:
@@ -376,7 +377,8 @@ class AwayScreen:
             try:
                 BACK_FLAG.write_text(datetime.now().isoformat(timespec="seconds"), encoding="utf-8")
             except OSError:
-                pass
+                from .. import swallow
+                swallow.note("away.screen.on_key")
             if view.phase == "working":        # you're here; the AI keeps going (Stop is a button on the panel)
                 self.show_panel()
                 self.render()
@@ -439,7 +441,8 @@ class AwayScreen:
             from ..paths import atomic_write_json
             atomic_write_json(HEARTBEAT_F, data)
         except OSError:
-            pass
+            from .. import swallow
+            swallow.note("away.screen.heartbeat")
 
     def render(self) -> None:
         if self.panel:

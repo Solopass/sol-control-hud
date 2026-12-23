@@ -45,7 +45,8 @@ def save_state(state: dict, path: Path | None = None) -> None:
     try:
         atomic_write_json(path or STATE_FILE, state)
     except OSError:
-        pass
+        from . import swallow
+        swallow.note("digest.save_state")
 
 
 def due(now: datetime, state: dict) -> datetime | None:

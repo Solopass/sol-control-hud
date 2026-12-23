@@ -705,7 +705,7 @@ class TickerApp(TickerLayoutMixin, TickerRenderMixin):
         try:
             (LLM_DIR / "away-stop.flag").write_text(time.strftime("%Y-%m-%dT%H:%M:%S"), encoding="utf-8")
         except OSError:
-            pass
+            _swallowed("ticker.TickerApp.stop_ai_work")
         self.trigger_alert(self.get_theme()["accent_amber"], "ai_mode")
 
     def toggle_ai_mode(self) -> None:
@@ -768,7 +768,7 @@ class TickerApp(TickerLayoutMixin, TickerRenderMixin):
         try:
             os.startfile(str(target))
         except OSError:
-            pass
+            _swallowed("ticker.TickerApp.open_night_summary")
         self._on_data_tick()
 
     def _on_row_click(self, row_idx: int) -> None:
