@@ -1,6 +1,7 @@
 """Tests for Workspace Backup & Git Hygiene CLI/GUI runner (never touches live D:\\Workspace)."""
 from __future__ import annotations
 
+import os
 import subprocess
 import threading
 from pathlib import Path
@@ -812,3 +813,18 @@ def test_commit_staged_delete_and_rename_by_path(tmp_path: Path) -> None:
     assert ok, out
     assert _run_git(repo, "ls-files").split() == ["new.txt"]
     assert _run_git(repo, "status", "--short") == ""
+
+
+def test_git_for_windows_goes_before_another_git_on_path(tmp_path: Path, monkeypatch) -> None:
+    other, right = tmp_path / "msys", tmp_path / "Git" / "cmd"
+    for folder in (other, right):
+        folder.mkdir(parents=True)
+        (folder / "git.exe").write_bytes(b"")
+    monkeypatch.setenv("PATH", str(other))
+    monkeypatch.setattr(wh, "GIT_FOR_WINDOWS", tmp_path / "absent")
+    wh._prefer_git_for_windows()
+    assert os.environ["PATH"] == str(other)                          # not installed there: leave PATH alone
+    monkeypatch.setattr(wh, "GIT_FOR_WINDOWS", right)
+    for _ in range(2):
+        assert wh.main(["--list"]) == 0
+    assert os.environ["PATH"] == os.pathsep.join([str(right), str(other)])

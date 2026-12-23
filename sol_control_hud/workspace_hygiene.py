@@ -128,6 +128,7 @@ RunFn = Callable[[Path, EmitFn, threading.Event, bool], int]
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
+GIT_FOR_WINDOWS = Path(os.environ.get("ProgramFiles") or r"C:\Program Files") / "Git" / "cmd"
 COMMIT_TIMEOUT_S = 900.0  # pre-commit hooks may run a whole test suite (this repo's takes about 2.5 min)
 FETCH_TIMEOUT_S = 45.0
 HISTORY_SCAN_TIMEOUT_S = 180.0
@@ -3826,7 +3827,16 @@ def launch_gui(workspace: Path) -> int:
     return 0
 
 
+def _prefer_git_for_windows() -> None:
+    """Put Git for Windows first on this run's PATH, hooks included. devkitPro's own git comes first on this PC and
+    answers with paths like /d/Workspace/x, which Windows programs can't use."""
+    path = os.environ.get("PATH", "")
+    if (GIT_FOR_WINDOWS / "git.exe").is_file() and path.split(os.pathsep)[0] != str(GIT_FOR_WINDOWS):
+        os.environ["PATH"] = f"{GIT_FOR_WINDOWS}{os.pathsep}{path}"
+
+
 def main(argv: list[str] | None = None) -> int:
+    _prefer_git_for_windows()
     parser = argparse.ArgumentParser(description="SOL Workspace Backup & Git Hygiene runner (CLI + GUI)")
     parser.add_argument("--workspace", default=str(DEFAULT_WORKSPACE), help="Workspace root folder (default: D:\\Workspace or SOL_WORKSPACE_DIR)")
     parser.add_argument("--cli", action="store_true", help="Open interactive terminal menu instead of GUI")
