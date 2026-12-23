@@ -1,45 +1,281 @@
 // Git history card: what the Git tool did, newest first (git_history.py, GET /api/git-history). View only.
 'use strict';
 const GH_PAGE = 300;
-let ghLimit = GH_PAGE, ghProblems = false, ghSeq = 0;
-const GH_RESULT = { ok: ['done', 'var(--green)'], blocked: ['blocked', 'var(--amber)'], failed: ['failed', 'var(--red)'], waiting: ['needs your OK', 'var(--cyan)'] };
+const GH_STORE = 'sol.gitHistoryFilters';
+const GH_RANGES = ['today', 'week', 'month', 'all'];
+const GH_RESULT = {
+  ok: ['done', 'var(--green)'],
+  blocked: ['blocked', 'var(--amber)'],
+  failed: ['failed', 'var(--red)'],
+  waiting: ['needs your OK', 'var(--cyan)'],
+};
 
-function ghRow(e) {
+let ghLimit = GH_PAGE;
+let ghProblems = false;
+let ghRange = 'all';
+let ghAction = '';
+let ghWho = '';
+let ghQuery = '';
+let ghSeq = 0;
+let ghLastEntries = [];
+let ghSearchTimer = null;
+
+function _ghLoadPrefs() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(GH_STORE) || '{}');
+    if (saved && typeof saved === 'object') {
+      if (GH_RANGES.includes(saved.range)) ghRange = saved.range;
+      ghProblems = !!saved.problems;
+      if (typeof saved.action === 'string') ghAction = saved.action;
+      if (typeof saved.who === 'string') ghWho = saved.who;
+      if (typeof saved.repo === 'string' && $('ghRepo')) $('ghRepo').dataset.pending = saved.repo;
+    }
+  } catch { /* ignore storage errors */ }
+}
+
+function _ghSavePrefs() {
+  try {
+    const pick = $('ghRepo');
+    localStorage.setItem(GH_STORE, JSON.stringify({
+      range: ghRange,
+      repo: pick ? pick.value : '',
+      action: ghAction,
+      who: ghWho,
+      problems: ghProblems,
+    }));
+  } catch { /* ignore storage errors */ }
+}
+
+function _ghSyncButtons() {
+  document.querySelectorAll('[data-gh-range]').forEach((b) => {
+    const on = b.dataset.ghRange === ghRange;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-pressed', String(on));
+  });
+  const prob = $('ghProblems');
+  if (prob) {
+    prob.setAttribute('aria-pressed', String(ghProblems));
+    prob.classList.toggle('on', ghProblems);
+  }
+}
+
+function _ghDayLabel(d) {
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const that = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  const diffDays = Math.round((today - that) / 86400000);
+  if (diffDays === 0) return 'Today';
+  if (diffDays === 1) return 'Yesterday';
+  return d.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
+}
+
+function _ghDayKey(e) {
+  const at = new Date(e.at);
+  if (isNaN(at)) return 'unknown';
+  return `${at.getFullYear()}-${String(at.getMonth() + 1).padStart(2, '0')}-${String(at.getDate()).padStart(2, '0')}`;
+}
+
+function ghRow(e, policyMap) {
   const [word, color] = GH_RESULT[e.result] || [e.result || '?', 'var(--dim)'];
   const at = new Date(e.at), known = !isNaN(at);
-  const tip = [known ? at.toLocaleString() : '', e.branch && `branch ${e.branch}`, e.commit && `commit ${e.commit}`].filter(Boolean).join(' · ');
-  return `<div class="ghrow" title="${esc(tip)}"><span class="meta">${known ? portWhen(at / 1000) : ''}</span>`
-    + `<b>${esc(e.repo || 'all projects')}</b><span class="ghact">${esc(e.action)} <span style="color:${color}">${esc(word)}</span></span>`
+  const repoName = e.repo || '';
+  const pol = repoName && policyMap ? (policyMap[repoName] || '') : '';
+  const polHtml = pol ? ` <span class="gh-pol" title="Push policy: ${esc(pol)}">${esc(pol)}</span>` : '';
+  const tip = [
+    known ? at.toLocaleString() : '',
+    e.branch && `branch ${e.branch}`,
+    e.commit && `commit ${e.commit} (click to copy)`,
+    pol && `policy ${pol}`,
+  ].filter(Boolean).join(' · ');
+  const copyCls = e.commit ? ' copyable' : '';
+  const copyAttr = e.commit ? ` data-gh-copy="${esc(e.commit)}"` : '';
+  return `<div class="ghrow${copyCls}"${copyAttr} title="${esc(tip)}"><span class="meta">${known ? portWhen(at / 1000) : ''}</span>`
+    + `<b>${esc(repoName || 'all projects')}${polHtml}</b><span class="ghact">${esc(e.action)} <span style="color:${color}">${esc(word)}</span></span>`
     + `<span class="ghtext">${esc(e.text)}${e.who ? ` <span class="dim">· ${esc(e.who)}</span>` : ''}</span></div>`;
 }
+
+function _ghRenderSummary(summary) {
+  const el = $('ghSummary');
+  if (!el) return;
+  if (!summary) { el.hidden = true; return; }
+  const parts = [];
+  if (summary.commits) parts.push(`<span><b>${summary.commits}</b> commit${summary.commits === 1 ? '' : 's'}</span>`);
+  if (summary.pushes) parts.push(`<span><b>${summary.pushes}</b> push${summary.pushes === 1 ? '' : 'es'}</span>`);
+  if (summary.blocked) parts.push(`<button class="gh-pill warn" data-gh-jump-prob="1" title="Show problems only"><b>${summary.blocked}</b> blocked</button>`);
+  if (summary.failed) parts.push(`<button class="gh-pill fail" data-gh-jump-prob="1" title="Show problems only"><b>${summary.failed}</b> failed</button>`);
+  if (summary.waiting) parts.push(`<button class="gh-pill wait" data-gh-jump-prob="1" title="Show problems only"><b>${summary.waiting}</b> needs OK</button>`);
+  if (!parts.length) { el.hidden = true; return; }
+  el.hidden = false;
+  setHTML(el, parts.join(''));
+  el.querySelectorAll('[data-gh-jump-prob]').forEach((btn) => {
+    btn.onclick = () => {
+      ghProblems = true;
+      ghLimit = GH_PAGE;
+      _ghSyncButtons();
+      _ghSavePrefs();
+      $('ghList').scrollTop = 0;
+      loadGitHistory();
+    };
+  });
+}
+
+function _ghSyncSelect(sel, defaultLabel, items, wanted) {
+  if (!sel || document.activeElement === sel) return;
+  const opts = [`<option value="">${esc(defaultLabel)}</option>`, ...items.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`)].join('');
+  setHTML(sel, opts);
+  sel.value = wanted && items.includes(wanted) ? wanted : '';
+}
+
+function _ghExportCsv() {
+  if (!ghLastEntries.length) {
+    if (typeof toast === 'function') toast('Nothing to export');
+    return;
+  }
+  const cols = ['at', 'repo', 'action', 'result', 'branch', 'commit', 'who', 'text'];
+  const escCsv = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const lines = [cols.join(','), ...ghLastEntries.map((e) => cols.map((c) => escCsv(e[c])).join(','))];
+  const blob = new Blob([lines.join('\n') + '\n'], { type: 'text/csv;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `git-history-${ghRange}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 async function loadGitHistory() {
   if (typeof cardShown === 'function' && !cardShown('c-git-history')) return;   // hidden in this layout: not polled (layouts.js)
-  const seq = ++ghSeq, pick = $('ghRepo'), repo = pick.value;
+  const seq = ++ghSeq;
+  const pick = $('ghRepo');
+  const repo = pick.dataset.pending !== undefined ? pick.dataset.pending : pick.value;
+  const params = new URLSearchParams({
+    limit: String(ghLimit),
+    problems: ghProblems ? '1' : '0',
+    range: ghRange,
+    repo,
+    action: ghAction,
+    who: ghWho,
+    q: ghQuery,
+  });
   let d;
   try {
-    const r = await fetch(`/api/git-history?limit=${ghLimit}&problems=${ghProblems ? 1 : 0}&repo=${encodeURIComponent(repo)}`, { cache: 'no-store' });
+    const r = await fetch(`/api/git-history?${params.toString()}`, { cache: 'no-store' });
     if (!r.ok) throw new Error(r.status);
     d = await r.json();
-  } catch (e) {
-    if (seq === ghSeq) $('ghCount').textContent = 'could not read the log';
+  } catch {
+    if (seq === ghSeq) {
+      $('ghCount').textContent = 'could not read the log';
+      if ($('ghStale')) $('ghStale').hidden = false;
+    }
     return;
   }
   if (seq !== ghSeq) return;                                                    // a newer request is on its way
-  const opts = ['<option value="">All projects</option>', ...d.repos.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`)].join('');
-  if (document.activeElement !== pick) { setHTML(pick, opts); pick.value = repo; }
+  if ($('ghStale')) $('ghStale').hidden = true;
+  delete pick.dataset.pending;
+  _ghSyncSelect(pick, 'All projects', d.repos || [], repo);
+  _ghSyncSelect($('ghAction'), 'All actions', d.actions || [], ghAction);
+  _ghSyncSelect($('ghWho'), 'All sources', d.sources || [], ghWho);
+  let droppedStale = false;
+  if (repo && document.activeElement !== pick && !(d.repos || []).includes(repo)) {
+    pick.value = '';
+    droppedStale = true;
+  }
+  if (ghAction && document.activeElement !== $('ghAction') && !(d.actions || []).includes(ghAction)) {
+    ghAction = '';
+    droppedStale = true;
+  }
+  if (ghWho && document.activeElement !== $('ghWho') && !(d.sources || []).includes(ghWho)) {
+    ghWho = '';
+    droppedStale = true;
+  }
+  if (droppedStale) {
+    _ghSavePrefs();
+    return loadGitHistory();
+  }
+  ghLastEntries = d.entries || [];
   $('ghCount').textContent = `${d.total} ${ghProblems ? 'problem' : 'action'}${d.total === 1 ? '' : 's'}`;
-  setHTML($('ghList'), d.entries.length ? d.entries.map(ghRow).join('')
-    : `<div class="empty">${repo || ghProblems ? 'nothing matches this filter' : 'nothing yet: the next commit, push or pull shows up here'}</div>`);
-  $('ghMore').hidden = d.entries.length >= d.total;
+  _ghRenderSummary(d.summary);
+  if (!ghLastEntries.length) {
+    const filtered = !!(pick.value || ghProblems || ghAction || ghWho || ghQuery || ghRange !== 'all');
+    setHTML($('ghList'), `<div class="empty">${filtered ? 'nothing matches this filter' : 'nothing yet: the next commit, push or pull shows up here'}</div>`);
+  } else {
+    let lastDay = '';
+    const html = [];
+    for (const e of ghLastEntries) {
+      const dk = _ghDayKey(e);
+      if (dk !== lastDay) {
+        lastDay = dk;
+        const at = new Date(e.at);
+        const label = isNaN(at) ? 'Earlier' : _ghDayLabel(at);
+        html.push(`<div class="gh-day">${esc(label)}</div>`);
+      }
+      html.push(ghRow(e, d.policy || {}));
+    }
+    setHTML($('ghList'), html.join(''));
+    $('ghList').querySelectorAll('[data-gh-copy]').forEach((row) => {
+      row.onclick = async () => {
+        const sha = row.dataset.ghCopy;
+        if (!sha) return;
+        try {
+          await navigator.clipboard.writeText(sha);
+          if (typeof toast === 'function') toast(`Copied commit ${sha}`);
+        } catch { /* ignore clipboard errors */ }
+      };
+    });
+  }
+  $('ghMore').hidden = ghLastEntries.length >= d.total;
 }
-$('ghRepo').onchange = () => { ghLimit = GH_PAGE; $('ghList').scrollTop = 0; $('ghRepo').blur(); loadGitHistory(); };
+
+_ghLoadPrefs();
+_ghSyncButtons();
+
+document.querySelectorAll('[data-gh-range]').forEach((b) => {
+  b.onclick = () => {
+    const next = b.dataset.ghRange;
+    if (!GH_RANGES.includes(next)) return;
+    ghRange = next;
+    ghLimit = GH_PAGE;
+    _ghSyncButtons();
+    _ghSavePrefs();
+    $('ghList').scrollTop = 0;
+    loadGitHistory();
+  };
+});
+$('ghRepo').onchange = () => { ghLimit = GH_PAGE; $('ghList').scrollTop = 0; $('ghRepo').blur(); _ghSavePrefs(); loadGitHistory(); };
+if ($('ghAction')) $('ghAction').onchange = () => { ghAction = $('ghAction').value; ghLimit = GH_PAGE; $('ghList').scrollTop = 0; $('ghAction').blur(); _ghSavePrefs(); loadGitHistory(); };
+if ($('ghWho')) $('ghWho').onchange = () => { ghWho = $('ghWho').value; ghLimit = GH_PAGE; $('ghList').scrollTop = 0; $('ghWho').blur(); _ghSavePrefs(); loadGitHistory(); };
+if ($('ghQuery')) {
+  $('ghQuery').oninput = () => {
+    clearTimeout(ghSearchTimer);
+    ghSearchTimer = setTimeout(() => {
+      ghQuery = $('ghQuery').value.trim();
+      ghLimit = GH_PAGE;
+      $('ghList').scrollTop = 0;
+      loadGitHistory();
+    }, 180);
+  };
+  $('ghQuery').onkeydown = (ev) => {
+    if (ev.key === 'Escape' && $('ghQuery').value) {
+      ev.stopPropagation();
+      clearTimeout(ghSearchTimer);
+      $('ghQuery').value = '';
+      ghQuery = '';
+      ghLimit = GH_PAGE;
+      loadGitHistory();
+    }
+  };
+}
 $('ghProblems').onclick = () => {
-  ghProblems = !ghProblems; ghLimit = GH_PAGE;
-  $('ghProblems').setAttribute('aria-pressed', String(ghProblems));
-  $('ghProblems').classList.toggle('on', ghProblems);
+  ghProblems = !ghProblems;
+  ghLimit = GH_PAGE;
+  _ghSyncButtons();
+  _ghSavePrefs();
   $('ghList').scrollTop = 0;
   loadGitHistory();
 };
+if ($('ghExport')) $('ghExport').onclick = _ghExportCsv;
 $('ghMore').onclick = () => { ghLimit += GH_PAGE; loadGitHistory(); };
 setInterval(() => { if (!document.hidden) loadGitHistory(); }, 15000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) loadGitHistory(); });

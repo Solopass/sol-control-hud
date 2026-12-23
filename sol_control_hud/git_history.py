@@ -145,8 +145,45 @@ def logged(action: str) -> Callable:
     return wrap
 
 
-def read(limit: int = 300, repo: str = "", problems: bool = False) -> dict:
-    """Newest first. `repos` lists every project in the log, for the filter."""
+def _range_cutoff(range_key: str, now: datetime | None = None) -> datetime | None:
+    """Return local-timezone cutoff datetime for today/week/month, or None for all."""
+    key = (range_key or "all").strip().lower()
+    if key == "all":
+        return None
+    ref = (now or datetime.now()).astimezone()
+    if key == "today":
+        return ref.replace(hour=0, minute=0, second=0, microsecond=0)
+    from datetime import timedelta
+    if key == "week":
+        return ref - timedelta(days=7)
+    if key == "month":
+        return ref - timedelta(days=30)
+    return None
+
+
+def _parse_at(raw: object) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(raw))
+        return dt if dt.tzinfo is not None else dt.astimezone()
+    except ValueError:
+        return None
+
+
+def read(
+    limit: int = 300,
+    repo: str = "",
+    problems: bool = False,
+    *,
+    range_key: str = "all",
+    action: str = "",
+    who: str = "",
+    q: str = "",
+    now: datetime | None = None,
+) -> dict:
+    """Newest first. Returns existing keys (`entries`, `total`, `repos`) plus `actions`, `sources`, `summary`, `policy`."""
+    from . import git_policy
     try:
         lines = log_path().read_text(encoding="utf-8", errors="replace").splitlines()[-KEEP:]
     except FileNotFoundError:
@@ -163,5 +200,46 @@ def read(limit: int = 300, repo: str = "", problems: bool = False) -> dict:
         if isinstance(e, dict):
             entries.append(e)
     repos = sorted({str(e.get("repo") or "") for e in entries} - {""}, key=str.lower)
-    hits = [e for e in entries if (not repo or e.get("repo") == repo) and (not problems or e.get("result") != OK)]
-    return {"entries": hits[:max(1, min(limit, KEEP))], "total": len(hits), "repos": repos}
+    actions = sorted({str(e.get("action") or "") for e in entries} - {""}, key=str.lower)
+    sources = sorted({str(e.get("who") or "manual") for e in entries}, key=str.lower)
+    cutoff = _range_cutoff(range_key, now=now)
+    act_want = action.strip().lower()
+    who_want = who.strip().lower()
+    q_want = q.strip().lower()
+    hits = []
+    for e in entries:
+        if repo and e.get("repo") != repo:
+            continue
+        if problems and e.get("result") == OK:
+            continue
+        if act_want and str(e.get("action") or "").lower() != act_want:
+            continue
+        if who_want and str(e.get("who") or "manual").lower() != who_want:
+            continue
+        if cutoff is not None:
+            dt = _parse_at(e.get("at"))
+            if dt is None or dt < cutoff:
+                continue
+        if q_want:
+            hay = " ".join(str(e.get(k) or "") for k in ("text", "repo", "branch", "commit", "action", "who")).lower()
+            if q_want not in hay:
+                continue
+        hits.append(e)
+    summary = {
+        "commits": sum(1 for e in hits if e.get("action") == "commit" and e.get("result") == OK),
+        "pushes": sum(1 for e in hits if e.get("action") == "push" and e.get("result") == OK),
+        "blocked": sum(1 for e in hits if e.get("result") == BLOCKED),
+        "failed": sum(1 for e in hits if e.get("result") == FAILED),
+        "waiting": sum(1 for e in hits if e.get("result") == WAITING),
+    }
+    raw_policy = git_policy.load().get("repos", {})
+    policy = {r: raw_policy.get(r.lower(), "ask") for r in repos}
+    return {
+        "entries": hits[:max(1, min(limit, KEEP))],
+        "total": len(hits),
+        "repos": repos,
+        "actions": actions,
+        "sources": sources,
+        "summary": summary,
+        "policy": policy,
+    }

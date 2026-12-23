@@ -795,12 +795,23 @@
 
   <article class="card wide" id="c-git-history">
     <h2>
-      <span>Git history <span class="dim" id="ghCount"></span></span>
+      <span>Git history <span class="dim" id="ghCount"></span><span class="gh-stale" id="ghStale" title="Log refresh failed; showing last loaded entries" hidden></span></span>
       <div class="notes-controls">
+        <div class="gh-ranges" role="group" aria-label="Time range">
+          <button class="mini ghost" data-gh-range="today">Today</button>
+          <button class="mini ghost" data-gh-range="week">7d</button>
+          <button class="mini ghost" data-gh-range="month">30d</button>
+          <button class="mini ghost on" data-gh-range="all">All</button>
+        </div>
         <select id="ghRepo" title="Show one project"><option value="">All projects</option></select>
+        <select id="ghAction" title="Filter by action"><option value="">All actions</option></select>
+        <select id="ghWho" title="Filter by source"><option value="">All sources</option></select>
+        <input type="search" id="ghQuery" placeholder="Filter…" class="mini-search gh-search" title="Search message, repo, branch, or commit SHA (Esc clears)">
         <button class="mini ghost" id="ghProblems" aria-pressed="false" title="Only what was blocked, failed or needs your OK">problems only</button>
+        <button class="mini ghost" id="ghExport" title="Download currently filtered rows as CSV">CSV</button>
       </div>
     </h2>
+    <div class="gh-summary" id="ghSummary" hidden></div>
     <div class="ghlist" id="ghList" tabindex="0"><div class="empty">loading…</div></div>
     <button class="mini ghost" id="ghMore" hidden>show older</button>
   </article>

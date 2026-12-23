@@ -205,3 +205,31 @@ def test_a_saved_dev_layout_gets_the_card(repo: Path) -> None:
         p["widgets"] = [w for w in p["widgets"] if w["id"] != "c-git-history"]
     shown = {p["name"]: [w["id"] for w in p["widgets"] if not w["hidden"]] for p in layouts.merge(data)["presets"]}
     assert "c-git-history" in shown["Dev"] and "c-git-history" in shown["Everyday"] and "c-git-history" not in shown["Gaming"]
+
+
+def test_read_filters_by_range_action_who_query_and_summarizes(repo: Path) -> None:
+    import json
+    from datetime import datetime, timedelta
+    now = datetime.now().astimezone().replace(hour=15, minute=0, second=0, microsecond=0)
+    rows = [
+        {"at": now.isoformat(timespec="seconds"), "repo": "alpha", "action": "commit", "result": "ok", "text": "fix bug", "branch": "main", "commit": "abc1234", "who": "Claude"},
+        {"at": (now - timedelta(days=3)).isoformat(timespec="seconds"), "repo": "alpha", "action": "push", "result": "ok", "text": "pushed 1", "branch": "main", "commit": "def5678", "who": "Gemini"},
+        {"at": (now - timedelta(days=12)).isoformat(timespec="seconds"), "repo": "beta", "action": "push", "result": "blocked", "text": "secret found", "branch": "main", "commit": "999aaaa", "who": ""},
+        {"at": (now - timedelta(days=45)).isoformat(timespec="seconds"), "repo": "beta", "action": "pull", "result": "failed", "text": "conflict", "branch": "main", "commit": "", "who": "window"},
+    ]
+    p = git_history.log_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    assert git_history.read(range_key="today", now=now)["total"] == 1
+    assert git_history.read(range_key="week", now=now)["total"] == 2
+    assert git_history.read(range_key="month", now=now)["total"] == 3
+    full = git_history.read(range_key="all", now=now)
+    assert full["total"] == 4
+    assert full["summary"] == {"commits": 1, "pushes": 1, "blocked": 1, "failed": 1, "waiting": 0}
+    assert full["actions"] == ["commit", "pull", "push"]
+    assert full["sources"] == ["Claude", "Gemini", "manual", "window"]
+
+    assert git_history.read(action="push", now=now)["total"] == 2
+    assert git_history.read(who="manual", now=now)["entries"][0]["repo"] == "beta"
+    assert git_history.read(q="def5678", now=now)["entries"][0]["who"] == "Gemini"

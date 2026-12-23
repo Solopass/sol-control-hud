@@ -131,9 +131,17 @@ def build_app(self):
         return week(_hub.DATA_DIR / "metrics.sqlite")
 
     @app.get("/api/git-history")
-    def git_history_read(limit: int = 300, repo: str = "", problems: int = 0) -> dict:
+    def git_history_read(
+        limit: int = 300,
+        repo: str = "",
+        problems: int = 0,
+        range: str = "all",   # noqa: A002 - query parameter name
+        action: str = "",
+        who: str = "",
+        q: str = "",
+    ) -> dict:
         from . import git_history
-        return git_history.read(limit, repo, bool(problems))
+        return git_history.read(limit, repo, bool(problems), range_key=range, action=action, who=who, q=q)
 
     @app.get("/api/meta")
     def meta() -> dict:
