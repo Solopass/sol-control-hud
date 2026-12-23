@@ -4,7 +4,7 @@
   try {
     const meta = await (await fetch('/api/meta', { cache: 'no-store' })).json();
     themes = meta.themes || {};
-    $('theme').innerHTML = Object.entries(themes).map(([k, t]) => `<option value="${k}">${esc(t.name)}</option>`).join('');
+    $('theme').innerHTML = Object.entries(themes).map(([k, t]) => `<option value="${esc(k)}">${esc(t.name)}</option>`).join('');
     applyTheme(meta.theme);
     renderThemeMenu();
     const btn = $('themeMenuBtn'), pop = $('themePop');

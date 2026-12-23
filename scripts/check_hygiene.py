@@ -84,12 +84,23 @@ def scan_file(path: Path) -> list[tuple[int, str]]:
     except (OSError, SyntaxError) as exc:
         return [(0, f"unreadable/syntax error: {exc}")]
 
+    ignored_handlers: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Try) and len(node.body) == 1 and _is_unlink_call(node.body[0]):
+            for handler in node.handlers:
+                if _is_bare_oserror_pass(handler):
+                    ignored_handlers.add(id(handler))
+
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and _is_direct_json_write(node):
             hits.append((node.lineno, "direct write_text(json.dumps(...)) — prefer paths.atomic_write_json/text"))
         elif isinstance(node, ast.Call) and _is_fixed_tmp_path(node):
             hits.append((node.lineno, "fixed .tmp filename — use PID+thread suffix or paths.atomic_write_text"))
-        elif isinstance(node, ast.ExceptHandler) and _is_bare_oserror_pass(node):
+        elif (
+            isinstance(node, ast.ExceptHandler)
+            and id(node) not in ignored_handlers
+            and _is_bare_oserror_pass(node)
+        ):
             hits.append((node.lineno, "bare except OSError: pass — consider swallow.note(...) if not harmless cleanup"))
         elif isinstance(node, ast.Try):
             for stmt in node.finalbody:

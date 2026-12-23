@@ -605,7 +605,11 @@ if (dropzone && fileInput) {
         content: text
       });
       toast(r.why || 'File loaded into Takeout queue');
-      if (dropPrompt) dropPrompt.innerHTML = `✅ <b>${file.name}</b> loaded! Ready to ingest.`;
+      if (dropPrompt) {
+        const b = document.createElement('b');
+        b.textContent = file.name;
+        dropPrompt.replaceChildren('✅ ', b, ' loaded! Ready to ingest.');
+      }
       updateSolangQueueStatus();
     } catch (err) {
       toast('Upload failed: ' + err.message);
