@@ -90,7 +90,7 @@ def get_api_key(settings_path: Path | None = None) -> str | None:
                     if k in ("GEMINI_API_KEY", "GOOGLE_API_KEY") and v:
                         return v
             except OSError:
-                pass
+                pass  # hygiene: ok (optional .env file)
 
     # Check exam-review.json
     paths_to_check = ([settings_path] if settings_path else []) + [DATA_DIR / "exam-review.json", DATA_DIR / "hub-settings.json"]
@@ -102,7 +102,7 @@ def get_api_key(settings_path: Path | None = None) -> str | None:
                 if k and isinstance(k, str) and k.strip():
                     return k.strip()
             except (OSError, ValueError):
-                pass
+                pass  # hygiene: ok (optional config file)
     return None
 
 
@@ -121,7 +121,7 @@ def get_model(settings_path: Path | None = None) -> str:
                 if m and isinstance(m, str) and m.strip():
                     return m.strip()
             except (OSError, ValueError):
-                pass
+                pass  # hygiene: ok (optional config file)
     return DEFAULT_MODEL
 
 

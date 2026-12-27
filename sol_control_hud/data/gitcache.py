@@ -44,7 +44,7 @@ def fingerprint(folder: Path, extra: tuple = ()) -> tuple | None:
             if text.startswith("ref:"):
                 branch_ref = git / text[4:].strip()
         except OSError:
-            pass
+            pass  # hygiene: ok (HEAD unreadable; caller falls back)
         base = tuple(_mtime(p) for p in (head, git / "index", git / "packed-refs", git / "config", git / "refs" / "heads"))
         if base[0] is None and base[1] is None:
             return None
@@ -66,16 +66,18 @@ class RepoCache:
     """folder -> (fingerprint, paths, taken_at, value)."""
 
     def __init__(self, max_age: float = MAX_AGE_S, clock: Callable[[], float] = time.monotonic, background: bool = False,
-                 fail_cooldown: float = 300.0):
+                 fail_cooldown: float = 300.0, max_fail_cooldown: float = 3600.0):
         """`background`: when an entry is only too old (the repo looks unchanged), return it at once and re-run git on
         one worker thread. Without it every entry taken in the same pass expires together, and the request that finds
         them (a dashboard poll, or the Start / Stop click that forces a fresh list) waited for git in all ~45 repos:
         7-9 s, every 5 minutes (2026-11-19)."""
         self.max_age = max_age
         self.fail_cooldown = fail_cooldown
+        self.max_fail_cooldown = max_fail_cooldown
         self._clock = clock
         self._items: dict[str, tuple[tuple, tuple, float, object]] = {}
         self._cooldowns: dict[str, float] = {}
+        self._fail_counts: dict[str, int] = {}
         self._lock = threading.Lock()
         self.background = background
         self._queue: list[tuple[str, Path, Callable, Callable, Callable]] = []
@@ -115,7 +117,10 @@ class RepoCache:
             value = compute()
         except Exception:
             with self._lock:
-                self._cooldowns[key] = self._clock() + self.fail_cooldown
+                fails = self._fail_counts.get(key, 0) + 1
+                self._fail_counts[key] = fails
+                delay = min(self.max_fail_cooldown, self.fail_cooldown * (2 ** min(fails - 1, 6)))
+                self._cooldowns[key] = self._clock() + delay
             raise
         if before is not None and keep(value):
             extra = paths(value)
@@ -124,6 +129,7 @@ class RepoCache:
                 with self._lock:
                     self._items[key] = (fp, extra, now, value)
                     self._cooldowns.pop(key, None)
+                    self._fail_counts.pop(key, None)
                 self._unsaved = True
                 self._maybe_save()
         return value
@@ -217,12 +223,15 @@ class RepoCache:
             if suffix is None:
                 self._items.clear()
                 self._cooldowns.clear()
+                self._fail_counts.clear()
             else:
                 suf = "\\" + suffix.lower()
                 for k in [k for k in self._items if k.endswith(suf)]:
                     self._items.pop(k, None)
                 for k in [k for k in self._cooldowns if k.endswith(suf)]:
                     self._cooldowns.pop(k, None)
+                for k in [k for k in self._fail_counts if k.endswith(suf)]:
+                    self._fail_counts.pop(k, None)
 
 
 PORCELAIN = RepoCache()       # `git status --porcelain` text per repo (the ticker's dirty check)

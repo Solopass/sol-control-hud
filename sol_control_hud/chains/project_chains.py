@@ -213,7 +213,7 @@ def detect_globs_for_project(project_folder: Path) -> str:
             if len(exts) >= 4:
                 break
     except OSError:
-        pass
+        pass  # hygiene: ok (optional extension scan)
 
     if exts:
         # Sort so deterministic

@@ -96,7 +96,7 @@ class Registry:
                     out[name] = str(value)
                     i += 1
         except OSError:
-            pass
+            pass  # hygiene: ok (optional registry key)
         return out
 
     def write(self, name: str, value: str) -> None:

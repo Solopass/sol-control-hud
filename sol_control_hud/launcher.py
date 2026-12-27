@@ -664,7 +664,7 @@ def pack_project(reg: dict, name: str, compress: bool = False, split: bool = Fal
                 if pat not in custom_patterns:
                     custom_patterns.append(pat)
         except (OSError, ValueError):
-            pass
+            pass  # hygiene: ok (optional patterns file)
 
     cfg = {
         "output": {

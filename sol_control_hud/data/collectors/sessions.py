@@ -162,7 +162,7 @@ def _read_sessions(
                             "updated_at": str(rec.get("time") or ""),
                         }
         except (OSError, json.JSONDecodeError):
-            pass
+            pass  # hygiene: ok (optional session log)
 
     return sessions
 

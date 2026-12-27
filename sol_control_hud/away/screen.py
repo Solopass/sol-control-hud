@@ -108,7 +108,7 @@ def session_events(since: float, path: Path = AWAYLOG_F) -> list[dict]:
             except (ValueError, KeyError):
                 continue
     except OSError:
-        pass
+        pass  # hygiene: ok (optional log file)
     return out
 
 
@@ -258,7 +258,7 @@ def keep_screens_on(on: bool) -> None:
     try:
         ctypes.windll.kernel32.SetThreadExecutionState(flags)
     except (AttributeError, OSError):
-        pass
+        pass  # hygiene: ok (best-effort Win32 API)
 
 
 def single_instance():
@@ -509,7 +509,7 @@ def main() -> None:
     try:
         ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))   # per-monitor v2
     except (AttributeError, OSError):
-        pass
+        pass  # hygiene: ok (best-effort Win32 DPI API)
     if single_instance() is None:
         sys.exit(0)                                   # already showing
     import tkinter as tk

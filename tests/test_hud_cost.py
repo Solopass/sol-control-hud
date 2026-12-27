@@ -266,3 +266,52 @@ def test_repo_cache_background_still_reruns_at_once_when_the_repo_changed(tmp_pa
     assert cache.get(r, compute) == 1
     _touch(r / ".git" / "HEAD")
     assert cache.get(r, compute) == 2          # a commit / checkout shows on this request, not the next one
+
+
+def test_repo_cache_failure_backoff_and_reset(tmp_path):
+    """Repeated failures double the cooldown up to max_fail_cooldown, and a success resets it."""
+    import pytest
+    r = _repo(tmp_path)
+    clock = [0.0]
+    cache = gitcache.RepoCache(300, lambda: clock[0], fail_cooldown=300.0, max_fail_cooldown=1200.0)
+    calls = []
+    should_fail = [True]
+
+    def compute():
+        calls.append(clock[0])
+        if should_fail[0]:
+            raise RuntimeError("timeout")
+        return "ok"
+
+    # 1st failure -> cooldown 300 s
+    with pytest.raises(RuntimeError):
+        cache.get(r, compute)
+    assert len(calls) == 1
+    clock[0] = 299.0
+    assert cache.get(r, compute) is None
+    assert len(calls) == 1
+
+    # 2nd failure -> cooldown 600 s
+    clock[0] = 301.0
+    with pytest.raises(RuntimeError):
+        cache.get(r, compute)
+    assert len(calls) == 2
+    clock[0] = 899.0
+    assert cache.get(r, compute) is None
+    assert len(calls) == 2
+
+    # 3rd failure -> cooldown capped at 1200 s
+    clock[0] = 901.0
+    with pytest.raises(RuntimeError):
+        cache.get(r, compute)
+    assert len(calls) == 3
+    clock[0] = 2099.0
+    assert cache.get(r, compute) is None
+    assert len(calls) == 3
+
+    # Recovery resets backoff
+    should_fail[0] = False
+    clock[0] = 2101.0
+    assert cache.get(r, compute) == "ok"
+    assert len(calls) == 4
+    assert str(r).lower() not in cache._fail_counts

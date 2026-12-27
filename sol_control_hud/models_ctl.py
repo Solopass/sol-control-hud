@@ -37,14 +37,14 @@ def descriptions() -> dict[str, str]:
             if isinstance(m, dict) and m.get("base"):
                 out[name] = str(m["base"])
     except (OSError, ValueError):
-        pass
+        pass  # hygiene: ok (optional models.json)
     try:
         away = (json.loads(LOCAL_AI.read_text(encoding="utf-8-sig")).get("away") or {}).get("models", {})
         for name, m in away.items():
             if isinstance(m, dict) and m.get("file"):
                 out[name] = str(m["file"]).removesuffix(".gguf")
     except (OSError, ValueError):
-        pass
+        pass  # hygiene: ok (optional away config)
     return out
 
 

@@ -66,7 +66,7 @@ def _outgoing_files(repo: Path, remote: str) -> list[str]:
             if res.returncode == 0:
                 return [ln.strip('"') for ln in res.stdout.splitlines() if ln]
         except (subprocess.TimeoutExpired, OSError):
-            pass
+            pass  # hygiene: ok (falls back to git log)
     out = _out(repo, "log", "-m", "--name-only", "--format=", "HEAD", "--not", f"--remotes={remote}")
     return [ln.strip('"') for ln in out.splitlines() if ln]
 
@@ -117,7 +117,7 @@ def _passed_at(memory: Path, key: str, cmd: str) -> str:
         if key and last["key"] == key and last["cmd"] == cmd and 0 <= time.time() - last["at"] < PASS_SECONDS:
             return time.strftime("%H:%M", time.localtime(last["at"]))
     except (OSError, ValueError, KeyError, TypeError):
-        pass
+        pass  # hygiene: ok (optional pass cache)
     return ""
 
 
@@ -157,7 +157,7 @@ def _run_tests(repo: Path) -> tuple[bool, str]:
             try:
                 paths.atomic_write_json(memory, {"key": key, "cmd": entry["cmd"], "at": time.time()})
             except OSError:
-                pass  # only means the tests run again next time
+                pass  # hygiene: ok (only means the tests run again next time)
         return True, "tests passed"
     log = paths.DATA_DIR / "ship-tests.log"
     log.parent.mkdir(parents=True, exist_ok=True)

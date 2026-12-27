@@ -261,7 +261,7 @@ class MediaCollector:
             try:
                 p.kill()
             except OSError:
-                pass
+                pass  # hygiene: ok (process cleanup)
 
 
 _COLLECTOR = MediaCollector()

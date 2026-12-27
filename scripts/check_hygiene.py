@@ -37,10 +37,14 @@ def _is_direct_json_write(node: ast.Call) -> bool:
     )
 
 
-def _is_bare_oserror_pass(node: ast.ExceptHandler) -> bool:
-    """True for `except OSError: pass` (with no swallow.note, logging, or fallback)."""
+def _is_bare_oserror_pass(node: ast.ExceptHandler, lines: list[str] | None = None) -> bool:
+    """True for `except OSError: pass` (with no swallow.note, logging, fallback, or `# hygiene: ok` marker)."""
     if len(node.body) != 1 or not isinstance(node.body[0], ast.Pass):
         return False
+    if lines is not None:
+        for ln in (node.lineno, node.body[0].lineno):
+            if 1 <= ln <= len(lines) and "hygiene: ok" in lines[ln - 1]:
+                return False
     exc = node.type
     if isinstance(exc, ast.Name) and exc.id == "OSError":
         return True
@@ -84,11 +88,12 @@ def scan_file(path: Path) -> list[tuple[int, str]]:
     except (OSError, SyntaxError) as exc:
         return [(0, f"unreadable/syntax error: {exc}")]
 
+    src_lines = src.splitlines()
     ignored_handlers: set[int] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Try) and len(node.body) == 1 and _is_unlink_call(node.body[0]):
             for handler in node.handlers:
-                if _is_bare_oserror_pass(handler):
+                if _is_bare_oserror_pass(handler, src_lines):
                     ignored_handlers.add(id(handler))
 
     for node in ast.walk(tree):
@@ -99,7 +104,7 @@ def scan_file(path: Path) -> list[tuple[int, str]]:
         elif (
             isinstance(node, ast.ExceptHandler)
             and id(node) not in ignored_handlers
-            and _is_bare_oserror_pass(node)
+            and _is_bare_oserror_pass(node, src_lines)
         ):
             hits.append((node.lineno, "bare except OSError: pass — consider swallow.note(...) if not harmless cleanup"))
         elif isinstance(node, ast.Try):

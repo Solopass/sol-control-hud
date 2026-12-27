@@ -39,7 +39,7 @@ def adapter_info() -> dict:
                 if best["vram_total_gb"] is None or gb > best["vram_total_gb"]:
                     best = {"name": name, "vram_total_gb": gb}
     except OSError:
-        pass
+        pass  # hygiene: ok (registry probe optional)
     return best
 
 

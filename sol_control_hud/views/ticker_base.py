@@ -40,7 +40,7 @@ def log_event(msg: str) -> None:
         with open(LOG_FILE, "a", encoding="utf-8") as f:
             f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {msg}\n")
     except OSError:
-        pass
+        pass  # hygiene: ok (log writer itself)
 
 
 REVIEWS_DIR = Path(r"D:\OBVLT\1Notebook\Reviews")

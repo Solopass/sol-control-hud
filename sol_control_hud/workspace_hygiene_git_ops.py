@@ -99,12 +99,12 @@ def _repo_last_edited_ts(repo: Path, files: list[tuple[str, str]] | None = None)
         if log.returncode == 0 and log.stdout.strip().isdigit():
             latest = max(latest, float(log.stdout.strip()))
     except (subprocess.TimeoutExpired, OSError):
-        pass
+        pass  # hygiene: ok (falls back to repo mtime)
     if latest == 0.0:
         try:
             latest = repo.stat().st_mtime
         except OSError:
-            pass
+            pass  # hygiene: ok (optional stat fallback)
     return latest
 
 
@@ -199,7 +199,7 @@ def get_repo_git_details(repo: Path, *, include_branches: bool = True) -> dict:
             if br.returncode == 0:
                 out["branches"] = [b.strip() for b in br.stdout.splitlines() if b.strip()]
         except (subprocess.TimeoutExpired, OSError):
-            pass
+            pass  # hygiene: ok (optional branch listing)
     return out
 
 

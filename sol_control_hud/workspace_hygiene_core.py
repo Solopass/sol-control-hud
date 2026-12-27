@@ -202,7 +202,7 @@ def _missing_gitignore_rules(repo: Path) -> tuple[list[str], list[str]]:
                 if s and not s.startswith("#"):
                     existing.add(s)
         except OSError:
-            pass
+            pass  # hygiene: ok (optional .gitignore)
     needed: list[str] = []
     seen: set[str] = set()
     for st in stacks:

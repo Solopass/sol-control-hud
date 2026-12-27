@@ -162,20 +162,20 @@ def _inspect_pid(pid: int, name: str) -> tuple[bool, str]:
         try:
             exe = p.exe() or ""
         except (psutil.Error, OSError):
-            pass
+            pass  # hygiene: ok (ephemeral process)
         try:
             cmdline = list(p.cmdline() or [])
         except (psutil.Error, OSError):
-            pass
+            pass  # hygiene: ok (ephemeral process)
         # Only pay for cwd() on generic interpreters/shells where cmdline might be relative
         name_low = (name or "").lower()
         if name_low in _DEV_NAMES or name_low in ("powershell.exe", "pwsh.exe", "cmd.exe"):
             try:
                 cwd = p.cwd() or ""
             except (psutil.Error, OSError):
-                pass
+                pass  # hygiene: ok (ephemeral process)
     except (psutil.Error, OSError):
-        pass
+        pass  # hygiene: ok (ephemeral process)
     return classify_metadata(name, exe=exe, cmdline=cmdline, cwd=cwd)
 
 

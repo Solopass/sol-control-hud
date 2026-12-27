@@ -54,7 +54,7 @@ def load_state(path: Path | None = None) -> dict:
                 "closed": list(data.get("closed") or []),
             }
     except (OSError, ValueError):
-        pass
+        pass  # hygiene: ok (optional state file)
     return {"relaunch_on_done": False, "closed": []}
 
 

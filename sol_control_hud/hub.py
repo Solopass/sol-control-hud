@@ -62,7 +62,7 @@ def log(msg: str) -> None:
         with open(LOG_FILE, "a", encoding="utf-8") as f:
             f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {msg}\n")
     except OSError:
-        pass
+        pass  # hygiene: ok (log writer itself)
 
 
 class ClosedConnectionFilter(logging.Filter):
@@ -724,7 +724,7 @@ class Hub:
         try:
             started = json.loads(RUNNING_FILE.read_text(encoding="utf-8")).get("started")
         except (OSError, ValueError, AttributeError):
-            pass
+            pass  # hygiene: ok (optional running marker)
         report = {**logs, "stale": health.stale(checks),
                   "broken": sorted(k for k, c in (getattr(self, "collectors", None) or {}).items() if getattr(c, "failed", False)),
                   "up_since": started, "pid": os.getpid(),
@@ -1018,7 +1018,7 @@ def rotate_log(path: Path = None, max_bytes: int = LOG_MAX_BYTES) -> bool:
             path.replace(path.with_suffix(".log.old"))
             return True
     except OSError:
-        pass
+        _swallowed("hub.rotate_log")
     return False
 
 

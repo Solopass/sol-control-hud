@@ -384,7 +384,7 @@ def send_wol(mac: str = POPOS_MAC, broadcast: str = POPOS_BROADCAST) -> None:
                 try:
                     s.sendto(pkt, (target, port))
                 except OSError:
-                    pass
+                    pass  # hygiene: ok (best-effort WOL broadcast)
 
 
 def _launch_desktop_client(host: str) -> str:
@@ -415,7 +415,8 @@ def _wake_and_open(host: str, mac: str, port: int = 47989, wait_sec: float = 65.
     try:
         _launch_desktop_client(host)
     except OSError:
-        pass
+        from ...swallow import note
+        note("sol_pad.launch_desktop_client")
 
 
 def _restart_sunshine_and_wait(host: str, port: int, wait_sec: float = 6.0) -> bool:

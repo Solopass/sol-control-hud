@@ -75,7 +75,7 @@ def load_repos() -> dict:
         if isinstance(repos, dict) and repos:
             return repos
     except (OSError, ValueError):
-        pass
+        pass  # hygiene: ok (optional config override)
     return DEFAULT_REPOS
 
 
@@ -349,7 +349,7 @@ def remove_links(wt: Path) -> None:
                 try:
                     os.rmdir(p) if p.is_dir() else os.unlink(p)
                 except OSError:
-                    pass
+                    pass  # hygiene: ok (reparse cleanup)
         dirs[:] = [d for d in dirs if not _is_reparse(Path(root) / d) and d != ".git"]
 
 
@@ -549,7 +549,7 @@ def run_tests(cfg: dict, entry: dict, abort, timeout: int = TEST_TIMEOUT) -> dic
             try:
                 proc.stdout.close()
             except OSError:
-                pass
+                pass  # hygiene: ok (pipe close cleanup)
         ledger_update(entry["path"], test_pid=None, test_pid_created=None)
         if job is not None:
             try:

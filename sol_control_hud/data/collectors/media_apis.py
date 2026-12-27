@@ -178,7 +178,7 @@ def newest_files(folder: Path | str, exts=AUDIO_EXTS, n: int = RECENT, suffix: s
                             suffix is None and e.suffix.lower() in exts or suffix and e.name.lower().endswith(suffix)
                         )])
                     except OSError:
-                        pass
+                        pass  # hygiene: ok (optional subfolder scan)
     except OSError:
         return []
     out = []
@@ -266,7 +266,7 @@ def tile(name: str, m: dict, probe: dict, listening: list[dict], now: float | No
         try:
             facts.append([f"{Path(m['folder']).drive or 'disk'} free", f"{shutil.disk_usage(m['folder']).free / 1024 ** 3:.0f} GB"])
         except OSError:
-            pass
+            pass  # hygiene: ok (optional disk usage probe)
     return {
         "name": name, "title": m.get("title") or name, "what": m.get("what", ""), "project": m.get("project"),
         "port": port or None, "runs_in": m.get("runs_in", "windows"), "state": state,

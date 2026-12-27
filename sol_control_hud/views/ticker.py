@@ -574,7 +574,7 @@ class TickerApp(TickerLayoutMixin, TickerRenderMixin):
                 defaults.update(data)
                 return defaults
             except (OSError, ValueError):
-                pass
+                pass  # hygiene: ok (optional ticker settings)
         return defaults
 
     def _save_settings(self) -> None:

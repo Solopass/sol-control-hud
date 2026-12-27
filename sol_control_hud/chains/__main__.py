@@ -323,7 +323,7 @@ def cmd_search(args) -> int:
         try:
             sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         except (ValueError, OSError):
-            pass
+            pass  # hygiene: ok (stdout reconfigure best-effort)
     print(text)
     return 0
 

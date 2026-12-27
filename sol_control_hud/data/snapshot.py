@@ -286,7 +286,7 @@ def read_chains_waiting(path: Path = CHAINS_FILE) -> str | None:
         if isinstance(running, dict):
             return running.get("waiting")
     except (OSError, ValueError):
-        pass
+        pass  # hygiene: ok (optional chains.json)
     return None
 
 
@@ -356,7 +356,7 @@ def night_summary(away_log: Path = AWAY_LOG_FILE, chains_log: Path = CHAINS_LOG_
                 if m:
                     chains.append(f"{m['name'].removesuffix(' request')} ({RUN_WORDS[m['status']]})")
     except OSError:
-        pass
+        pass  # hygiene: ok (optional chains log)
     return {"start": f"{t0:%H:%M}", "end": f"{t1:%H:%M}", "end_iso": end["time"],
             "done": sum(v == "job-done" for v in status.values()),
             "failed": [j for j, v in status.items() if v == "job-failed"],
@@ -456,7 +456,7 @@ def repo_porcelain(d: Path) -> str | None:
         # --no-optional-locks: a plain `git status` may take .git/index.lock to refresh the index, and then a
         # commit you (or Gemini) make at that moment fails with "index.lock exists"
         res = subprocess.run(["git", "--no-optional-locks", "-C", str(d), "status", "--porcelain"],
-                             capture_output=True, text=True, timeout=5, creationflags=NO_WINDOW)
+                             capture_output=True, text=True, timeout=15, creationflags=NO_WINDOW)
         return res.stdout if res.returncode == 0 else None
     return gitcache.PORCELAIN.get(d, run, paths=gitcache.porcelain_paths, keep=lambda v: v is not None)
 
