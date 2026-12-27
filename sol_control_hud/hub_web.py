@@ -130,6 +130,32 @@ def build_app(self):
         from .metrics import week
         return week(_hub.DATA_DIR / "metrics.sqlite")
 
+    @app.get("/api/hygiene-summary")
+    def hygiene_summary() -> dict:
+        import json
+        p = _hub.DATA_DIR / "hygiene-latest.json"
+        if not p.exists():
+            return {"ok": False, "why": "no hygiene report yet"}
+        try:
+            d = json.loads(p.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError) as e:
+            return {"ok": False, "why": str(e)}
+        dirty = d.get("dirty") or []
+        ahead = d.get("ahead") or []
+        behind = d.get("behind") or []
+        return {
+            "ok": True,
+            "generated_at": d.get("generated_at"),
+            "fetched_at": d.get("fetched_at"),
+            "score": d.get("score"),
+            "grade": d.get("grade"),
+            "dirty": dirty,
+            "ahead": ahead,
+            "behind": behind,
+            "fetch_failed": d.get("fetch_failed") or [],
+            "risky_tracked_files": d.get("risky_tracked_files") or [],
+        }
+
     @app.get("/api/git-history")
     def git_history_read(
         limit: int = 300,

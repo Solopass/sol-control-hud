@@ -11,6 +11,7 @@ Pure logic; the hub shows the result through the tray icon (tray.Tray.notify).
 from __future__ import annotations
 
 import json
+import os
 import time
 from dataclasses import dataclass
 from datetime import datetime, time as dtime
@@ -34,6 +35,63 @@ DEFAULTS = {"enabled": True, "kinds": {k: True for k in KINDS}, "quiet": "23:00-
 REPEAT_S = 600.0
 DISK_FAST_GB = 10.0
 DISK_RUNAWAY_GB = 20.0
+_DISK_SKIP_DIRS = frozenset({
+    "$recycle.bin", "system volume information", "windows", "recovery",
+    "config.msi", "msocache", "perflogs",
+})
+
+
+def top_recent_dirs(drive: str, max_age_s: float = 3600.0, limit: int = 3, budget_s: float = 0.5) -> list[str]:
+    """Shallow scan for folders/files modified recently on `drive` (e.g. 'D:' or 'E:').
+    Time-bounded so it never stalls the ticker collector."""
+    root = Path(drive.rstrip("\\/") + "\\")
+    if not root.exists():
+        return []
+    now = time.time()
+    cutoff = now - max_age_s
+    deadline = time.monotonic() + budget_s
+    hits: list[tuple[float, str]] = []
+    try:
+        for entry in os.scandir(root):
+            if time.monotonic() > deadline:
+                break
+            name = entry.name
+            if name.lower() in _DISK_SKIP_DIRS:
+                continue
+            try:
+                st = entry.stat(follow_symlinks=False)
+                if st.st_mtime >= cutoff:
+                    hits.append((st.st_mtime, name))
+                if entry.is_dir(follow_symlinks=False):
+                    try:
+                        with os.scandir(entry.path) as sub:
+                            for i, child in enumerate(sub):
+                                if i >= 40 or time.monotonic() > deadline:
+                                    break
+                                if child.name.lower() in _DISK_SKIP_DIRS:
+                                    continue
+                                try:
+                                    cst = child.stat(follow_symlinks=False)
+                                    if cst.st_mtime >= cutoff:
+                                        hits.append((cst.st_mtime, f"{name}\\{child.name}"))
+                                except OSError:
+                                    continue
+                    except OSError:
+                        continue
+            except OSError:
+                continue
+    except OSError:
+        return []
+    hits.sort(key=lambda x: x[0], reverse=True)
+    out: list[str] = []
+    seen: set[str] = set()
+    for _, label in hits:
+        if label not in seen:
+            seen.add(label)
+            out.append(label)
+            if len(out) >= limit:
+                break
+    return out
 
 
 @dataclass
@@ -106,7 +164,9 @@ def from_snapshots(prev, curr) -> list[Notice]:
         has_plenty = (free_gb is not None and free_gb > 100) and (pct_used is None or pct_used < 75)
         thresh = DISK_RUNAWAY_GB if has_plenty else DISK_FAST_GB
         if delta <= -thresh and (prev.disk_trends or {}).get(drive, 0) > -thresh:
-            out.append(Notice("disk", f"{drive}: filling up fast", f"{-delta:.0f} GB used up in the last hour.", "warning",
+            recent = top_recent_dirs(drive)
+            tail = f" Recent: {', '.join(recent)}." if recent else ""
+            out.append(Notice("disk", f"{drive}: filling up fast", f"{-delta:.0f} GB used up in the last hour.{tail}", "warning",
                               f"disk:{drive}"))
     return out
 

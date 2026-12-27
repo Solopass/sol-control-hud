@@ -119,6 +119,58 @@ function _ghRenderSummary(summary) {
   });
 }
 
+let _ghAttFetchedAt = 0;
+async function loadGitAttention(force = false) {
+  if (document.hidden) return;
+  if (typeof cardShown === 'function' && !cardShown('c-git-history')) return;
+  if (!force && Date.now() - _ghAttFetchedAt < 60000) return;
+  const anchor = $('ghSummary');
+  if (!anchor) return;
+  let el = $('ghAttention');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'ghAttention';
+    el.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:6px;font-size:11.5px;';
+    anchor.before(el);
+  }
+  let h;
+  try { h = await (await fetch('/api/hygiene-summary', { cache: 'no-store' })).json(); } catch { return; }
+  _ghAttFetchedAt = Date.now();
+  if (!h || !h.ok) { el.hidden = true; return; }
+  const parts = [];
+  if (h.grade) {
+    const gColor = h.grade === 'A' ? 'var(--green)' : h.grade === 'B' ? 'var(--cyan)' : 'var(--amber)';
+    parts.push(`<span class="gh-pill" title="Workspace hygiene grade (${esc(h.generated_at || '')})"><b style="color:${gColor}">${esc(h.grade)}</b> ${esc(h.score ?? '')}</span>`);
+  }
+  const addChips = (arr, label, cls, fmt) => {
+    if (!arr?.length) return;
+    const names = arr.slice(0, 4).map(fmt).join(', ');
+    const more = arr.length > 4 ? ` +${arr.length - 4}` : '';
+    const first = arr[0]?.repo || '';
+    parts.push(`<button class="gh-pill ${cls}" data-gh-att-repo="${esc(first)}" title="${esc(arr.map(fmt).join('\n'))}"><b>${arr.length}</b> ${label}: ${esc(names + more)}</button>`);
+  };
+  addChips(h.dirty, 'dirty', 'warn', (x) => `${x.repo} (${x.count})`);
+  addChips(h.ahead, 'unpushed', 'wait', (x) => `${x.repo} (+${x.count})`);
+  addChips(h.behind, 'behind', 'fail', (x) => `${x.repo} (-${x.count})`);
+  if (!parts.length) { el.hidden = true; return; }
+  el.hidden = false;
+  setHTML(el, parts.join(''));
+  el.querySelectorAll('[data-gh-att-repo]').forEach((btn) => {
+    btn.onclick = () => {
+      const repo = btn.dataset.ghAttRepo;
+      const pick = $('ghRepo');
+      if (repo && pick && [...pick.options].some((o) => o.value === repo)) {
+        pick.value = repo;
+        ghLimit = GH_PAGE;
+        _ghSavePrefs();
+        loadGitHistory();
+      } else if (repo && navigator.clipboard?.writeText) {
+        navigator.clipboard.writeText(repo).then(() => toast(`Copied ${repo}`)).catch(() => {});
+      }
+    };
+  });
+}
+
 function _ghSyncSelect(sel, defaultLabel, items, wanted) {
   if (!sel || document.activeElement === sel) return;
   const opts = [`<option value="">${esc(defaultLabel)}</option>`, ...items.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`)].join('');
@@ -147,6 +199,7 @@ function _ghExportCsv() {
 
 async function loadGitHistory() {
   if (typeof cardShown === 'function' && !cardShown('c-git-history')) return;   // hidden in this layout: not polled (layouts.js)
+  loadGitAttention();
   const seq = ++ghSeq;
   const pick = $('ghRepo');
   const repo = pick.dataset.pending !== undefined ? pick.dataset.pending : pick.value;

@@ -170,22 +170,55 @@ def os_resolve(name: str) -> tuple[bool, list[str]]:
         return False, []
 
 
-def _deck_json(path: str, body: dict | None = None, timeout: float = 4.0) -> dict | None:
-    """GET (or POST `body`) sol-deck over loopback, which needs no PIN. None = sol-deck unreachable."""
+_DECK_FAIL_LOCK = threading.Lock()
+_DECK_FAIL_COUNT = 0
+_DECK_SKIP_UNTIL = 0.0
+_DECK_BACKOFF_BASE_S = 30.0
+_DECK_BACKOFF_MAX_S = 300.0
+
+
+def _reset_deck_backoff() -> None:
+    global _DECK_FAIL_COUNT, _DECK_SKIP_UNTIL
+    with _DECK_FAIL_LOCK:
+        _DECK_FAIL_COUNT = 0
+        _DECK_SKIP_UNTIL = 0.0
+
+
+def _trip_deck_backoff() -> float:
+    global _DECK_FAIL_COUNT, _DECK_SKIP_UNTIL
+    with _DECK_FAIL_LOCK:
+        _DECK_FAIL_COUNT += 1
+        delay = min(_DECK_BACKOFF_MAX_S, _DECK_BACKOFF_BASE_S * (2 ** min(_DECK_FAIL_COUNT - 1, 4)))
+        _DECK_SKIP_UNTIL = time.monotonic() + delay
+        return delay
+
+
+def _deck_json(path: str, body: dict | None = None, timeout: float = 4.0, force: bool = False) -> dict | None:
+    """GET (or POST `body`) sol-deck over loopback, which needs no PIN. None = sol-deck unreachable.
+    Uses an exponential backoff circuit breaker when sol-deck is offline so logs stay quiet."""
+    if not force:
+        with _DECK_FAIL_LOCK:
+            if time.monotonic() < _DECK_SKIP_UNTIL:
+                return None
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(DECK_URL + path, data=data, headers={"Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read().decode("utf-8", "replace"))
+            res = json.loads(r.read().decode("utf-8", "replace"))
+            _reset_deck_backoff()
+            return res
     except urllib.error.HTTPError as e:
+        _reset_deck_backoff()
         try:
             return json.loads(e.read().decode("utf-8", "replace"))
         except Exception:
             _swallowed("network._deck_json.http_error")
             return {"ok": False, "error": f"HTTP {e.code}"}
-    except (urllib.error.URLError, TimeoutError):
+    except (urllib.error.URLError, TimeoutError, OSError):
+        _trip_deck_backoff()
         return None
     except Exception:
+        _trip_deck_backoff()
         _swallowed("network._deck_json")
         return None
 
@@ -221,6 +254,7 @@ def stats_from_deck(d: dict | None) -> dict:
 
 def pihole_pause(seconds: int = 300) -> dict:
     """Pause Pi-hole blocking for `seconds` (through sol-deck)."""
+    _reset_deck_backoff()
     r = _deck_json("/api/pihole/toggle", {"action": "snooze", "duration": int(seconds)})
     if r is None:
         return {"ok": False, "why": "sol-deck isn't running"}
@@ -232,6 +266,7 @@ def pihole_pause(seconds: int = 300) -> dict:
 
 def pihole_resume() -> dict:
     """Turn Pi-hole blocking back on now (through sol-deck)."""
+    _reset_deck_backoff()
     r = _deck_json("/api/pihole/toggle", {"action": "enable"})
     if r is None:
         return {"ok": False, "why": "sol-deck isn't running"}

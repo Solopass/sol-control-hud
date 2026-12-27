@@ -101,6 +101,6 @@ async function loadAiUsage() {
   if (res.last_updated) noteParts.push(`Updated: ${res.last_updated}`);
   setHTML($('aiUsageSub'), noteParts.join(' · ') || 'No activity recorded today.');
 }
-setInterval(loadAiUsage, 60000);
+setInterval(() => { if (!document.hidden) loadAiUsage(); }, 60000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden && !$('aiUsageStats')?.children.length) loadAiUsage(); });
 

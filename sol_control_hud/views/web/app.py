@@ -24,6 +24,10 @@ class Cached:
         self.value: object = None
         self.at = 0.0
         self.failed = False         # the last run raised (the HUD health card lists these; "unavailable" is not failed)
+        self.runs = 0
+        self.last_ms = 0.0
+        self.total_ms = 0.0
+        self.max_ms = 0.0
         self._lock = threading.RLock()   # request threads call get() at once: only the first miss runs fn, the rest reuse it
 
     def _stale(self) -> bool:
@@ -33,14 +37,30 @@ class Cached:
         if self._stale():
             with self._lock:
                 if self._stale():       # another thread may have refreshed it while we waited
+                    t0 = time.perf_counter()
                     try:
                         self.value = self.fn()
                         self.failed = False
                     except Exception as e:  # noqa: BLE001 - one broken collector must not take the page down
                         self.value = {"available": False, "error": f"{type(e).__name__}: {e}"}
                         self.failed = True
+                    ms = (time.perf_counter() - t0) * 1000.0
+                    self.runs += 1
+                    self.last_ms = ms
+                    self.total_ms += ms
+                    if ms > self.max_ms:
+                        self.max_ms = ms
                     self.at = time.monotonic()
         return self.value
+
+    def stats(self) -> dict:
+        return {
+            "runs": self.runs,
+            "last_ms": round(self.last_ms, 1),
+            "avg_ms": round(self.total_ms / self.runs, 1) if self.runs else 0.0,
+            "max_ms": round(self.max_ms, 1),
+            "total_ms": round(self.total_ms, 1),
+        }
 
 
 def build_collectors(sampler: gpu.GpuSampler, guard: vram.GuardLoop) -> dict[str, Cached]:

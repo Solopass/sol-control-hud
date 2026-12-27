@@ -385,7 +385,45 @@ function renderAi(p) {
       setHTML(guardBox, '<div class="guard-why">⚠ Router (:11440) is down</div><div class="guard-acts"><button class="mini go" data-act="ai_restart">↻ Restart Router</button></div>');
       guardBox.dataset.source = 'ai';
       guardBox.hidden = false;
-    } else if (guardBox.dataset.source === 'ai') {
+    } else if (s.vram_spill_impact === 'slow' || (s.vram_spilled_gb || 0) >= 1.0) {
+      const top = (s.vram_processes || []).slice(0, 3)
+        .map((pr) => `${esc(pr.name || pr.exe || '?')} ${Math.round((pr.mb || pr.vram_mb || 0))}M`)
+        .join(', ');
+      const spillGb = Number(s.vram_spilled_gb || 0).toFixed(1);
+      const tpsTxt = s.ai_tps ? ` (${Math.round(s.ai_tps)} tok/s)` : '';
+      const mod = s.ai_model || '';
+      const topHtml = top ? `<div class="dim small" style="margin-top:2px">Top VRAM: ${top}</div>` : '';
+      setHTML(guardBox,
+        `<div class="guard-why">⚠ ${esc(mod || 'Model')} spilled ${spillGb} GB to RAM${tpsTxt}</div>${topHtml}`
+        + `<div class="guard-acts">`
+        + `<button class="mini go" id="vramFreeReloadBtn" data-model="${esc(mod)}">Free VRAM &amp; Reload</button>`
+        + (mod ? `<button class="mini ghost" data-act="model" data-target="${esc(mod)}" data-op="unload">Unload</button>` : '')
+        + `</div>`
+      );
+      const frBtn = $('vramFreeReloadBtn');
+      if (frBtn) {
+        frBtn.onclick = async () => {
+          frBtn.disabled = true;
+          frBtn.textContent = 'Freeing…';
+          try {
+            const c = await post('/api/action', { action: 'vram_close_apps' });
+            if (typeof toast === 'function' && c?.why) toast(c.why);
+            const targetMod = frBtn.dataset.model;
+            if (targetMod) {
+              frBtn.textContent = 'Reloading…';
+              await new Promise((res) => setTimeout(res, 1500));
+              const u = await post('/api/action', { action: 'model', target: targetMod, op: 'unload' });
+              const l = await post('/api/action', { action: 'model', target: targetMod, op: 'load' });
+              if (typeof toast === 'function') toast(l?.why || u?.why || `Reloaded ${targetMod}`);
+            }
+          } finally {
+            if (frBtn.isConnected) { frBtn.disabled = false; frBtn.textContent = 'Free VRAM & Reload'; }
+          }
+        };
+      }
+      guardBox.dataset.source = 'spill';
+      guardBox.hidden = false;
+    } else if (guardBox.dataset.source === 'ai' || guardBox.dataset.source === 'spill') {
       guardBox.hidden = true;
       delete guardBox.dataset.source;
     }

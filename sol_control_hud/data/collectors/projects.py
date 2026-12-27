@@ -360,8 +360,13 @@ def cached_git(folder: Path, max_age: float = GIT_TTL_S) -> dict | None:
     def run():
         box["info"], box["porcelain"] = _git_info(folder)
         return box["info"]
-    return _git_cache.get(folder, run, paths=lambda _v: gitcache.porcelain_paths(box.get("porcelain", "")),
-                          keep=lambda v: v is not None)
+    try:
+        return _git_cache.get(folder, run, paths=lambda _v: gitcache.porcelain_paths(box.get("porcelain", "")),
+                              keep=lambda v: v is not None)
+    except subprocess.SubprocessError:
+        from ...swallow import note as _swallowed
+        _swallowed("projects.cached_git")
+        return None
 
 
 def forget_git(name: str | None = None) -> None:

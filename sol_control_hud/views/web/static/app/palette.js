@@ -1,13 +1,21 @@
 // command palette (Ctrl+K) (split from app.js)
 'use strict';
-// Command Palette (Ctrl+K)
+// Command Palette (Ctrl+K) + sol-search integration
 let paletteOpen = false;
 let paletteSelectedIndex = 0;
+let paletteSearchHits = [];
+let paletteSearchQuery = '';
+let paletteSearchTimer = null;
+let paletteSearchSeq = 0;
+let paletteSearchState = '';
 
 function openPalette() {
   paletteOpen = true;
   $('paletteModal').hidden = false;
   $('paletteInput').value = '';
+  paletteSearchHits = [];
+  paletteSearchQuery = '';
+  paletteSearchState = '';
   renderPalette('');
   $('paletteInput').focus();
 }
@@ -15,6 +23,54 @@ function openPalette() {
 function closePalette() {
   paletteOpen = false;
   $('paletteModal').hidden = true;
+  if (paletteSearchTimer) { clearTimeout(paletteSearchTimer); paletteSearchTimer = null; }
+}
+
+function _parsePaletteSearch(raw) {
+  let text = (raw || '').trim();
+  let mode = '';
+  let project = '';
+  const kwMatch = text.match(/^(?:kw:|keyword:|\?)\s*/i);
+  if (kwMatch) { mode = 'keyword'; text = text.slice(kwMatch[0].length).trim(); }
+  const projMatch = text.match(/\bin:([A-Za-z0-9._-]+)\b/i);
+  if (projMatch) {
+    project = projMatch[1];
+    text = text.replace(projMatch[0], '').trim();
+  }
+  return { q: text, mode, project };
+}
+
+function _schedulePaletteSearch(raw) {
+  if (paletteSearchTimer) { clearTimeout(paletteSearchTimer); paletteSearchTimer = null; }
+  const parsed = _parsePaletteSearch(raw);
+  if (parsed.q.length < 3) {
+    paletteSearchHits = [];
+    paletteSearchQuery = '';
+    paletteSearchState = '';
+    return;
+  }
+  const key = `${parsed.mode}|${parsed.project}|${parsed.q}`;
+  if (key === paletteSearchQuery) return;
+  paletteSearchState = 'searching';
+  paletteSearchTimer = setTimeout(async () => {
+    const mySeq = ++paletteSearchSeq;
+    const params = new URLSearchParams({ q: parsed.q, k: '6' });
+    if (parsed.project) params.set('project', parsed.project);
+    if (parsed.mode) params.set('mode', parsed.mode);
+    try {
+      const r = await (await fetch(`/api/search?${params.toString()}`, { cache: 'no-store' })).json();
+      if (mySeq !== paletteSearchSeq || !paletteOpen) return;
+      paletteSearchQuery = key;
+      paletteSearchHits = (r && r.ok && Array.isArray(r.hits)) ? r.hits : [];
+      paletteSearchState = r && r.ok ? '' : (r?.why || 'index unavailable');
+      renderPalette($('paletteInput')?.value || '');
+    } catch {
+      if (mySeq !== paletteSearchSeq || !paletteOpen) return;
+      paletteSearchHits = [];
+      paletteSearchState = 'search failed';
+      renderPalette($('paletteInput')?.value || '');
+    }
+  }, 220);
 }
 
 if ($('cmdPaletteBtn')) $('cmdPaletteBtn').onclick = openPalette;
@@ -70,14 +126,44 @@ function getPaletteItems(query) {
     });
   }
 
-  return q ? items.filter((it) => it.label.toLowerCase().includes(q) || it.cat.toLowerCase().includes(q)) : items;
+  const filtered = q ? items.filter((it) => it.label.toLowerCase().includes(q) || it.cat.toLowerCase().includes(q)) : items;
+
+  const parsed = _parsePaletteSearch(query);
+  if (parsed.q.length >= 3 && paletteSearchHits.length) {
+    for (const h of paletteSearchHits) {
+      const loc = `${h.path}:${h.start}-${h.end}`;
+      const shortPath = String(h.path || '').replace(/^D:\\(?:Workspace|OBVLT)\\/i, '');
+      const snip = String(h.snippet || '').replace(/\s+/g, ' ').trim().slice(0, 90);
+      const badge = h.mode === 'keyword' ? 'Search · kw' : 'Search';
+      const score = typeof h.score === 'number' ? ` ${h.score.toFixed(2)}` : '';
+      filtered.push({
+        label: `${shortPath}:${h.start}${score}${snip ? ' — ' + snip : ''}`,
+        cat: badge,
+        run: () => {
+          closePalette();
+          if (navigator.clipboard?.writeText) navigator.clipboard.writeText(loc).catch(() => {});
+          const m = String(h.path || '').match(/^D:\\OBVLT\\(.+\.md)$/i);
+          if (m) {
+            post('/api/action', { action: 'open_note', vault: 'OBVLT', file: m[1].replace(/\\/g, '/') })
+              .then((r) => toast(r?.why || `Copied ${loc}`));
+          } else {
+            toast(`Copied ${loc}`);
+          }
+        },
+      });
+    }
+  }
+  return filtered;
 }
 
 function renderPalette(query) {
-  const items = getPaletteItems(query).slice(0, 15);
+  const items = getPaletteItems(query).slice(0, 20);
   paletteSelectedIndex = Math.min(paletteSelectedIndex, Math.max(0, items.length - 1));
+  const hint = paletteSearchState === 'searching'
+    ? '<div class="empty">searching local index…</div>'
+    : (paletteSearchState ? `<div class="empty">${esc(paletteSearchState)}</div>` : '');
   if (!items.length) {
-    setHTML($('paletteList'), '<div class="empty">no matching commands or notes</div>');
+    setHTML($('paletteList'), hint || '<div class="empty">no matching commands or notes (type 3+ chars to search index; prefix kw: or in:repo)</div>');
     return;
   }
   const html = items.map((it, idx) => `
@@ -85,18 +171,20 @@ function renderPalette(query) {
       <span>${esc(it.label)}</span>
       <span class="cat">${esc(it.cat)}</span>
     </div>
-  `).join('');
+  `).join('') + hint;
   setHTML($('paletteList'), html);
 }
 
 if ($('paletteInput')) {
   $('paletteInput').oninput = (e) => {
     paletteSelectedIndex = 0;
+    _schedulePaletteSearch(e.target.value);
     renderPalette(e.target.value);
   };
 
   $('paletteInput').onkeydown = (e) => {
-    const items = getPaletteItems($('paletteInput').value).slice(0, 15);
+    const items = getPaletteItems($('paletteInput').value).slice(0, 20);
+    if (!items.length) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       paletteSelectedIndex = (paletteSelectedIndex + 1) % items.length;
@@ -119,11 +207,11 @@ if ($('paletteList')) {
     const itemEl = e.target.closest('.palette-item');
     if (!itemEl) return;
     const idx = parseInt(itemEl.dataset.idx, 10);
-    const items = getPaletteItems($('paletteInput').value).slice(0, 15);
+    const items = getPaletteItems($('paletteInput').value).slice(0, 20);
     if (items[idx]) items[idx].run();
   });
 }
 
-setInterval(loadNotes, 15000);
+setInterval(() => { if (!document.hidden) loadNotes(); }, 15000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) loadNotes(); });
 

@@ -19,6 +19,21 @@ async function loadHealth() {
   if ((h.broken || []).length) notes.push(`failing: ${h.broken.join(', ')}`);
   $('healthStale').textContent = notes.join(' · ');
   $('healthStale').style.color = notes.length ? 'var(--amber)' : '';
+  const timing = Array.isArray(h.timing) ? h.timing : [];
+  let tEl = $('healthTiming');
+  if (!tEl && $('healthStale')?.parentElement) {
+    tEl = document.createElement('div');
+    tEl.id = 'healthTiming';
+    tEl.className = 'dim small';
+    tEl.style.marginTop = '4px';
+    $('healthStale').after(tEl);
+  }
+  if (tEl) {
+    setHTML(tEl, timing.length
+      ? `<details><summary>slowest collectors: ${esc(timing.slice(0, 3).map((t) => `${t.name} ${t.avg_ms}ms`).join(' · '))}</summary>`
+        + `<pre>${esc(timing.map((t) => `${t.name.padEnd(16)} avg ${String(t.avg_ms).padStart(6)}ms  max ${String(t.max_ms).padStart(7)}ms  last ${String(t.last_ms).padStart(6)}ms  (${t.runs}x, ${(t.total_ms / 1000).toFixed(1)}s)`).join('\n'))}</pre></details>`
+      : '');
+  }
   const when = (t) => { if (!t) return ''; const d = new Date(t * 1000); return `${d.toDateString() === new Date().toDateString() ? '' : d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) + ' '}${d.toTimeString().slice(0, 5)}`; };
   setHTML($('healthErrors'), (h.errors || []).length
     ? h.errors.map((e) => `<details><summary><span class="dim">${esc(when(e.at))} ${esc(e.source)}</span> ${esc(e.text)}</summary><pre>${esc(e.detail)}</pre></details>`).join('')

@@ -271,5 +271,5 @@ $('askForm').onsubmit = async (e) => {
   if (r.ok) { $('askTitle').value = ''; $('askQuestion').value = ''; $('askFiles').value = ''; }
   loadControl();
 };
-setInterval(loadControl, 15000);
+setInterval(() => { if (!document.hidden) loadControl(); }, 15000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) loadControl(); });

@@ -21,6 +21,7 @@ import logging
 import msvcrt
 import os
 import queue
+import subprocess
 import sys
 import threading
 import time
@@ -380,7 +381,7 @@ class Hub:
             for r in launcher.autostart_projects(reg, rows, tiles):
                 log(f"autostart {r['name']}: {'ok' if r['ok'] else 'skipped'}: {r['why']}")
                 self.autostart_results[r["name"]] = {"ok": bool(r["ok"]), "why": str(r.get("why") or ""), "at": time.time()}
-        except (launcher.LaunchError, OSError, KeyError, ValueError, TypeError):
+        except (launcher.LaunchError, subprocess.SubprocessError, OSError, KeyError, ValueError, TypeError):
             _swallowed("hub.autostart")
 
     def _refresh_launchpad(self, wsl: bool = True) -> None:
@@ -725,8 +726,16 @@ class Hub:
             started = json.loads(RUNNING_FILE.read_text(encoding="utf-8")).get("started")
         except (OSError, ValueError, AttributeError):
             pass  # hygiene: ok (optional running marker)
+        timing = []
+        for k, c in (getattr(self, "collectors", None) or {}).items():
+            if hasattr(c, "stats"):
+                st = c.stats()
+                if st["runs"]:
+                    timing.append({"name": k, **st})
+        timing.sort(key=lambda x: x["total_ms"], reverse=True)
         report = {**logs, "stale": health.stale(checks),
                   "broken": sorted(k for k, c in (getattr(self, "collectors", None) or {}).items() if getattr(c, "failed", False)),
+                  "timing": timing[:6],
                   "up_since": started, "pid": os.getpid(),
                   "cost": {"cpu": snap.self_cpu, "ram_mb": snap.self_ram_mb, "loop_ms": snap.self_latency_ms,
                            "target_cpu": HUD_TARGET_CPU}}
