@@ -192,16 +192,12 @@ def read_live_thought(path: Path = THOUGHT_FILE, max_age_s: float = 45.0) -> dic
 
 def write_live_thought(data: dict, path: Path = THOUGHT_FILE) -> None:
     """Write thought stream chunk atomically."""
-    tmp = path.with_name(f"{path.stem}.{os.getpid()}.{threading.get_ident()}.tmp")
+    from ... import swallow
+    from ...paths import atomic_write_json
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(path)
+        atomic_write_json(path, data, ensure_ascii=False)
     except OSError:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
+        swallow.note("ai_ops.write_live_thought")
 
 
 _parsed: dict[str, tuple[tuple, dict]] = {}     # log path -> ((size, mtime_ns), parse of its tail)

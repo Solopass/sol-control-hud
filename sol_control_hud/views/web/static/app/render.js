@@ -234,7 +234,7 @@ function renderAlerts(list) {
     if ([...box.children].some((el) => el.dataset.key === text && !el.classList.contains('out'))) continue;
     const el = document.createElement('div'); el.className = 'alert'; el.dataset.key = text;
     el.style.setProperty('--c', col(c)); el.textContent = text; el.title = 'Show me';
-    el.onclick = () => { const card = $(CARD_FOR[tag]); if (card) { card.scrollIntoView({ behavior: REDUCE ? 'auto' : 'smooth', block: 'center' }); card.classList.remove('flash'); void card.offsetWidth; card.classList.add('flash'); } };
+    el.onclick = () => { const id = CARD_FOR[tag]; const card = $(id); if (card) { if (typeof window.activateCardTab === 'function') window.activateCardTab(id); card.scrollIntoView({ behavior: REDUCE ? 'auto' : 'smooth', block: 'center' }); card.classList.remove('flash'); void card.offsetWidth; card.classList.add('flash'); } };
     box.append(el);
   }
 }

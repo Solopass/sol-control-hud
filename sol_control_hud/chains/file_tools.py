@@ -230,17 +230,8 @@ def save_note(args: dict, ctx=None, policy: Policy | None = None) -> dict:
     front = {"made_by": MARKER, **(args.get("frontmatter") or {})}
     body = str(args.get("text") or "")
     text = "---\n" + yaml.safe_dump(front, sort_keys=False, allow_unicode=True).strip() + "\n---\n" + body.rstrip() + "\n"
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    try:
-        tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, p)  # atomic: Obsidian never sees a half-written note
-    except Exception:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    from ..paths import atomic_write_text
+    atomic_write_text(p, text, encoding="utf-8")  # atomic: Obsidian never sees a half-written note
     if ctx is not None:
         ctx.note(f"wrote {p}")
     return {"path": str(p)}
@@ -468,7 +459,7 @@ def sync_tasks(args: dict, ctx=None, policy: Policy | None = None) -> dict:
             before_mtime = p.stat().st_mtime_ns
             existing_text = p.read_bytes().decode("utf-8")
         except (OSError, UnicodeDecodeError):
-            pass
+            pass  # hygiene: ok (optional existing tasks file)
     eol = "\r\n" if "\r\n" in existing_text else "\n"
 
     existing_open = []

@@ -44,7 +44,6 @@ import hashlib
 import json
 import os
 import re
-import threading
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -611,16 +610,8 @@ def set_note_props(path: Path, props: dict, remove: tuple = ()) -> None:
         front = re.sub(rf"(?:\r?\n)?^{re.escape(key)}:[^\r\n]*", "", front, count=1, flags=re.M)
     new = text[:m.start(1)] + front + text[m.end(1):]
     if new != text:
-        tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        try:
-            tmp.write_text(new, encoding="utf-8", newline="")
-            os.replace(tmp, path)
-        except Exception:
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
+        from ..paths import atomic_write_text
+        atomic_write_text(path, new, encoding="utf-8", newline="")
 
 
 # ---------------------------------------------------------------- the result note

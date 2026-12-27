@@ -435,6 +435,7 @@ function jumpToCard(cardId) {
       packCards();
     }
   }
+  if (typeof window.activateCardTab === 'function') window.activateCardTab(cardId);
   const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
   el.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'center' });
   el.classList.remove('flash');

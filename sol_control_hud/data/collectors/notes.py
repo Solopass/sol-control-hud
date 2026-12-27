@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import os
-import threading
 import time
 import urllib.parse
 from pathlib import Path
@@ -263,18 +262,8 @@ def save_note_content(vault_name: str, rel_path: str, text: str) -> dict[str, An
         return {"ok": False, "why": "Only markdown (.md) files can be edited"}
 
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        # Atomic write via temp file in same directory
-        tmp_target = target.with_name(f"{target.stem}.{os.getpid()}.{threading.get_ident()}.tmp.md")
-        try:
-            tmp_target.write_text(text, encoding="utf-8")
-            tmp_target.replace(target)
-        except Exception:
-            try:
-                tmp_target.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
+        from ...paths import atomic_write_text
+        atomic_write_text(target, text, encoding="utf-8")
         _cache.pop(vault_name, None)
         return {"ok": True, "why": f"Saved {rel_path}", "size": len(text)}
     except Exception as e:
