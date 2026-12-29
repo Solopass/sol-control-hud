@@ -461,6 +461,11 @@ def test_remote_config_validation_and_build_cmd(tmp_path: Path, monkeypatch):
     assert 'NIC="enp4s0f0"' in cmd
     assert "ping -c1 -W1 192.0.2.1" in cmd
     assert "exec tail -n 0 -F" in cmd
+    # Auto-NIC mode must escape single quotes inside sh -c '...' (regression for bash quoting bug)
+    cmd_auto = net_diag._build_remote_start_cmd("192.0.2.1", "~/droptest.log", "")
+    assert "nohup sh -c '" in cmd_auto
+    assert "'\"'\"'" in cmd_auto
+    assert "awk '/default/" not in cmd_auto
 
 
 def test_shutdown_stops_remote_loop_and_empty_clock_stderr(tmp_path: Path, monkeypatch):

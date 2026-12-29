@@ -125,7 +125,8 @@ def _build_remote_start_cmd(router_ip: str, remote_log: str, remote_nic: str = "
     if remote_nic:
         nic_init = f'NIC="{remote_nic}"'
     else:
-        nic_init = "NIC=$(ip -4 route show default 2>/dev/null | awk '/default/ {print $5; exit}')"
+        # Avoid single quotes here: loop_body is wrapped in sh -c '...'
+        nic_init = 'NIC=$(ip -4 route show default 2>/dev/null | awk \x27$1=="default"{print $5; exit}\x27)'
     loop_body = (
         f'{nic_init}; '
         f'while true; do '
@@ -141,6 +142,8 @@ def _build_remote_start_cmd(router_ip: str, remote_log: str, remote_nic: str = "
     )
     # Stop any prior instance tracked by pidfile, start detached so SSH blips don't drop samples,
     # then tail live so the HUD sees every line in real time.
+    # Escape any single quotes inside loop_body so sh -c '...' parses cleanly on POSIX sh/bash.
+    safe_loop_body = loop_body.replace("'", "'\"'\"'")
     return (
         f'LOG={log_expr}; '
         f'if [ -f "{_REMOTE_PID_FILE}" ]; then '
@@ -150,7 +153,7 @@ def _build_remote_start_cmd(router_ip: str, remote_log: str, remote_nic: str = "
         f'rm -f "{_REMOTE_PID_FILE}"; fi; '
         f'touch "$LOG"; '
         f'echo "# droptest started $(date "+%F %T") log=$LOG router={router_ip}" >> "$LOG"; '
-        f'nohup sh -c \'{loop_body}\' >> "$LOG" 2>&1 </dev/null & '
+        f'nohup sh -c \'{safe_loop_body}\' >> "$LOG" 2>&1 </dev/null & '
         f'echo $! > "{_REMOTE_PID_FILE}"; '
         f'echo "# droptest started $(date "+%F %T") log=$LOG router={router_ip}"; '
         f'exec tail -n 0 -F "$LOG"'
