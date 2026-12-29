@@ -309,6 +309,49 @@ def do_action(self, action: str, target: str = "", body: dict | None = None) -> 
             self.collectors["linux_servers"].value = None
         _hub.log(f"linux_servers: {action} server={sid} -> {res.get('why')}")
         return res
+    if action in (
+        "netdiag_start_all", "netdiag_stop_all",
+        "netdiag_start_rc", "netdiag_stop_rc",
+        "netdiag_start_flight", "netdiag_stop_flight",
+        "netdiag_start_remote", "netdiag_stop_remote",
+        "netdiag_mark", "netdiag_open_md", "netdiag_open_logs", "netdiag_terminal",
+    ):
+        from .data.collectors import net_diag
+        b = body or {}
+        try:
+            interval_ms = int(b.get("interval_ms") or 1000)
+        except (TypeError, ValueError):
+            interval_ms = 1000
+        skip_pihole = bool(b.get("skip_pihole"))
+        if action == "netdiag_start_all":
+            res = net_diag.start_all(interval_ms=interval_ms, skip_pihole=skip_pihole)
+        elif action == "netdiag_stop_all":
+            res = net_diag.stop_target("all")
+        elif action == "netdiag_start_rc":
+            res = net_diag.start_root_cause(interval_ms=interval_ms, skip_pihole=skip_pihole)
+        elif action == "netdiag_stop_rc":
+            res = net_diag.stop_target("root_cause")
+        elif action == "netdiag_start_flight":
+            res = net_diag.start_flight()
+        elif action == "netdiag_stop_flight":
+            res = net_diag.stop_target("flight")
+        elif action == "netdiag_start_remote":
+            res = net_diag.start_remote()
+        elif action == "netdiag_stop_remote":
+            res = net_diag.stop_target("remote")
+        elif action == "netdiag_mark":
+            res = net_diag.bookmark()
+        elif action == "netdiag_open_md":
+            res = net_diag.open_md_report(str(b.get("file") or target or ""))
+        elif action == "netdiag_open_logs":
+            res = net_diag.open_logs_folder()
+        else:
+            res = net_diag.open_remote_terminal(str(b.get("mode") or target or "ssh"))
+        if hasattr(self, "collectors") and "net_diag" in self.collectors:
+            self.collectors["net_diag"].at = 0
+            self.collectors["net_diag"].value = None
+        _hub.log(f"net_diag: {action} -> {res.get('why')}")
+        return res
     if action in ("torlink_send", "torlink_open"):
         from . import torlink_bridge
         b = body or {}

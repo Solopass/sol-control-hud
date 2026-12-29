@@ -103,6 +103,7 @@ function render(p) {
   renderDisks(s);
   renderSecurity(p);
   renderNetwork(p);
+  renderNetDiag(p);
   renderLinuxServers(p);
   renderTorlink(p);
   renderSolPad(p);

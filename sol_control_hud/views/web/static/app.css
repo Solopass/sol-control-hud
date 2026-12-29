@@ -262,7 +262,7 @@ body:not(.opt-no-hover-lift):not(.layout-editing) .card:not(.ldragging):hover {
 .health-errors summary .dim { color:var(--dim); }
 .health-errors pre { white-space:pre-wrap; overflow-wrap:anywhere; max-height:220px; overflow:auto; font-size:11px; color:var(--dim); margin:4px 0 0; }
 .pill { font-size:11px; padding:2px 9px; border-radius:10px; border:1px solid currentColor; letter-spacing:.1em; }
-.pill.bad { color:var(--red); animation:pulse 1.4s ease-in-out infinite; } .pill.warn { color:var(--amber); } .pill.ok { color:var(--green); }
+.pill.bad { color:var(--red); animation:pulse 1.4s ease-in-out infinite; } .pill.warn { color:var(--amber); } .pill.ok { color:var(--green); } .pill.cyan { color:var(--cyan); }
 @keyframes pulse { 50% { opacity:.45; } }
 
 .seg { font-size:13px; margin:2px 0 6px; line-height:1.6; }
@@ -1606,6 +1606,10 @@ body.view-wide main.grid { grid-template-columns:repeat(auto-fill, minmax(330px,
 #c-servers .srv-list { display:flex; flex-direction:column; gap:10px; }
 #c-servers .srv-item { border:1px solid var(--border); border-radius:8px; padding:8px 10px; background:rgba(255,255,255,.02); }
 #c-servers .srv-head { display:flex; justify-content:space-between; align-items:flex-start; gap:8px; flex-wrap:wrap; }
+#c-servers .srv-title-btn { background:none; border:1px solid transparent; padding:1px 4px; margin:-1px -4px; border-radius:6px; color:inherit; font:inherit; text-align:left; cursor:pointer; display:inline-flex; align-items:center; gap:5px; flex-wrap:wrap; transition:border-color .15s, background .15s; }
+#c-servers .srv-title-btn:hover { background:rgba(255,255,255,.06); border-color:var(--cyan); }
+#c-servers .srv-title-btn:focus-visible { outline:2px solid var(--cyan); outline-offset:1px; }
+#c-servers .srv-title-btn:disabled { opacity:.6; cursor:wait; }
 #c-servers .srv-hacts { display:flex; gap:4px; flex-wrap:wrap; align-items:center; }
 #c-servers .srv-weblink { color:var(--text); text-decoration:none; display:inline-flex; align-items:center; border:1px solid var(--line); border-radius:9px; padding:2px 9px; font-size:11px; }
 #c-servers .srv-weblink:hover { border-color:var(--cyan); }
@@ -1624,6 +1628,43 @@ body.view-wide main.grid { grid-template-columns:repeat(auto-fill, minmax(330px,
 #c-servers .srv-login-val { background:rgba(0,0,0,.25); border:1px solid var(--border); border-radius:4px; padding:1px 6px; font-size:11px; }
 #c-servers .srv-out { margin-top:8px; border:1px solid var(--border); border-radius:6px; padding:6px 8px; background:rgba(0,0,0,.25); }
 #c-servers .srv-out-hdr { display:flex; justify-content:space-between; align-items:center; margin-bottom:4px; }
+
+/* Network Diagnostics card (c-netdiag) */
+#c-netdiag h2 { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+#c-netdiag .nd-hacts { margin-left:auto; display:inline-flex; align-items:center; gap:5px; flex-wrap:wrap; }
+#c-netdiag #ndInterval { font-size:11px; padding:2px 6px; border-radius:7px; }
+#c-netdiag .nd-skip { display:inline-flex; align-items:center; gap:3px; font-weight:400; text-transform:none; letter-spacing:0; cursor:pointer; }
+#c-netdiag .nd-quick { display:flex; gap:5px; flex-wrap:wrap; margin-bottom:8px; }
+#c-netdiag .nd-verdict { display:flex; flex-direction:column; gap:2px; padding:7px 10px; border-radius:8px; border:1px solid var(--line); background:rgba(255,255,255,.02); margin-bottom:8px; }
+#c-netdiag .nd-verdict.ok { border-color:color-mix(in srgb, var(--green) 45%, transparent); background:color-mix(in srgb, var(--green) 8%, transparent); }
+#c-netdiag .nd-verdict.warn { border-color:color-mix(in srgb, var(--amber) 45%, transparent); background:color-mix(in srgb, var(--amber) 8%, transparent); }
+#c-netdiag .nd-verdict.bad { border-color:color-mix(in srgb, var(--red) 50%, transparent); background:color-mix(in srgb, var(--red) 10%, transparent); }
+#c-netdiag .nd-watchers { display:flex; flex-direction:column; gap:5px; margin-bottom:8px; }
+#c-netdiag .nd-wrow { display:grid; grid-template-columns:8px 1fr auto; align-items:center; gap:8px; padding:5px 8px; border-radius:7px; border:1px solid var(--hair); background:rgba(255,255,255,.02); }
+#c-netdiag .nd-dot { width:7px; height:7px; border-radius:50%; display:inline-block; }
+#c-netdiag .nd-winfo { display:flex; align-items:baseline; gap:8px; flex-wrap:wrap; font-size:12px; }
+#c-netdiag .nd-live { display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; padding:7px 9px; border-radius:8px; border:1px solid var(--hair); background:var(--well); margin-bottom:8px; font-variant-numeric:tabular-nums; }
+#c-netdiag .nd-live-empty { margin-bottom:8px; }
+#c-netdiag .nd-metric { display:flex; flex-direction:column; font-size:11px; color:var(--dim); min-width:52px; }
+#c-netdiag .nd-metric b { font-size:12px; color:var(--text); }
+#c-netdiag .nd-cause { margin-left:auto; font-size:11px; font-weight:700; padding:2px 8px; border-radius:999px; border:1px solid var(--line); }
+#c-netdiag .nd-cause.ok { color:var(--green); border-color:color-mix(in srgb, var(--green) 45%, transparent); }
+#c-netdiag .nd-cause.warn { color:var(--amber); border-color:color-mix(in srgb, var(--amber) 45%, transparent); }
+#c-netdiag .nd-cause.bad { color:var(--red); border-color:color-mix(in srgb, var(--red) 50%, transparent); }
+#c-netdiag .nd-causes { display:flex; gap:5px; flex-wrap:wrap; margin-bottom:8px; }
+#c-netdiag .nd-chip { font-size:11px; padding:2px 7px; border-radius:999px; background:var(--badge); border:1px solid var(--line); color:var(--muted); }
+#c-netdiag .nd-chip b { color:var(--text); margin-left:3px; }
+#c-netdiag .nd-sub { display:flex; align-items:center; font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:.08em; color:var(--dim); margin:8px 0 4px; }
+#c-netdiag .nd-events { display:flex; flex-direction:column; gap:3px; max-height:140px; overflow-y:auto; }
+#c-netdiag .nd-ev { display:grid; grid-template-columns:86px 32px 1fr; gap:6px; font-size:11px; padding:2px 6px; border-radius:5px; background:rgba(255,255,255,.02); font-variant-numeric:tabular-nums; }
+#c-netdiag .nd-ev.bad { color:var(--red); }
+#c-netdiag .nd-ev.warn { color:var(--amber); }
+#c-netdiag .nd-ev.mark { color:var(--purple); }
+#c-netdiag .nd-src { font-weight:700; opacity:.8; }
+#c-netdiag .nd-etxt { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#c-netdiag .nd-files { display:flex; flex-direction:column; gap:3px; }
+#c-netdiag .nd-file { display:grid; grid-template-columns:1fr auto auto; align-items:center; gap:8px; font-size:12px; padding:3px 6px; border-radius:6px; border:1px solid var(--hair); }
+#c-netdiag .nd-fname { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-family:ui-monospace,Consolas,monospace; font-size:11px; }
 #c-servers .srv-pre { margin:0; font-size:11px; max-height:160px; overflow:auto; white-space:pre-wrap; word-break:break-word; }
 #c-servers .srv-pre.err { color:var(--red); }
 

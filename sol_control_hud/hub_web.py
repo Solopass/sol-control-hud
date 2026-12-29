@@ -60,6 +60,8 @@ def build_app(self):
     self.collectors["sol_pad"] = Cached(sol_pad.get_sol_pad_status, 5)
     from .data.collectors import linux_servers
     self.collectors["linux_servers"] = Cached(linux_servers.get_servers_status, 10)
+    from .data.collectors import net_diag
+    self.collectors["net_diag"] = Cached(net_diag.get_status, 2)
     self.collectors["top_procs"] = Cached(self._top_processes_payload, 4)   # one process scan per 4 s, however many tabs
     app = create_app(collectors=self.collectors)
     app.mount("/static", StaticFiles(directory=STATIC), name="static")

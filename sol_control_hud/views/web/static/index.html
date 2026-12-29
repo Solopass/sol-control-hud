@@ -708,6 +708,31 @@
     <div class="net-devs" id="netDevs"></div>
   </article>
 
+  <article class="card wide" id="c-netdiag">
+    <h2>
+      Network Diagnostics
+      <span class="pill" id="ndPill">…</span>
+      <span class="nd-hacts">
+        <select id="ndInterval" title="Root-cause capture rate" aria-label="Capture interval">
+          <option value="1000">1 Hz</option>
+          <option value="250">4 Hz</option>
+        </select>
+        <label class="nd-skip dim small" title="Skip probing Pi-hole"><input type="checkbox" id="ndSkipPihole"> Skip PH</label>
+        <button class="mini go" id="ndStartAllBtn" data-nd-act="netdiag_start_all" title="Start all recorders headless">▶ Start All</button>
+        <button class="mini danger" id="ndStopAllBtn" data-nd-act="netdiag_stop_all" title="Stop all running recorders" hidden>■ Stop All</button>
+        <button class="mini ghost" id="ndMarkBtn" data-nd-act="netdiag_mark" title="Bookmark disconnect + snapshot sockets" disabled>★ Bookmark</button>
+      </span>
+    </h2>
+    <div class="nd-quick">
+      <button class="mini ghost" data-nd-md="" title="Generate &amp; open the latest log as Markdown">📄 Latest MD</button>
+      <button class="mini ghost" data-nd-term="pihole_t" title="Open live Pi-hole queries (pihole -t)">Pi-hole live</button>
+      <button class="mini ghost" data-nd-term="ftl_log" title="Tail Pi-hole FTL.log">FTL.log</button>
+      <button class="mini ghost" data-nd-term="wan_ping" title="Open timestamped remote 8.8.8.8 ping">Remote ping</button>
+      <button class="mini ghost" data-nd-term="ssh" title="Open SSH shell on remote host">⌘ SSH</button>
+    </div>
+    <div id="ndBody"><div class="empty">loading…</div></div>
+  </article>
+
   <article class="card wide" id="c-servers">
     <h2>Linux Servers <span class="pill" id="srvPill">…</span> <button class="mini ghost" data-srv-act="server_refresh" data-srv="" title="Refresh server status now" style="margin-left:auto">⟳</button></h2>
     <div class="srv-list" id="srvList"><div class="empty">loading…</div></div>
@@ -1009,6 +1034,7 @@
 <script src="/static/app/ai.js"></script>
 <script src="/static/app/chains-render.js"></script>
 <script src="/static/app/network.js"></script>
+<script src="/static/app/netdiag.js"></script>
 <script src="/static/app/deck.js"></script>
 <script src="/static/app/inbox.js"></script>
 <script src="/static/app/security.js"></script>
