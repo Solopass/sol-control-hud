@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import os
 import re
 import subprocess
+import tempfile
 import threading
 import time
 from collections import Counter
@@ -30,8 +32,10 @@ _REMOTE_PING_RE = re.compile(r"^\[(\d+(?:\.\d+)?)\]\s*(.+)$")
 _TIME_PREFIX_RE = re.compile(r"^(\d{2}:\d{2}:\d{2})(?:\.(\d{1,3}))?$")
 _FLIGHT_LINE_RE = re.compile(r"^\[(\d{2}:\d{2}:\d{2})\]\s+([A-Z_]+)\s*(.*)$")
 _CSV_DATE_RE = re.compile(r"root_cause_log_(\d{8})_\d{6}\.csv$", re.IGNORECASE)
+_SSH_TARGET_RE = re.compile(r"^[A-Za-z0-9._@:\[\]-]+$")
 
 _lock = threading.Lock()
+_cache_lock = threading.Lock()
 _procs: dict[str, dict] = {}
 _last_errors: dict[str, str] = {}
 _csv_cache: dict[str, tuple[int, int, dict]] = {}
@@ -48,8 +52,9 @@ def load_config() -> dict:
         return {}
 
 
-def _scripts_dir(cfg: dict) -> Path:
-    return Path(str(cfg.get("scripts_dir") or ""))
+def _scripts_dir(cfg: dict) -> Path | None:
+    raw = str(cfg.get("scripts_dir") or "").strip()
+    return Path(raw) if raw else None
 
 
 def _log_dir(cfg: dict) -> Path:
@@ -57,11 +62,28 @@ def _log_dir(cfg: dict) -> Path:
     if raw:
         return Path(raw)
     sd = _scripts_dir(cfg)
-    return sd / "logs" if str(sd) else DATA_DIR / "net-diag-logs"
+    return sd / "logs" if sd is not None else DATA_DIR / "net-diag-logs"
 
 
 def _control_path(cfg: dict, name: str) -> Path:
     return _log_dir(cfg) / name
+
+
+def _valid_ssh_target(target: str) -> bool:
+    return bool(target) and not target.startswith("-") and bool(_SSH_TARGET_RE.fullmatch(target))
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _close_entry_fh(entry: dict) -> None:
@@ -106,8 +128,9 @@ def _safe_int(val: str | None) -> int | None:
     if not s:
         return None
     try:
-        return int(float(s))
-    except ValueError:
+        f = float(s)
+        return int(f) if math.isfinite(f) else None
+    except (ValueError, OverflowError):
         return None
 
 
@@ -118,7 +141,8 @@ def _safe_float(val: str | None) -> float | None:
     if not s:
         return None
     try:
-        return float(s)
+        f = float(s)
+        return f if math.isfinite(f) else None
     except ValueError:
         return None
 
@@ -138,17 +162,23 @@ def _list_recent_logs(log_dir: Path, limit: int = 12) -> list[dict]:
         return []
     items: list[dict] = []
     try:
-        candidates = [
-            p for p in log_dir.iterdir()
-            if p.is_file() and p.suffix.lower() in (".csv", ".log", ".md") and not p.name.startswith(".hud_")
-        ]
-        candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-        for p in candidates[:limit]:
-            st = p.stat()
-            kind = "root_cause" if p.name.startswith("root_cause_log_") and p.suffix == ".csv" else (
-                "flight" if p.name.startswith("flight_recorder_") and p.suffix == ".log" else (
-                    "remote" if p.name.startswith("remote_wan_drops_") and p.suffix == ".log" else (
-                        "report" if p.suffix == ".md" else "other"
+        entries: list[tuple[Path, os.stat_result]] = []
+        for p in log_dir.iterdir():
+            if p.suffix.lower() not in (".csv", ".log", ".md") or p.name.startswith(".hud_"):
+                continue
+            try:
+                if not p.is_file():
+                    continue
+                entries.append((p, p.stat()))
+            except OSError:
+                continue
+        entries.sort(key=lambda pair: pair[1].st_mtime, reverse=True)
+        for p, st in entries[:limit]:
+            suf = p.suffix.lower()
+            kind = "root_cause" if p.name.startswith("root_cause_log_") and suf == ".csv" else (
+                "flight" if p.name.startswith("flight_recorder_") and suf == ".log" else (
+                    "remote" if p.name.startswith("remote_wan_drops_") and suf == ".log" else (
+                        "report" if suf == ".md" else "other"
                     )
                 )
             )
@@ -157,7 +187,7 @@ def _list_recent_logs(log_dir: Path, limit: int = 12) -> list[dict]:
                 "kind": kind,
                 "size_kb": round(st.st_size / 1024.0, 1),
                 "mtime": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
-                "has_md": (p.with_suffix(".md")).is_file() if p.suffix != ".md" else True,
+                "has_md": (p.with_suffix(".md")).is_file() if suf != ".md" else True,
             })
     except OSError:
         _swallowed("net_diag._list_recent_logs")
@@ -194,12 +224,13 @@ def _parse_hhmmss_to_day_s(ts_str: str) -> float | None:
 def parse_root_cause_csv(path: Path | None, max_events: int = 20) -> dict:
     """Parse latest metrics, cause counts, bookmarks, and anomaly rows from a root_cause CSV."""
     if not path or not path.is_file():
-        return {"file": None, "date": None, "samples": 0, "latest": None, "causes": {}, "bookmarks": [], "anomalies": [], "drop_rows": []}
+        return {"file": None, "date": None, "samples": 0, "latest": None, "causes": {}, "bookmarks": [], "anomalies": [], "drop_rows": [], "history": []}
 
     cache_key = f"{path}|{max_events}"
     try:
         st = path.stat()
-        cached = _csv_cache.get(cache_key)
+        with _cache_lock:
+            cached = _csv_cache.get(cache_key)
         if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
             return cached[2]
     except OSError:
@@ -279,9 +310,10 @@ def parse_root_cause_csv(path: Path | None, max_events: int = 20) -> dict:
         "history": history[-40:],
     }
     if st is not None:
-        if len(_csv_cache) > 16:
-            _csv_cache.clear()
-        _csv_cache[cache_key] = (st.st_mtime_ns, st.st_size, result)
+        with _cache_lock:
+            if len(_csv_cache) > 16:
+                _csv_cache.clear()
+            _csv_cache[cache_key] = (st.st_mtime_ns, st.st_size, result)
     return result
 
 
@@ -301,7 +333,7 @@ def parse_flight_log(path: Path | None, max_events: int = 20) -> dict:
 def parse_remote_drops(path: Path | None, max_events: int = 20) -> dict:
     """Parse `ping -D` non-reply lines written to remote_wan_drops_*.log."""
     if not path or not path.is_file():
-        return {"file": None, "events": []}
+        return {"file": None, "events": [], "total": 0}
     events: list[dict] = []
     for line in _read_tail_lines(path, max_lines=300):
         s = line.strip()
@@ -322,7 +354,7 @@ def parse_remote_drops(path: Path | None, max_events: int = 20) -> dict:
             })
         except (ValueError, OSError):
             continue
-    return {"file": path.name, "events": events[-max_events:]}
+    return {"file": path.name, "events": events[-max_events:], "total": len(events)}
 
 
 def compute_verdict(rc_data: dict, remote_data: dict, window_s: float = 2.5) -> dict:
@@ -404,7 +436,7 @@ def _build_markdown_report(path: Path, cfg: dict, log_dir: Path) -> str:
 
     if path.name.startswith("root_cause_log_") and path.suffix.lower() == ".csv":
         rc = parse_root_cause_csv(path, max_events=50)
-        rem_path = _latest_file(log_dir, "remote_wan_drops_*.log")
+        rem_path = (_latest_file(log_dir, f"remote_wan_drops_{rc['date']}_*.log") if rc.get("date") else None) or _latest_file(log_dir, "remote_wan_drops_*.log")
         rem = parse_remote_drops(rem_path, max_events=50) if rem_path else {"file": None, "events": []}
         verdict = compute_verdict(rc, rem)
         lines += [
@@ -437,13 +469,14 @@ def _build_markdown_report(path: Path, cfg: dict, log_dir: Path) -> str:
                 "| Time | GW (ms) | Pi-hole (ms) | DNS (ms) | 1.1.1.1 | 8.8.8.8 | Rx/Tx Mbps | Cause |",
                 "|---|---:|---:|---:|---:|---:|---:|---|",
             ]
+            esc_md = lambda s: str(s).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
             for a in rc["anomalies"]:
                 fmt = lambda v: "DROP" if v == -1 else ("REFUSED" if v == -2 else ("skip" if v == -99 else ("–" if v is None else str(v))))
                 rx = f"{a['rx_mbps']:.1f}" if a.get("rx_mbps") is not None else "0.0"
                 tx = f"{a['tx_mbps']:.1f}" if a.get("tx_mbps") is not None else "0.0"
                 lines.append(
                     f"| `{a['ts']}` | {fmt(a['router_ms'])} | {fmt(a['pihole_ms'])} | {fmt(a['dns_ms'])} "
-                    f"| {fmt(a['cf_ms'])} | {fmt(a['google_ms'])} | {rx}/{tx} | `{a['cause']}` |"
+                    f"| {fmt(a['cf_ms'])} | {fmt(a['google_ms'])} | {rx}/{tx} | `{esc_md(a['cause'])}` |"
                 )
         else:
             lines.append("No drops or spikes logged.")
@@ -451,18 +484,20 @@ def _build_markdown_report(path: Path, cfg: dict, log_dir: Path) -> str:
         fl = parse_flight_log(path, max_events=120)
         lines += [f"- **Source Log:** `{path}`", f"- **Events Shown:** {len(fl['events'])}", "", "## Events", ""]
         if fl["events"]:
+            esc_md = lambda s: str(s).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
             lines += ["| Time | Kind | Detail |", "|---|---|---|"]
             for e in fl["events"]:
-                lines.append(f"| `{e['ts']}` | `{e['kind']}` | {e['detail']} |")
+                lines.append(f"| `{e['ts']}` | `{e['kind']}` | {esc_md(e['detail'])} |")
         else:
             lines.append("No flight-recorder anomalies logged.")
     elif path.name.startswith("remote_wan_drops_"):
         rem = parse_remote_drops(path, max_events=120)
         lines += [f"- **Source Log:** `{path}`", f"- **Events Shown:** {len(rem['events'])}", "", "## Remote WAN Drops", ""]
         if rem["events"]:
+            esc_md = lambda s: str(s).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
             lines += ["| Time | Detail |", "|---|---|"]
             for e in rem["events"]:
-                lines.append(f"| `{e['ts']}` | {e['detail']} |")
+                lines.append(f"| `{e['ts']}` | {esc_md(e['detail'])} |")
         else:
             lines.append("No remote drops logged.")
     else:
@@ -496,6 +531,8 @@ def get_status() -> dict:
             }
             for k, v in _procs.items()
         }
+        errors = dict(_last_errors)
+        last_mark_at = _last_mark_at
 
     rc_file = _latest_file(log_dir, "root_cause_log_*.csv")
     fl_file = _latest_file(log_dir, "flight_recorder_*.log")
@@ -516,7 +553,7 @@ def get_status() -> dict:
         "running": running,
         "any_running": any(running.values()),
         "meta": proc_meta,
-        "errors": dict(_last_errors),
+        "errors": errors,
         "root_cause": {
             "file": rc_data["file"],
             "samples": rc_data["samples"],
@@ -530,11 +567,11 @@ def get_status() -> dict:
         "remote": {
             "file": rem_data["file"],
             "events": rem_data["events"][-10:],
-            "count": len(rem_data["events"]),
+            "count": rem_data.get("total", len(rem_data["events"])),
         },
         "verdict": verdict,
         "files": _list_recent_logs(log_dir, limit=12),
-        "last_mark_at": _last_mark_at,
+        "last_mark_at": last_mark_at,
     }
 
 
@@ -543,17 +580,24 @@ def start_root_cause(interval_ms: int = 1000, skip_pihole: bool = False) -> dict
     cfg = load_config()
     if not cfg:
         return {"ok": False, "why": "data/net-diag.json is not configured"}
-    script = _scripts_dir(cfg) / "monitor_root_cause.ps1"
+    sd = _scripts_dir(cfg)
+    if sd is None:
+        return {"ok": False, "why": "scripts_dir is not configured in data/net-diag.json"}
+    script = sd / "monitor_root_cause.ps1"
     if not script.is_file():
         return {"ok": False, "why": f"missing {script}"}
 
     log_dir = _log_dir(cfg)
-    log_dir.mkdir(parents=True, exist_ok=True)
-    interval_ms = max(250, min(5000, int(interval_ms or 1000)))
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return {"ok": False, "why": f"failed to create log dir: {exc}"}
+    try:
+        interval_ms = max(250, min(5000, int(interval_ms or 1000)))
+    except (TypeError, ValueError):
+        interval_ms = 1000
     stop_file = _control_path(cfg, ".hud_rc.stop")
     mark_file = _control_path(cfg, ".hud_rc.mark")
-    stop_file.unlink(missing_ok=True)
-    mark_file.unlink(missing_ok=True)
 
     cmd = [
         "powershell.exe",
@@ -572,6 +616,11 @@ def start_root_cause(interval_ms: int = 1000, skip_pihole: bool = False) -> dict
     with _lock:
         if _is_alive("root_cause"):
             return {"ok": True, "why": "root-cause recorder already running"}
+        for ctl in (stop_file, mark_file):
+            try:
+                ctl.unlink(missing_ok=True)
+            except OSError:
+                _swallowed("net_diag.start_root_cause.unlink")
         _last_errors.pop("root_cause", None)
         try:
             proc = subprocess.Popen(
@@ -596,14 +645,19 @@ def start_flight() -> dict:
     cfg = load_config()
     if not cfg:
         return {"ok": False, "why": "data/net-diag.json is not configured"}
-    script = _scripts_dir(cfg) / "monitor_flight_recorder.ps1"
+    sd = _scripts_dir(cfg)
+    if sd is None:
+        return {"ok": False, "why": "scripts_dir is not configured in data/net-diag.json"}
+    script = sd / "monitor_flight_recorder.ps1"
     if not script.is_file():
         return {"ok": False, "why": f"missing {script}"}
 
     log_dir = _log_dir(cfg)
-    log_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return {"ok": False, "why": f"failed to create log dir: {exc}"}
     stop_file = _control_path(cfg, ".hud_fr.stop")
-    stop_file.unlink(missing_ok=True)
 
     cmd = [
         "powershell.exe",
@@ -617,6 +671,10 @@ def start_flight() -> dict:
     with _lock:
         if _is_alive("flight"):
             return {"ok": True, "why": "flight recorder already running"}
+        try:
+            stop_file.unlink(missing_ok=True)
+        except OSError:
+            _swallowed("net_diag.start_flight.unlink")
         _last_errors.pop("flight", None)
         try:
             proc = subprocess.Popen(
@@ -640,9 +698,14 @@ def start_remote() -> dict:
     ssh_target = str(cfg.get("ssh_target") or "").strip()
     if not ssh_target:
         return {"ok": False, "why": "ssh_target not configured in data/net-diag.json"}
+    if not _valid_ssh_target(ssh_target):
+        return {"ok": False, "why": "invalid ssh_target in data/net-diag.json"}
 
     log_dir = _log_dir(cfg)
-    log_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return {"ok": False, "why": f"failed to create log dir: {exc}"}
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     out_file = log_dir / f"remote_wan_drops_{ts}.log"
 
@@ -655,7 +718,7 @@ def start_remote() -> dict:
             f = out_file.open("a", encoding="utf-8", buffering=1)
             f.write(f"# remote_wan_drops started {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
             cmd = [
-                "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4",
+                "ssh", "-tt", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4",
                 "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
                 ssh_target,
                 "ping -D -i 0.5 8.8.8.8 | grep --line-buffered -v 'bytes from'",
@@ -685,6 +748,27 @@ def start_remote() -> dict:
             return {"ok": False, "why": f"failed to start remote watcher: {exc}"}
 
 
+def _kill_proc_tree(proc) -> None:
+    pid = getattr(proc, "pid", None)
+    if os.name == "nt" and isinstance(pid, int) and pid > 0:
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(pid)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+                creationflags=_CREATE_NO_WINDOW,
+            )
+            return
+        except Exception:
+            _swallowed("net_diag._kill_proc_tree")
+    try:
+        proc.kill()
+    except Exception:
+        _swallowed("net_diag._kill_proc_tree.kill")
+
+
 def _stop_one(key: str, stop_file: Path | None = None, wait_s: float = 3.0) -> bool:
     with _lock:
         entry = _procs.get(key)
@@ -696,19 +780,23 @@ def _stop_one(key: str, stop_file: Path | None = None, wait_s: float = 3.0) -> b
         try:
             stop_file.write_text("stop", encoding="utf-8")
         except OSError:
-            pass
+            _swallowed("net_diag._stop_one.write_stop")
     if proc is not None and proc.poll() is None:
-        try:
-            proc.wait(timeout=wait_s)
-        except subprocess.TimeoutExpired:
+        graceful_done = False
+        if stop_file and wait_s > 0:
+            try:
+                proc.wait(timeout=wait_s)
+                graceful_done = True
+            except subprocess.TimeoutExpired:
+                graceful_done = False
+        if not graceful_done and proc.poll() is None:
             try:
                 proc.terminate()
                 proc.wait(timeout=1.5)
             except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+                _kill_proc_tree(proc)
+            if proc.poll() is None:
+                _kill_proc_tree(proc)
     if stop_file:
         try:
             stop_file.unlink(missing_ok=True)
@@ -719,6 +807,22 @@ def _stop_one(key: str, stop_file: Path | None = None, wait_s: float = 3.0) -> b
         if popped:
             _close_entry_fh(popped)
     return True
+
+
+def shutdown() -> None:
+    """Stop any active headless recorders during HUD shutdown so no child processes are orphaned."""
+    with _lock:
+        if not _procs:
+            return
+        active_keys = list(_procs.keys())
+    cfg = load_config()
+    for key in active_keys:
+        stop_file = None
+        if cfg and key == "root_cause":
+            stop_file = _control_path(cfg, ".hud_rc.stop")
+        elif cfg and key == "flight":
+            stop_file = _control_path(cfg, ".hud_fr.stop")
+        _stop_one(key, stop_file, wait_s=1.0 if stop_file else 0.0)
 
 
 def stop_target(target: str) -> dict:
@@ -734,7 +838,7 @@ def stop_target(target: str) -> dict:
         if _stop_one("flight", _control_path(cfg, ".hud_fr.stop")):
             stopped.append("flight")
     if t in ("remote", "all"):
-        if _stop_one("remote", None, wait_s=0.4):
+        if _stop_one("remote", None, wait_s=0.0):
             stopped.append("remote")
     if not stopped:
         return {"ok": True, "why": f"{t} was not running"}
@@ -751,7 +855,7 @@ def stop_target(target: str) -> dict:
             try:
                 text = _build_markdown_report(auto_target, cfg, log_dir)
                 md_path = auto_target.with_suffix(".md")
-                md_path.write_text(text, encoding="utf-8")
+                _write_text_atomic(md_path, text)
                 msg += f" · saved {md_path.name}"
             except OSError:
                 _swallowed("net_diag.stop_target.auto_md")
@@ -766,10 +870,12 @@ def start_all(interval_ms: int = 1000, skip_pihole: bool = False) -> dict:
     ok = ok and bool(r1.get("ok"))
     r2 = start_flight()
     msgs.append(r2.get("why", ""))
+    ok = ok and bool(r2.get("ok"))
     cfg = load_config()
     if cfg.get("ssh_target"):
         r3 = start_remote()
         msgs.append(r3.get("why", ""))
+        ok = ok and bool(r3.get("ok"))
     return {"ok": ok, "why": " · ".join(m for m in msgs if m)}
 
 
@@ -778,16 +884,18 @@ def bookmark() -> dict:
     cfg = load_config()
     if not cfg:
         return {"ok": False, "why": "data/net-diag.json is not configured"}
+    with _lock:
+        if not _is_alive("root_cause"):
+            return {"ok": False, "why": "root-cause recorder is not running"}
     now_str = datetime.now().strftime("%H:%M:%S.%f")[:-3]
-    _last_mark_at = now_str
-    _mark_count_session += 1
-    if _is_alive("root_cause"):
-        try:
-            _control_path(cfg, ".hud_rc.mark").write_text(now_str, encoding="utf-8")
-            return {"ok": True, "why": f"bookmarked {now_str} (socket snapshot queued)"}
-        except OSError as exc:
-            return {"ok": False, "why": f"could not write bookmark trigger: {exc}"}
-    return {"ok": False, "why": "root-cause recorder is not running"}
+    try:
+        _control_path(cfg, ".hud_rc.mark").write_text(now_str, encoding="utf-8")
+    except OSError as exc:
+        return {"ok": False, "why": f"could not write bookmark trigger: {exc}"}
+    with _lock:
+        _last_mark_at = now_str
+        _mark_count_session += 1
+    return {"ok": True, "why": f"bookmarked {now_str} (socket snapshot queued)"}
 
 
 def open_md_report(filename: str = "") -> dict:
@@ -802,8 +910,13 @@ def open_md_report(filename: str = "") -> dict:
     if filename:
         safe_name = Path(filename).name
         cand = log_dir / safe_name
-        if cand.is_file() and cand.resolve().parent == log_dir.resolve():
-            target = cand
+        try:
+            if cand.is_file() and cand.resolve().parent == log_dir.resolve():
+                target = cand
+        except OSError:
+            target = None
+        if target is None:
+            return {"ok": False, "why": f"log file not found: {safe_name}"}
     if target is None:
         target = _latest_file(log_dir, "root_cause_log_*.csv") or _latest_file(log_dir, "flight_recorder_*.log")
     if target is None:
@@ -811,12 +924,15 @@ def open_md_report(filename: str = "") -> dict:
 
     if target.suffix.lower() == ".md":
         md_path = target
-        text = target.read_text(encoding="utf-8", errors="replace")
+        try:
+            text = target.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            return {"ok": False, "why": f"failed to read report: {exc}"}
     else:
         text = _build_markdown_report(target, cfg, log_dir)
         md_path = target.with_suffix(".md")
         try:
-            md_path.write_text(text, encoding="utf-8")
+            _write_text_atomic(md_path, text)
         except OSError as exc:
             return {"ok": False, "why": f"failed to save report: {exc}"}
 
@@ -834,8 +950,8 @@ def open_logs_folder() -> dict:
     if not cfg:
         return {"ok": False, "why": "data/net-diag.json is not configured"}
     log_dir = _log_dir(cfg)
-    log_dir.mkdir(parents=True, exist_ok=True)
     try:
+        log_dir.mkdir(parents=True, exist_ok=True)
         os.startfile(str(log_dir))  # type: ignore[attr-defined]
         return {"ok": True, "why": f"opened {log_dir}"}
     except OSError as exc:
@@ -847,6 +963,8 @@ def open_remote_terminal(mode: str = "ssh") -> dict:
     ssh_target = str(cfg.get("ssh_target") or "").strip()
     if not ssh_target:
         return {"ok": False, "why": "ssh_target not configured in data/net-diag.json"}
+    if not _valid_ssh_target(ssh_target):
+        return {"ok": False, "why": "invalid ssh_target in data/net-diag.json"}
     remote_cmds = {
         "ssh": "echo Connected to $(hostname); exec bash",
         "pihole_t": "sudo pihole -t",

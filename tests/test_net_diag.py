@@ -158,3 +158,183 @@ def test_history_and_auto_md_on_stop(tmp_path: Path, monkeypatch):
     assert res["ok"] is True
     assert "saved root_cause_log_20261229_080500.md" in res["why"]
     assert csv_path.with_suffix(".md").is_file()
+
+
+def test_log_dir_fallback_and_non_finite_numbers(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(net_diag, "DATA_DIR", tmp_path)
+    assert net_diag._log_dir({}) == tmp_path / "net-diag-logs"
+    assert net_diag._log_dir({"scripts_dir": "  "}) == tmp_path / "net-diag-logs"
+
+    assert net_diag._safe_int("inf") is None
+    assert net_diag._safe_int("nan") is None
+    assert net_diag._safe_float("inf") is None
+    assert net_diag._safe_float("nan") is None
+    assert net_diag._safe_int("12.9") == 12
+    assert net_diag._safe_float("3.5") == 3.5
+
+
+def test_bookmark_does_not_mutate_last_mark_when_stopped(tmp_path: Path, monkeypatch):
+    _write_cfg(tmp_path, monkeypatch)
+    monkeypatch.setattr(net_diag, "_last_mark_at", "")
+    with net_diag._lock:
+        net_diag._procs.pop("root_cause", None)
+    res = net_diag.bookmark()
+    assert res["ok"] is False
+    assert net_diag._last_mark_at == ""
+
+
+def test_start_root_cause_preserves_mark_when_already_running(tmp_path: Path, monkeypatch):
+    log_dir = _write_cfg(tmp_path, monkeypatch)
+    (tmp_path / "monitor_root_cause.ps1").write_text("# dummy\n", encoding="utf-8")
+    mark_file = log_dir / ".hud_rc.mark"
+    mark_file.write_text("08:00:01.000", encoding="utf-8")
+
+    class _AliveProc:
+        def poll(self):
+            return None
+
+    with net_diag._lock:
+        net_diag._procs["root_cause"] = {"proc": _AliveProc()}
+    try:
+        res = net_diag.start_root_cause()
+        assert res["ok"] is True
+        assert "already running" in res["why"]
+        assert mark_file.is_file()
+    finally:
+        with net_diag._lock:
+            net_diag._procs.pop("root_cause", None)
+
+
+def test_open_md_report_escapes_pipes_and_rejects_missing_explicit_file(tmp_path: Path, monkeypatch):
+    log_dir = _write_cfg(tmp_path, monkeypatch)
+    csv_path = log_dir / "root_cause_log_20261229_081000.csv"
+    csv_path.write_text(
+        "Timestamp,Router_ms,Pihole_ms,Dns_ms,Cloudflare_ms,Google_ms,Rx_Mbps,Tx_Mbps,Cause\n"
+        "08:10:02.100,1,-1,-1,-1,-1,0.0,0.0,PIHOLE_DROP|WAN_BOTH_LOSS\n",
+        encoding="utf-8",
+    )
+    res = net_diag.open_md_report(csv_path.name)
+    assert res["ok"] is True
+    assert r"PIHOLE_DROP\|WAN_BOTH_LOSS" in res["markdown"]
+
+    missing = net_diag.open_md_report("does_not_exist.csv")
+    assert missing["ok"] is False
+    traversal = net_diag.open_md_report("../net-diag.json")
+    assert traversal["ok"] is False
+
+
+def test_invalid_ssh_target_rejected(tmp_path: Path, monkeypatch):
+    _write_cfg(tmp_path, monkeypatch, ssh_target="-oProxyCommand=calc")
+    assert net_diag.start_remote()["ok"] is False
+    assert net_diag.open_remote_terminal("ssh")["ok"] is False
+
+    _write_cfg(tmp_path, monkeypatch, ssh_target="user@host & calc")
+    assert net_diag.start_remote()["ok"] is False
+    assert net_diag.open_remote_terminal("ssh")["ok"] is False
+
+
+def test_shutdown_stops_active_procs(tmp_path: Path, monkeypatch):
+    _write_cfg(tmp_path, monkeypatch)
+    terminated = []
+
+    class _FakeRunningProc:
+        pid = None
+        def __init__(self):
+            self._rc = None
+        def poll(self):
+            return self._rc
+        def terminate(self):
+            terminated.append(True)
+            self._rc = 0
+        def wait(self, timeout=None):
+            return 0
+
+    with net_diag._lock:
+        net_diag._procs["remote"] = {"proc": _FakeRunningProc()}
+    net_diag.shutdown()
+    assert terminated == [True]
+    with net_diag._lock:
+        assert "remote" not in net_diag._procs
+
+
+def test_parse_remote_drops_tracks_total_beyond_max_events(tmp_path: Path):
+    rem = tmp_path / "remote_wan_drops_20261229_080000.log"
+    epoch = datetime(2026, 12, 29, 8, 0, 2).timestamp()
+    lines = [f"[{epoch + i:.6f}] no answer yet for icmp_seq={i}" for i in range(25)]
+    rem.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    parsed = net_diag.parse_remote_drops(rem, max_events=10)
+    assert len(parsed["events"]) == 10
+    assert parsed["total"] == 25
+
+
+def test_start_all_propagates_flight_and_remote_failures(tmp_path: Path, monkeypatch):
+    _write_cfg(tmp_path, monkeypatch, ssh_target="user@192.0.2.2")
+    monkeypatch.setattr(net_diag, "start_root_cause", lambda **kw: {"ok": True, "why": "rc ok"})
+    monkeypatch.setattr(net_diag, "start_flight", lambda: {"ok": False, "why": "flight missing"})
+    monkeypatch.setattr(net_diag, "start_remote", lambda: {"ok": True, "why": "remote ok"})
+    res = net_diag.start_all()
+    assert res["ok"] is False
+    assert "flight missing" in res["why"]
+
+    monkeypatch.setattr(net_diag, "start_flight", lambda: {"ok": True, "why": "flight ok"})
+    monkeypatch.setattr(net_diag, "start_remote", lambda: {"ok": False, "why": "remote failed"})
+    res2 = net_diag.start_all()
+    assert res2["ok"] is False
+    assert "remote failed" in res2["why"]
+
+
+def test_start_root_cause_handles_mkdir_oserror(tmp_path: Path, monkeypatch):
+    _write_cfg(tmp_path, monkeypatch)
+    (tmp_path / "monitor_root_cause.ps1").write_text("# dummy\n", encoding="utf-8")
+    blocking_file = tmp_path / "not_a_dir"
+    blocking_file.write_text("x", encoding="utf-8")
+    _write_cfg(tmp_path, monkeypatch, log_dir=str(blocking_file / "child"))
+    res = net_diag.start_root_cause()
+    assert res["ok"] is False
+    assert "failed to create log dir" in res["why"]
+
+
+def test_open_md_report_matches_same_date_remote_log_and_empty_csv_schema(tmp_path: Path, monkeypatch):
+    assert net_diag.parse_root_cause_csv(None)["history"] == []
+    log_dir = _write_cfg(tmp_path, monkeypatch)
+    old_csv = log_dir / "root_cause_log_20261228_080000.csv"
+    old_csv.write_text(
+        "Timestamp,Router_ms,Pihole_ms,Dns_ms,Cloudflare_ms,Google_ms,Rx_Mbps,Tx_Mbps,Cause\n"
+        "08:00:02.100,-1,-1,-1,-1,-1,0.0,0.0,WAN_BOTH_LOSS\n",
+        encoding="utf-8",
+    )
+    old_epoch = datetime(2026, 12, 28, 8, 0, 2).timestamp()
+    (log_dir / "remote_wan_drops_20261228_080000.log").write_text(
+        f"[{old_epoch:.6f}] no answer yet for icmp_seq=1\n",
+        encoding="utf-8",
+    )
+    # Newer remote log from the next day should NOT shadow the matching 20261228 remote log
+    (log_dir / "remote_wan_drops_20261229_080000.log").write_text("# clean\n", encoding="utf-8")
+
+    res = net_diag.open_md_report(old_csv.name)
+    assert res["ok"] is True
+    assert "Router / modem / ISP" in res["markdown"]
+
+
+def test_start_remote_uses_pty_flag(tmp_path: Path, monkeypatch):
+    _write_cfg(tmp_path, monkeypatch, ssh_target="user@192.0.2.2")
+    captured = []
+
+    class _FakeProc:
+        def poll(self):
+            return None
+
+    def _fake_popen(cmd, **kw):
+        captured.append(cmd)
+        return _FakeProc()
+
+    monkeypatch.setattr(net_diag.subprocess, "Popen", _fake_popen)
+    try:
+        res = net_diag.start_remote()
+        assert res["ok"] is True
+        assert captured and captured[0][:2] == ["ssh", "-tt"]
+    finally:
+        with net_diag._lock:
+            entry = net_diag._procs.pop("remote", None)
+            if entry:
+                net_diag._close_entry_fh(entry)

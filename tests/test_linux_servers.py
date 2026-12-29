@@ -181,3 +181,32 @@ def test_open_moonlight_launches_client(monkeypatch, tmp_path):
     res = linux_servers.open_moonlight("lynn")
     assert res["ok"] is True
     assert launched == ["192.168.0.45"]
+
+
+def test_open_moonlight_popos_delegates_to_sol_pad(monkeypatch, tmp_path):
+    from sol_control_hud.data.collectors import sol_pad
+
+    (tmp_path / "linux-servers.json").write_text(
+        json.dumps({"servers": [{"id": "popos", "name": "Pop!_OS", "role": "Media · Jellyfin · Moonlight", "ip": "192.168.0.224", "moonlight": True}]}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(linux_servers, "DATA_DIR", tmp_path)
+    called = []
+    monkeypatch.setattr(sol_pad, "open_popos_rdp", lambda: called.append(True) or {"ok": True, "why": "opened Moonlight -> popos.lan"})
+
+    res = linux_servers.open_moonlight("popos")
+    assert res["ok"] is True
+    assert called == [True]
+    assert "Moonlight" in res["why"]
+
+
+def test_run_quick_command_rejects_when_commands_empty(monkeypatch, tmp_path):
+    (tmp_path / "linux-servers.json").write_text(
+        json.dumps({"servers": [{"id": "n100", "name": "N100", "ssh_target": "admin@192.168.0.238", "commands": []}]}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(linux_servers, "DATA_DIR", tmp_path)
+    res = linux_servers.run_quick_command("n100", "spark_tps")
+    assert res["ok"] is False
+    assert "not enabled" in res["why"]
+

@@ -347,7 +347,7 @@ def run_quick_command(server_id: str, cmd_id: str) -> dict:
     if not srv:
         return {"ok": False, "why": f"unknown server: {server_id}"}
     allowed = srv.get("commands") or []
-    if allowed and cmd_id not in allowed:
+    if cmd_id not in allowed:
         return {"ok": False, "why": f"{cmd_id} is not enabled for {srv.get('name', server_id)}"}
     label, remote_cmd = COMMANDS[cmd_id]
     if remote_cmd == "__pihole_pause__":

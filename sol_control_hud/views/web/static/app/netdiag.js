@@ -12,6 +12,14 @@ function _ndFmtMs(v) {
   return `<span style="color:${c}">${esc(String(v))} ms</span>`;
 }
 
+function _ndFmtMsPlain(v) {
+  if (v == null) return '–';
+  if (v === -1) return 'DROP';
+  if (v === -2) return 'REFUSED';
+  if (v === -99) return 'skip';
+  return `${v}ms`;
+}
+
 function _ndOptions() {
   const sel = $('ndInterval');
   const skip = $('ndSkipPihole');
@@ -31,12 +39,19 @@ function _ndSparkline(history) {
   const xAt = (i) => pad + (i / Math.max(1, history.length - 1)) * (w - pad * 2);
   const yAt = (v) => pad + (1 - Math.min(v, maxMs) / maxMs) * (h - pad * 2);
   const poly = (key, color) => {
-    const pts = [];
+    const segs = [];
+    let cur = [];
     history.forEach((r, i) => {
       const v = r[key];
-      if (v != null && v >= 0) pts.push(`${xAt(i).toFixed(1)},${yAt(v).toFixed(1)}`);
+      if (v != null && v >= 0) {
+        cur.push(`${xAt(i).toFixed(1)},${yAt(v).toFixed(1)}`);
+      } else {
+        if (cur.length > 1) segs.push(cur);
+        cur = [];
+      }
     });
-    return pts.length > 1 ? `<polyline fill="none" stroke="${color}" stroke-width="1.5" stroke-linejoin="round" points="${pts.join(' ')}" />` : '';
+    if (cur.length > 1) segs.push(cur);
+    return segs.map((pts) => `<polyline fill="none" stroke="${color}" stroke-width="1.5" stroke-linejoin="round" points="${pts.join(' ')}" />`).join('');
   };
   const drops = history.map((r, i) => {
     const isDrop = r.router_ms === -1 || r.pihole_ms === -1 || r.cf_ms === -1 || r.google_ms === -1;
@@ -73,7 +88,9 @@ function _ndBuildSummary(d) {
     `Verdict: ${v.label || '–'} — ${v.detail || ''}`,
   ];
   if (latest.ts) {
-    lines.push(`Latest (${latest.ts}): GW=${latest.router_ms}ms PH=${latest.pihole_ms}ms DNS=${latest.dns_ms}ms CF=${latest.cf_ms}ms G=${latest.google_ms}ms Rx/Tx=${latest.rx_mbps}/${latest.tx_mbps}Mbps [${latest.cause}]`);
+    const rx = latest.rx_mbps ?? 0;
+    const tx = latest.tx_mbps ?? 0;
+    lines.push(`Latest (${latest.ts}): GW=${_ndFmtMsPlain(latest.router_ms)} PH=${_ndFmtMsPlain(latest.pihole_ms)} DNS=${_ndFmtMsPlain(latest.dns_ms)} CF=${_ndFmtMsPlain(latest.cf_ms)} G=${_ndFmtMsPlain(latest.google_ms)} Rx/Tx=${rx}/${tx}Mbps [${latest.cause || 'OK'}]`);
   }
   lines.push(`Top causes: ${causes}`);
   if (bm) lines.push(`Last bookmark (${bm.ts}): ${bm.snapshot || 'no snapshot'}`);
@@ -81,17 +98,27 @@ function _ndBuildSummary(d) {
   return lines.join('\n');
 }
 
+function _ndRestoreBtn(btn) {
+  if (!btn) return;
+  if (btn.id === 'ndMarkBtn') {
+    const runningRc = Boolean(_ndLastPayload && _ndLastPayload.net_diag && _ndLastPayload.net_diag.running && _ndLastPayload.net_diag.running.root_cause);
+    btn.disabled = !runningRc;
+    return;
+  }
+  btn.disabled = false;
+}
+
 function _ndAction(action, extra = {}, btn = null) {
   if (btn) btn.disabled = true;
   post('/api/action', { action, ...extra }).then((r) => {
-    if (btn) btn.disabled = false;
+    _ndRestoreBtn(btn);
     if (!r) return;
     if (r.why) toast(r.why);
     if (r.markdown && typeof openReader === 'function') {
       openReader(r.title || 'Network Report', r.markdown);
     }
   }).catch(() => {
-    if (btn) btn.disabled = false;
+    _ndRestoreBtn(btn);
   });
 }
 
@@ -103,11 +130,31 @@ function renderNetDiag(p) {
   const body = $('ndBody');
   if (!pill || !body) return;
 
+  const card = $('c-netdiag');
+  const hacts = card ? card.querySelector('.nd-hacts') : null;
+  const startAllBtn = $('ndStartAllBtn');
+  const stopAllBtn = $('ndStopAllBtn');
+  const markBtn = $('ndMarkBtn');
+  const quickBar = card ? card.querySelector('.nd-quick') : null;
+
   if (!d.configured) {
     pill.textContent = 'SETUP';
     pill.className = 'pill dim';
+    if (hacts) hacts.hidden = true;
+    if (startAllBtn) startAllBtn.hidden = true;
+    if (stopAllBtn) stopAllBtn.hidden = true;
+    if (markBtn) markBtn.disabled = true;
+    if (quickBar) quickBar.hidden = true;
     setHTML(body, '<div class="empty">Add <code>data/net-diag.json</code> to enable headless diagnostics.</div>');
     return;
+  }
+
+  if (hacts) hacts.hidden = false;
+  if (quickBar) {
+    quickBar.hidden = false;
+    quickBar.querySelectorAll('[data-nd-term]').forEach((el) => {
+      el.hidden = !d.has_ssh;
+    });
   }
 
   const run = d.running || {};
@@ -118,9 +165,20 @@ function renderNetDiag(p) {
   pill.textContent = activeCount ? `REC ${activeCount}/${totalWatchers}` : 'IDLE';
   pill.className = `pill ${activeCount === totalWatchers ? 'ok' : activeCount > 0 ? 'cyan' : 'dim'}`;
 
-  const startAllBtn = $('ndStartAllBtn');
-  const stopAllBtn = $('ndStopAllBtn');
-  const markBtn = $('ndMarkBtn');
+  const intervalSel = $('ndInterval');
+  const skipChk = $('ndSkipPihole');
+  if (intervalSel) {
+    intervalSel.disabled = Boolean(run.root_cause);
+    intervalSel.title = run.root_cause
+      ? 'Stop the Root-Cause recorder to change capture rate'
+      : 'Root-cause capture rate';
+  }
+  if (skipChk) {
+    skipChk.disabled = Boolean(run.root_cause);
+    skipChk.title = run.root_cause
+      ? 'Stop the Root-Cause recorder to change Pi-hole probing'
+      : 'Skip probing Pi-hole';
+  }
   if (startAllBtn) startAllBtn.hidden = activeCount === totalWatchers;
   if (stopAllBtn) stopAllBtn.hidden = activeCount === 0;
   if (markBtn) {
@@ -192,8 +250,8 @@ function renderNetDiag(p) {
       <div class="nd-metric"><span>DNS</span><b>${_ndFmtMs(latest.dns_ms)}</b></div>
       <div class="nd-metric"><span>1.1.1.1</span><b>${_ndFmtMs(latest.cf_ms)}</b></div>
       <div class="nd-metric"><span>8.8.8.8</span><b>${_ndFmtMs(latest.google_ms)}</b></div>
-      <div class="nd-metric"><span>Rx / Tx</span><b>${latest.rx_mbps ?? 0} / ${latest.tx_mbps ?? 0} <span class="dim small">Mbps</span></b></div>
-      <div class="nd-cause ${latest.cause === 'OK' ? 'ok' : latest.cause.includes('DROP') || latest.cause.includes('LOSS') || latest.cause.includes('TIMEOUT') ? 'bad' : 'warn'}">${esc(latest.cause)}</div>
+      <div class="nd-metric"><span>Rx / Tx</span><b>${esc(String(latest.rx_mbps ?? 0))} / ${esc(String(latest.tx_mbps ?? 0))} <span class="dim small">Mbps</span></b></div>
+      <div class="nd-cause ${(() => { const c = String(latest.cause || 'OK'); return c === 'OK' ? 'ok' : /DROP|LOSS|TIMEOUT|REFUSED|DNS_STALL/.test(c) ? 'bad' : 'warn'; })()}">${esc(String(latest.cause || 'OK'))}</div>
     </div>
     ${_ndSparkline(rc.history || [])}
   ` : '<div class="dim small nd-live-empty">No root-cause CSV samples yet. Start a recorder above.</div>';
@@ -213,7 +271,8 @@ function renderNetDiag(p) {
 
   const anomalies = [];
   for (const a of (rc.anomalies || []).slice(-5)) {
-    anomalies.push({ ts: a.ts, src: 'RC', cls: /DROP|LOSS|TIMEOUT|REFUSED/.test(a.cause) ? 'bad' : a.cause.includes('USER_MARK') ? 'mark' : 'warn', text: a.cause });
+    const cause = String(a.cause || '');
+    anomalies.push({ ts: a.ts, src: 'RC', cls: /DROP|LOSS|TIMEOUT|REFUSED|DNS_STALL/.test(cause) ? 'bad' : cause.includes('USER_MARK') ? 'mark' : 'warn', text: cause });
   }
   for (const e of (fl.events || []).slice(-4)) {
     anomalies.push({ ts: e.ts, src: 'FL', cls: e.kind === 'EVENT' ? 'mark' : 'warn', text: `${e.kind}: ${e.detail}` });
@@ -259,31 +318,33 @@ function renderNetDiag(p) {
   `);
 }
 
-document.addEventListener('click', (e) => {
-  const copyBtn = e.target.closest('[data-nd-copy]');
-  if (copyBtn) {
-    const text = _ndBuildSummary((_ndLastPayload && _ndLastPayload.net_diag) || {});
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(() => toast('copied network summary')).catch(() => toast('clipboard copy failed'));
-    } else {
-      toast('clipboard unavailable');
+if (typeof document !== 'undefined') {
+  document.addEventListener('click', (e) => {
+    const copyBtn = e.target.closest('[data-nd-copy]');
+    if (copyBtn) {
+      const text = _ndBuildSummary((_ndLastPayload && _ndLastPayload.net_diag) || {});
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(() => toast('copied network summary')).catch(() => toast('clipboard copy failed'));
+      } else {
+        toast('clipboard unavailable');
+      }
+      return;
     }
-    return;
-  }
-  const actBtn = e.target.closest('[data-nd-act]');
-  if (actBtn) {
-    const action = actBtn.dataset.ndAct;
-    const opts = action === 'netdiag_start_all' || action === 'netdiag_start_rc' ? _ndOptions() : {};
-    _ndAction(action, opts, actBtn);
-    return;
-  }
-  const termBtn = e.target.closest('[data-nd-term]');
-  if (termBtn) {
-    _ndAction('netdiag_terminal', { mode: termBtn.dataset.ndTerm }, termBtn);
-    return;
-  }
-  const mdBtn = e.target.closest('[data-nd-md]');
-  if (mdBtn) {
-    _ndAction('netdiag_open_md', { file: mdBtn.dataset.ndMd || '' }, mdBtn);
-  }
-});
+    const actBtn = e.target.closest('[data-nd-act]');
+    if (actBtn) {
+      const action = actBtn.dataset.ndAct;
+      const opts = action === 'netdiag_start_all' || action === 'netdiag_start_rc' ? _ndOptions() : {};
+      _ndAction(action, opts, actBtn);
+      return;
+    }
+    const termBtn = e.target.closest('[data-nd-term]');
+    if (termBtn) {
+      _ndAction('netdiag_terminal', { mode: termBtn.dataset.ndTerm }, termBtn);
+      return;
+    }
+    const mdBtn = e.target.closest('[data-nd-md]');
+    if (mdBtn) {
+      _ndAction('netdiag_open_md', { file: mdBtn.dataset.ndMd || '' }, mdBtn);
+    }
+  });
+}

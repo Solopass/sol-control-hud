@@ -1000,12 +1000,17 @@ class Hub:
         if exam_review._watcher is not None:
             exam_review._watcher.stop()
 
+    @staticmethod
+    def _stop_net_diag() -> None:
+        from .data.collectors import net_diag
+        net_diag.shutdown()
+
     def _shutdown(self, why: str) -> None:
         clear_running_marker()                 # a clean exit: the watcher must not bring it back
         log(f"exit: {why}")
         for step in (lambda: self.tray and self.tray.stop(), lambda: setattr(self.server, "should_exit", True),
                      lambda: self.metrics and self.metrics.close(),
-                     self._stop_review, self.collector.stop, self.guard.stop,
+                     self._stop_review, self._stop_net_diag, self.collector.stop, self.guard.stop,
                      lambda: self.ticker and self.ticker._save_settings(), _save_git_cache, self.root.destroy):
             try:
                 step()
