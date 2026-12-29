@@ -149,9 +149,14 @@ function renderLinuxServers(p) {
         ).join('')}</div>`
       : '';
 
+    const titleInner = `<b>${esc(s.name)}</b> <span class="pill ${stateCls}">${stateLbl}</span> <span class="dim small">${esc(s.role)}</span>`;
+    const titleHtml = s.can_moonlight
+      ? `<button type="button" class="srv-title-btn" data-srv-act="server_moonlight" data-srv="${esc(s.id)}" title="Open Moonlight (${esc(s.name)})">${titleInner}</button>`
+      : titleInner;
+
     return `<div class="srv-item">`
       + `<div class="srv-head">`
-      + `<div><b>${esc(s.name)}</b> <span class="pill ${stateCls}">${stateLbl}</span> <span class="dim small">${esc(s.role)}</span><div class="dim small">${esc(meta.join(' · '))}</div></div>`
+      + `<div>${titleHtml}<div class="dim small">${esc(meta.join(' · '))}</div></div>`
       + `<div class="srv-hacts">${linksHtml}${hostBtns.join('')}</div>`
       + `</div>`
       + containersHtml
