@@ -1636,6 +1636,15 @@ body.view-wide main.grid { grid-template-columns:repeat(auto-fill, minmax(330px,
 #c-netdiag .nd-skip { display:inline-flex; align-items:center; gap:3px; font-weight:400; text-transform:none; letter-spacing:0; cursor:pointer; }
 #c-netdiag .nd-quick { display:flex; gap:5px; flex-wrap:wrap; margin-bottom:8px; }
 #c-netdiag .nd-verdict { display:flex; flex-direction:column; gap:2px; padding:7px 10px; border-radius:8px; border:1px solid var(--line); background:rgba(255,255,255,.02); margin-bottom:8px; }
+#c-netdiag .nd-verdict-top { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
+#c-netdiag .nd-spark-wrap { margin:-2px 0 8px; padding:5px 8px; border-radius:8px; border:1px solid var(--hair); background:var(--well); }
+#c-netdiag .nd-spark { width:100%; height:42px; display:block; }
+#c-netdiag .nd-legend { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-top:3px; font-size:10px; }
+#c-netdiag .nd-legend i { width:7px; height:7px; border-radius:50%; display:inline-block; margin-right:3px; vertical-align:middle; }
+#c-netdiag .nd-legend .nd-max { margin-left:auto; }
+#c-netdiag .nd-snap { display:flex; flex-direction:column; gap:3px; padding:6px 8px; border-radius:7px; border:1px solid color-mix(in srgb, var(--purple) 40%, transparent); background:color-mix(in srgb, var(--purple) 8%, transparent); margin-bottom:8px; font-size:11px; }
+#c-netdiag .nd-snap-lbl { color:var(--purple); }
+#c-netdiag .nd-snap-val { font-family:ui-monospace,Consolas,monospace; font-size:11px; color:var(--text); word-break:break-word; }
 #c-netdiag .nd-verdict.ok { border-color:color-mix(in srgb, var(--green) 45%, transparent); background:color-mix(in srgb, var(--green) 8%, transparent); }
 #c-netdiag .nd-verdict.warn { border-color:color-mix(in srgb, var(--amber) 45%, transparent); background:color-mix(in srgb, var(--amber) 8%, transparent); }
 #c-netdiag .nd-verdict.bad { border-color:color-mix(in srgb, var(--red) 50%, transparent); background:color-mix(in srgb, var(--red) 10%, transparent); }

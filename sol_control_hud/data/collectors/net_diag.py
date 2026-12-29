@@ -214,6 +214,7 @@ def parse_root_cause_csv(path: Path | None, max_events: int = 20) -> dict:
     anomalies: list[dict] = []
     samples = 0
     drop_rows: list[dict] = []
+    history: list[dict] = []
 
     try:
         with path.open("r", encoding="utf-8-sig", errors="replace", newline="") as f:
@@ -242,6 +243,16 @@ def parse_root_cause_csv(path: Path | None, max_events: int = 20) -> dict:
                     "cause": cause or "OK",
                 }
                 latest = rec
+                history.append({
+                    "ts": ts,
+                    "router_ms": rec["router_ms"],
+                    "pihole_ms": rec["pihole_ms"],
+                    "cf_ms": rec["cf_ms"],
+                    "google_ms": rec["google_ms"],
+                    "cause": rec["cause"],
+                })
+                if len(history) > 60:
+                    del history[:-60]
                 if cause and cause != "OK":
                     tags = [t.strip() for t in cause.split("|") if t.strip()]
                     for t in tags:
@@ -265,6 +276,7 @@ def parse_root_cause_csv(path: Path | None, max_events: int = 20) -> dict:
         "bookmarks": bookmarks[-15:],
         "anomalies": anomalies[-max_events:],
         "drop_rows": drop_rows[-40:],
+        "history": history[-40:],
     }
     if st is not None:
         if len(_csv_cache) > 16:
@@ -512,6 +524,7 @@ def get_status() -> dict:
             "causes": rc_data["causes"],
             "bookmarks": rc_data["bookmarks"][-5:],
             "anomalies": rc_data["anomalies"][-10:],
+            "history": rc_data.get("history", [])[-40:],
         },
         "flight": fl_data,
         "remote": {
@@ -725,7 +738,24 @@ def stop_target(target: str) -> dict:
             stopped.append("remote")
     if not stopped:
         return {"ok": True, "why": f"{t} was not running"}
-    return {"ok": True, "why": f"stopped {', '.join(stopped)}"}
+    msg = f"stopped {', '.join(stopped)}"
+    # Auto-generate Markdown report when stopping root-cause or flight recorders
+    if t in ("root_cause", "flight", "all"):
+        log_dir = _log_dir(cfg)
+        auto_target = None
+        if t in ("root_cause", "all"):
+            auto_target = _latest_file(log_dir, "root_cause_log_*.csv")
+        if auto_target is None and t in ("flight", "all"):
+            auto_target = _latest_file(log_dir, "flight_recorder_*.log")
+        if auto_target is not None:
+            try:
+                text = _build_markdown_report(auto_target, cfg, log_dir)
+                md_path = auto_target.with_suffix(".md")
+                md_path.write_text(text, encoding="utf-8")
+                msg += f" · saved {md_path.name}"
+            except OSError:
+                _swallowed("net_diag.stop_target.auto_md")
+    return {"ok": True, "why": msg}
 
 
 def start_all(interval_ms: int = 1000, skip_pihole: bool = False) -> dict:

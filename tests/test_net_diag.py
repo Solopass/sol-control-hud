@@ -129,3 +129,32 @@ def test_open_md_report_generates_and_formats_sentinels(tmp_path: Path, monkeypa
 def test_invalid_terminal_mode(tmp_path: Path, monkeypatch):
     _write_cfg(tmp_path, monkeypatch)
     assert net_diag.open_remote_terminal("bogus")["ok"] is False
+
+
+def test_history_and_auto_md_on_stop(tmp_path: Path, monkeypatch):
+    log_dir = _write_cfg(tmp_path, monkeypatch)
+    csv_path = log_dir / "root_cause_log_20261229_080500.csv"
+    csv_path.write_text(
+        "Timestamp,Router_ms,Pihole_ms,Dns_ms,Cloudflare_ms,Google_ms,Rx_Mbps,Tx_Mbps,Cause\n"
+        "08:05:01.000,1,2,5,12,14,1.0,0.2,OK\n"
+        "08:05:02.000,1,-1,-1,-1,-1,0.0,0.0,PIHOLE_DROP|WAN_BOTH_LOSS\n",
+        encoding="utf-8",
+    )
+    parsed = net_diag.parse_root_cause_csv(csv_path)
+    assert len(parsed["history"]) == 2
+    assert parsed["history"][0]["cf_ms"] == 12
+    assert parsed["history"][1]["pihole_ms"] == -1
+
+    # Simulate stopping a running root_cause entry
+    class _FakeProc:
+        def poll(self):
+            return 0
+        def wait(self, timeout=None):
+            return 0
+
+    with net_diag._lock:
+        net_diag._procs["root_cause"] = {"proc": _FakeProc()}
+    res = net_diag.stop_target("root_cause")
+    assert res["ok"] is True
+    assert "saved root_cause_log_20261229_080500.md" in res["why"]
+    assert csv_path.with_suffix(".md").is_file()

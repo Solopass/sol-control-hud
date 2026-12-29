@@ -21,6 +21,66 @@ function _ndOptions() {
   };
 }
 
+function _ndSparkline(history) {
+  if (!Array.isArray(history) || history.length < 2) return '';
+  const w = 260, h = 42, pad = 3;
+  const maxMs = Math.max(
+    40,
+    ...history.flatMap((r) => [r.router_ms, r.pihole_ms, r.cf_ms, r.google_ms].filter((v) => v != null && v >= 0))
+  );
+  const xAt = (i) => pad + (i / Math.max(1, history.length - 1)) * (w - pad * 2);
+  const yAt = (v) => pad + (1 - Math.min(v, maxMs) / maxMs) * (h - pad * 2);
+  const poly = (key, color) => {
+    const pts = [];
+    history.forEach((r, i) => {
+      const v = r[key];
+      if (v != null && v >= 0) pts.push(`${xAt(i).toFixed(1)},${yAt(v).toFixed(1)}`);
+    });
+    return pts.length > 1 ? `<polyline fill="none" stroke="${color}" stroke-width="1.5" stroke-linejoin="round" points="${pts.join(' ')}" />` : '';
+  };
+  const drops = history.map((r, i) => {
+    const isDrop = r.router_ms === -1 || r.pihole_ms === -1 || r.cf_ms === -1 || r.google_ms === -1;
+    return isDrop ? `<line x1="${xAt(i).toFixed(1)}" y1="1" x2="${xAt(i).toFixed(1)}" y2="${h - 1}" stroke="var(--red)" stroke-width="1.5" stroke-opacity=".75" />` : '';
+  }).join('');
+  return `
+    <div class="nd-spark-wrap">
+      <svg class="nd-spark" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" role="img" aria-label="Recent latency sparkline">
+        ${drops}
+        ${poly('cf_ms', 'var(--cyan)')}
+        ${poly('pihole_ms', 'var(--amber)')}
+        ${poly('router_ms', 'var(--green)')}
+      </svg>
+      <div class="nd-legend dim small">
+        <span><i style="background:var(--green)"></i>GW</span>
+        <span><i style="background:var(--amber)"></i>PH</span>
+        <span><i style="background:var(--cyan)"></i>1.1.1.1</span>
+        <span><i style="background:var(--red)"></i>drop</span>
+        <span class="nd-max">scale 0–${Math.round(maxMs)} ms (${history.length} pts)</span>
+      </div>
+    </div>
+  `;
+}
+
+function _ndBuildSummary(d) {
+  const v = d.verdict || {};
+  const rc = d.root_cause || {};
+  const latest = rc.latest || {};
+  const causes = Object.entries(rc.causes || {}).slice(0, 6).map(([k, n]) => `${k}=${n}`).join(', ') || 'none';
+  const bm = (rc.bookmarks || []).slice(-1)[0];
+  const lastAnom = (rc.anomalies || []).slice(-1)[0];
+  const lines = [
+    `Network Diagnostics Summary`,
+    `Verdict: ${v.label || '–'} — ${v.detail || ''}`,
+  ];
+  if (latest.ts) {
+    lines.push(`Latest (${latest.ts}): GW=${latest.router_ms}ms PH=${latest.pihole_ms}ms DNS=${latest.dns_ms}ms CF=${latest.cf_ms}ms G=${latest.google_ms}ms Rx/Tx=${latest.rx_mbps}/${latest.tx_mbps}Mbps [${latest.cause}]`);
+  }
+  lines.push(`Top causes: ${causes}`);
+  if (bm) lines.push(`Last bookmark (${bm.ts}): ${bm.snapshot || 'no snapshot'}`);
+  if (lastAnom) lines.push(`Last anomaly (${lastAnom.ts}): ${lastAnom.cause}`);
+  return lines.join('\n');
+}
+
 function _ndAction(action, extra = {}, btn = null) {
   if (btn) btn.disabled = true;
   post('/api/action', { action, ...extra }).then((r) => {
@@ -135,7 +195,16 @@ function renderNetDiag(p) {
       <div class="nd-metric"><span>Rx / Tx</span><b>${latest.rx_mbps ?? 0} / ${latest.tx_mbps ?? 0} <span class="dim small">Mbps</span></b></div>
       <div class="nd-cause ${latest.cause === 'OK' ? 'ok' : latest.cause.includes('DROP') || latest.cause.includes('LOSS') || latest.cause.includes('TIMEOUT') ? 'bad' : 'warn'}">${esc(latest.cause)}</div>
     </div>
+    ${_ndSparkline(rc.history || [])}
   ` : '<div class="dim small nd-live-empty">No root-cause CSV samples yet. Start a recorder above.</div>';
+
+  const lastBm = (rc.bookmarks || []).slice(-1)[0];
+  const snapHtml = lastBm ? `
+    <div class="nd-snap">
+      <span class="nd-snap-lbl">★ Last bookmark <b>${esc(lastBm.ts || '')}</b></span>
+      <code class="nd-snap-val">${esc(lastBm.snapshot || 'no socket snapshot')}</code>
+    </div>
+  ` : '';
 
   const causeEntries = Object.entries(rc.causes || {}).slice(0, 6);
   const causesHtml = causeEntries.length
@@ -173,11 +242,15 @@ function renderNetDiag(p) {
 
   setHTML(body, `
     <div class="nd-verdict ${vCls}">
-      <b>${esc(v.label)}</b>
+      <div class="nd-verdict-top">
+        <b>${esc(v.label)}</b>
+        <button class="mini ghost" data-nd-copy="1" title="Copy verdict, latest stats, causes, and last snapshot">📋 Copy summary</button>
+      </div>
       <span class="small">${esc(v.detail)}</span>
     </div>
     ${watchersHtml}
     ${liveHtml}
+    ${snapHtml}
     ${causesHtml}
     <div class="nd-sub">Recent anomalies</div>
     ${evHtml}
@@ -187,6 +260,16 @@ function renderNetDiag(p) {
 }
 
 document.addEventListener('click', (e) => {
+  const copyBtn = e.target.closest('[data-nd-copy]');
+  if (copyBtn) {
+    const text = _ndBuildSummary((_ndLastPayload && _ndLastPayload.net_diag) || {});
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(() => toast('copied network summary')).catch(() => toast('clipboard copy failed'));
+    } else {
+      toast('clipboard unavailable');
+    }
+    return;
+  }
   const actBtn = e.target.closest('[data-nd-act]');
   if (actBtn) {
     const action = actBtn.dataset.ndAct;
