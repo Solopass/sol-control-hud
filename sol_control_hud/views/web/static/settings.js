@@ -67,6 +67,16 @@ async function loadSettings() {
         + `${a.choice === 'mixed' ? '<option value="" selected disabled>mixed</option>' : ''}</select></div>`).join('')
       + '</section>';
   }
+  const ar = d.alert_rules || {};
+  html += '<section><h3>Alert Rules</h3>'
+    + `<div class="srow"><span><b>GPU hotspot alert (°C)</b><span class="dim small">warn when hotspot crosses this temp (60–110)</span></span><input type="number" min="60" max="110" value="${ar.gpu_hotspot_c ?? 95}" data-setting="alert_rule:gpu_hotspot_c" class="snum"></div>`
+    + `<div class="srow"><span><b>RAM usage alert (%)</b><span class="dim small">warn above this system memory % (50–99)</span></span><input type="number" min="50" max="99" value="${ar.ram_percent ?? 90}" data-setting="alert_rule:ram_percent" class="snum"></div>`
+    + `<div class="srow"><span><b>Disk min free (GB)</b><span class="dim small">warn when any drive drops below (5–500)</span></span><input type="number" min="5" max="500" value="${ar.disk_min_free_gb ?? 20}" data-setting="alert_rule:disk_min_free_gb" class="snum"></div>`
+    + `<div class="srow"><span><b>Disk rapid fill (GB/hr)</b><span class="dim small">warn on fast space loss (1–200)</span></span><input type="number" min="1" max="200" step="0.5" value="${ar.disk_fast_gb_hr ?? 10}" data-setting="alert_rule:disk_fast_gb_hr" class="snum"></div>`
+    + `<div class="srow"><span><b>Claude weekly warn (%)</b><span class="dim small">highlight weekly quota usage (10–100)</span></span><input type="number" min="10" max="100" value="${ar.claude_weekly_warn_pct ?? 85}" data-setting="alert_rule:claude_weekly_warn_pct" class="snum"></div>`
+    + `<div class="srow"><span><b>Watched containers</b><span class="dim small">comma-separated Docker names to alert if stopped</span></span><input type="text" value="${esc((ar.watched_containers || []).join(', '))}" placeholder="e.g. caddy, plex" data-setting="alert_rule:watched_containers" class="stext"></div>`
+    + '<div class="srow"><span><b>Reset alert rules</b><span class="dim small">restore default thresholds</span></span><button class="mini ghost" data-alert-rules-reset>Reset to defaults</button></div>'
+    + '</section>';
   html += '<section><h3>Local AI</h3>'
     + swRow('hud_heal', 'Let the HUD reload a spilled model too', a.hud_heal,
       'off by default: the AI watcher already does it, and waits while a chain or chat uses the model')
@@ -93,6 +103,14 @@ async function changeSetting(el) {
 }
 
 $('settingsBody').addEventListener('click', async (e) => {
+  const ar = e.target.closest('[data-alert-rules-reset]');
+  if (ar) {
+    ar.disabled = true;
+    const r = await post('/api/action', { action: 'setting', target: 'alert_rules:reset', value: true });
+    toast(r.why || 'Alert rules reset');
+    loadSettings();
+    return;
+  }
   const d = e.target.closest('[data-digest-now]');
   if (d) {
     d.disabled = true;

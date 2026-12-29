@@ -23,7 +23,9 @@ document.addEventListener('click', async (e) => {
       }
     }
     if (b.dataset.confirm && !(await hudConfirm(b.dataset.confirm))) return;
-    const r = await post('/api/action', { action: b.dataset.act, target: b.dataset.target || '' });
+    const payload = { action: b.dataset.act, target: b.dataset.target || '' };
+    if (b.dataset.op) payload.op = b.dataset.op;
+    const r = await post('/api/action', payload);
     if (r.why) toast(r.why);
     return;
   }

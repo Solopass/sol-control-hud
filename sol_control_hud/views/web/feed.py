@@ -17,7 +17,7 @@ DOCTOR_LOG = Path(r"D:\OBVLT\reports\doctor\history.log")
 BRIEFING_LOG = Path(r"D:\OBVLT\reports\briefing.log")
 TASKS_FILE = Path(os.environ.get("SOL_TASKS_FILE", r"D:\AI\Cache\llm\tasks.json"))
 
-SERIES = ("gpu", "vram", "ram", "cpu", "temp", "hotspot", "down", "up")
+SERIES = ("gpu", "vram", "ram", "cpu", "temp", "hotspot", "down", "up", "spilled", "tps")
 
 
 class History:
@@ -34,8 +34,12 @@ class History:
         if not s.sampled_at or s.sampled_at == self._last_sample:
             return False
         self._last_sample = s.sampled_at
+        spilled = getattr(s, "vram_spilled_gb", None)
+        tps = getattr(s, "ai_tps", None)
         point = (round(s.sampled_at, 1), s.gpu_load, s.vram_used_gb, round(s.ram_used_gb, 2), round(s.cpu_percent, 1),
-                 s.gpu_temp, s.gpu_hotspot, round(s.net_down_kb, 1), round(s.net_up_kb, 1))
+                 s.gpu_temp, s.gpu_hotspot, round(s.net_down_kb, 1), round(s.net_up_kb, 1),
+                 round(spilled, 2) if spilled is not None else None,
+                 round(tps, 1) if tps is not None else None)
         with self._lock:
             self.points.append(point)
             while self.points and s.sampled_at - self.points[0][0] > self.seconds:

@@ -453,18 +453,47 @@ def search(query: str, project: str | None = None, k: int = 8, db: Path | str | 
     db = Path(db or DB_PATH)
     if not db.exists():
         raise IndexError_(f"no index at {db}; build it with: python -m sol_control_hud.chains index")
+    if force_keyword:
+        con = sqlite3.connect(f"{Path(db).resolve().as_uri()}?mode=ro", uri=True, timeout=15)
+        try:
+            terms = _terms(query)
+            kw = _keyword_scores(con, terms, limit=max(200, k * 20))
+            hits, per = [], Counter()
+            for cid, sc in sorted(kw.items(), key=lambda kv: -kv[1]):
+                row = con.execute("SELECT path, start_line, end_line, text FROM chunks WHERE id=?", (cid,)).fetchone()
+                if not row:
+                    continue
+                p = row[0]
+                if project and not _in_project(p, project):
+                    continue
+                if per[p] >= per_file:
+                    continue
+                per[p] += 1
+                hits.append({
+                    "path": p,
+                    "start": row[1],
+                    "end": row[2],
+                    "score": float(sc),
+                    "snippet": _snippet(row[3], terms),
+                    "mode": "keyword_only",
+                })
+                if len(hits) >= k:
+                    break
+            return hits
+        finally:
+            con.close()
+
     data = _load(db)
     if not data["ids"]:
         return []
 
     q = None
     search_mode = "hybrid"
-    if not force_keyword:
-        try:
-            q = embed([query], prefix="search_query: ", retries_on_connect=0)[0]
-        except Exception:
-            q = None
-            search_mode = "keyword_fallback"
+    try:
+        q = embed([query], prefix="search_query: ", retries_on_connect=0)[0]
+    except Exception:
+        q = None
+        search_mode = "keyword_fallback"
 
     ids, paths = data["ids"], data["paths"]
     scores = None

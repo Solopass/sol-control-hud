@@ -136,6 +136,49 @@ def test_held_notices_deduplicated(tmp_path):
     assert out[0].text == "C: filling up fast (3×)"
 
 
+def test_persistent_alert_history_and_snooze(tmp_path):
+    hist = tmp_path / "alerts-history.json"
+    away, chains = tmp_path / "away.jsonl", tmp_path / "chains.log"
+    away.write_text(""); chains.write_text("")
+    clock = {"t": at(14)}
+    n = notify.Notifier({**notify.DEFAULTS}, away, chains, clock=lambda: clock["t"], history_path=hist)
+    n.check(S(), S(vram_evicted=True, vram_spill_impact="slow"), busy=False)
+    payload = n.alerts_payload()
+    assert payload["unread"] == 1
+    assert payload["items"][0]["kind"] == "vram"
+    assert hist.exists()
+
+    # Reload from disk preserves history
+    n2 = notify.Notifier({**notify.DEFAULTS}, away, chains, clock=lambda: clock["t"], history_path=hist)
+    assert n2.alerts_payload()["unread"] == 1
+    assert n2.mark_read() == 1
+    assert n2.alerts_payload()["unread"] == 0
+
+    # Crash cannot be snoozed; empty kind is rejected; vram can be snoozed and expires
+    assert n2.snooze("crash", 60)["ok"] is False
+    assert n2.snooze("", 60)["ok"] is False
+    assert n2.snooze("   ", 60)["ok"] is False
+    assert notify.KIND_CARD["disk"] == "c-disks"
+    assert n2.snooze("vram", 60)["ok"] is True
+    clock["t"] += 601
+    assert n2.check(S(), S(vram_evicted=True, vram_spill_impact="slow"), busy=False) == []
+    clock["t"] += 3600
+    assert len(n2.check(S(), S(vram_evicted=True, vram_spill_impact="slow"), busy=False)) == 1
+
+
+def test_custom_alert_rules_trigger_with_hysteresis():
+    rules = {"gpu_hotspot_c": 85, "ram_percent": 80, "disk_min_free_gb": 50, "disk_fast_gb_hr": 5.0}
+    prev = S(gpu_hotspot=80, ram_percent=70, disks=[{"drive": "C", "free_gb": 60.0}])
+    curr = S(gpu_hotspot=88, ram_percent=82, disks=[{"drive": "C", "free_gb": 40.0}])
+    got = notify.from_snapshots(prev, curr, rules=rules)
+    kinds = [n.kind for n in got]
+    assert "hotspot" in kinds
+    assert "ram" in kinds
+    assert "disk" in kinds
+    # Staying above threshold does not re-trigger
+    assert notify.from_snapshots(curr, curr, rules=rules) == []
+
+
 def test_disk_plenty_headroom_not_alerting():
     # Plenty of headroom (>100 GB and <75% full): -6.0 GB/hr does NOT trip alert
     s_plenty = S(disks=[{"drive": "C", "free_gb": 753, "total_gb": 930, "percent": 19.1}], disk_trends={"C": -6.0})
@@ -150,4 +193,56 @@ def test_disk_plenty_headroom_not_alerting():
     s_low = S(disks=[{"drive": "C", "free_gb": 40, "total_gb": 930, "percent": 95.0}], disk_trends={"C": -12.0})
     got_low = notify.from_snapshots(S(), s_low)
     assert len(got_low) == 1 and got_low[0].title == "C: filling up fast"
+
+
+def test_claude_weekly_usage_alert_respects_threshold_and_dedupes():
+    usage = {
+        "available": True,
+        "week_id": "2026-W52",
+        "history": {"weeks": [{"claude": {"output_tokens": 4_500_000}}]},
+        "weekly": {"claude_tokens": 4_500_000},
+    }
+    seen: set[str] = set()
+    # Floor budget is 5,000,000 -> 90% used. Below 95% does not alert.
+    assert notify.from_ai_usage(usage, rules={"claude_weekly_warn_pct": 95}, seen=seen) == []
+    # Crossing 85% emits once and deduplicates on repeated checks.
+    got = notify.from_ai_usage(usage, rules={"claude_weekly_warn_pct": 85}, seen=seen)
+    assert len(got) == 1 and got[0].kind == "claude_usage" and "90%" in got[0].title
+    assert notify.from_ai_usage(usage, rules={"claude_weekly_warn_pct": 85}, seen=seen) == []
+    # Unavailable usage stays silent.
+    assert notify.from_ai_usage({"available": False}, rules={"claude_weekly_warn_pct": 10}, seen=seen) == []
+
+
+def test_watched_containers_alert_fires_once_and_recovers():
+    servers = {
+        "servers": [
+            {
+                "id": "popos",
+                "name": "Pop!_OS",
+                "online": True,
+                "containers": [
+                    {"name": "caddy", "state": "exited", "status": "Exited (1) 2 minutes ago"},
+                    {"name": "other", "state": "exited", "status": "Exited (0)"},
+                ],
+            },
+            {
+                "id": "offline-box",
+                "name": "Offline",
+                "online": False,
+                "containers": [{"name": "caddy", "state": "exited", "status": "Exited"}],
+            },
+        ]
+    }
+    rules = {"watched_containers": ["Caddy"]}
+    seen: set[str] = set()
+    got = notify.from_containers(servers, rules=rules, seen=seen)
+    assert len(got) == 1 and got[0].kind == "container_down" and "caddy" in got[0].title
+    assert notify.KIND_CARD["container_down"] == "c-servers"
+    # Deduplicated while still down
+    assert notify.from_containers(servers, rules=rules, seen=seen) == []
+    # Recovery clears seen so a future stop alerts again
+    servers["servers"][0]["containers"][0]["state"] = "running"
+    assert notify.from_containers(servers, rules=rules, seen=seen) == []
+    servers["servers"][0]["containers"][0]["state"] = "exited"
+    assert len(notify.from_containers(servers, rules=rules, seen=seen)) == 1
 

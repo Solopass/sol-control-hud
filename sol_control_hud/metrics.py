@@ -18,7 +18,7 @@ from .data.snapshot import RUN_RESULT, RUN_WORDS, clean_log_line
 from .notify import LogTail
 
 KEEP_DAYS = 90
-COLS = ("gpu", "vram", "ram", "cpu", "temp", "hotspot", "down", "up")   # the chart series (same names as the 1 h history)
+COLS = ("gpu", "vram", "ram", "cpu", "temp", "hotspot", "down", "up", "spilled", "tps")   # the chart series (same names as the 1 h history)
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS minutes (t INTEGER PRIMARY KEY, gpu REAL, gpu_max REAL, vram REAL, vram_max REAL, ram REAL,
   ram_max REAL, cpu REAL, temp REAL, temp_max REAL, hotspot REAL, hotspot_max REAL, down REAL, up REAL, disks TEXT,
@@ -188,7 +188,7 @@ def series(path: Path, hours: float, now: float | None = None, max_points: int =
     try:
         rows = con.execute(
             f"SELECT (t / {bucket}) * {bucket} AS b, AVG(gpu), AVG(vram), AVG(ram), AVG(cpu), AVG(temp), AVG(hotspot), "
-            f"AVG(down), AVG(up) FROM minutes WHERE t >= ? GROUP BY b ORDER BY b", (now - span,)).fetchall()
+            f"AVG(down), AVG(up), MAX(spilled), AVG(tps) FROM minutes WHERE t >= ? GROUP BY b ORDER BY b", (now - span,)).fetchall()
     finally:
         con.close()
     out = {"t": [r[0] + bucket / 2 for r in rows]}

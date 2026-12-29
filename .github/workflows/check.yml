@@ -27,6 +27,11 @@ jobs:
       - name: Install dependencies
         run: python -m pip install --upgrade pip && pip install -r requirements.txt
 
+      - name: Check Python undefined names and hygiene
+        run: |
+          python scripts/check_names.py
+          python scripts/check_hygiene.py
+
       - name: Syntax-check dashboard JS
         shell: pwsh
         run: |
@@ -34,6 +39,9 @@ jobs:
             node --check $_.FullName
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+
+      - name: Run JS unit tests
+        run: node --test tests/js/*.test.js
 
       - name: Run pytest (portable suite)
         # Exclude SOL workstation-only tests (D:\OBVLT, GPU VRAM) and test_ticker.py (hosted runner Tcl/Tk crash on exit)

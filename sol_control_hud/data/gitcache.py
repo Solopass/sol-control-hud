@@ -78,6 +78,8 @@ class RepoCache:
         self._items: dict[str, tuple[tuple, tuple, float, object]] = {}
         self._cooldowns: dict[str, float] = {}
         self._fail_counts: dict[str, int] = {}
+        self._timeout_counts: dict[str, int] = {}
+        self._lite_repos: set[str] = set()
         self._lock = threading.Lock()
         self.background = background
         self._queue: list[tuple[str, Path, Callable, Callable, Callable]] = []
@@ -115,10 +117,16 @@ class RepoCache:
         before = fingerprint(folder)                  # taken before running git: a change during it re-runs next time
         try:
             value = compute()
-        except Exception:
+        except Exception as exc:
+            import subprocess
             with self._lock:
                 fails = self._fail_counts.get(key, 0) + 1
                 self._fail_counts[key] = fails
+                if isinstance(exc, subprocess.TimeoutExpired):
+                    touts = self._timeout_counts.get(key, 0) + 1
+                    self._timeout_counts[key] = touts
+                    if touts >= 2:
+                        self._lite_repos.add(key)
                 delay = min(self.max_fail_cooldown, self.fail_cooldown * (2 ** min(fails - 1, 6)))
                 self._cooldowns[key] = self._clock() + delay
             raise
@@ -130,9 +138,36 @@ class RepoCache:
                     self._items[key] = (fp, extra, now, value)
                     self._cooldowns.pop(key, None)
                     self._fail_counts.pop(key, None)
+                    if key not in self._lite_repos:
+                        self._timeout_counts.pop(key, None)
                 self._unsaved = True
                 self._maybe_save()
         return value
+
+    def is_status_lite(self, folder: Path) -> bool:
+        key = str(folder).lower()
+        with self._lock:
+            return key in self._lite_repos
+
+    def mark_status_lite(self, folder: Path) -> None:
+        key = str(folder).lower()
+        with self._lock:
+            self._lite_repos.add(key)
+
+    def record_timeout(self, folder: Path) -> bool:
+        """Record a timeout for `folder`. Returns True if it switched to status-lite mode (>= 2 timeouts)."""
+        key = str(folder).lower()
+        with self._lock:
+            touts = self._timeout_counts.get(key, 0) + 1
+            self._timeout_counts[key] = touts
+            if touts >= 2:
+                self._lite_repos.add(key)
+                return True
+            return False
+
+    def status_lite_repos(self) -> set[str]:
+        with self._lock:
+            return set(self._lite_repos)
 
     def _maybe_save(self) -> None:
         """Save new entries at most every SAVE_EVERY_S; ones that arrive in between go out on a later call."""
@@ -224,6 +259,8 @@ class RepoCache:
                 self._items.clear()
                 self._cooldowns.clear()
                 self._fail_counts.clear()
+                self._timeout_counts.clear()
+                self._lite_repos.clear()
             else:
                 suf = "\\" + suffix.lower()
                 for k in [k for k in self._items if k.endswith(suf)]:
@@ -232,6 +269,10 @@ class RepoCache:
                     self._cooldowns.pop(k, None)
                 for k in [k for k in self._fail_counts if k.endswith(suf)]:
                     self._fail_counts.pop(k, None)
+                for k in [k for k in self._timeout_counts if k.endswith(suf)]:
+                    self._timeout_counts.pop(k, None)
+                for k in [k for k in self._lite_repos if k.endswith(suf)]:
+                    self._lite_repos.discard(k)
 
 
 PORCELAIN = RepoCache()       # `git status --porcelain` text per repo (the ticker's dirty check)

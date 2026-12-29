@@ -47,6 +47,7 @@ def read(hub) -> dict:
             "xs_chip_style": bool((hub.settings.get("appearance") or {}).get("xs_chip_style", True)),
             "frosted_glass": bool((hub.settings.get("appearance") or {}).get("frosted_glass", True)),
         },
+        "alert_rules": _alert_rules(hub),
         "ticker": {
             "available": t is not None,
             "preset": _preset_of(ts),
@@ -59,6 +60,21 @@ def read(hub) -> dict:
         },
         "gpu": _gpu_state(),
     }
+
+
+ALERT_RULE_BOUNDS = {
+    "gpu_hotspot_c": (60, 110, int),
+    "ram_percent": (50, 99, int),
+    "disk_min_free_gb": (5, 500, int),
+    "disk_fast_gb_hr": (1.0, 200.0, float),
+    "claude_weekly_warn_pct": (10, 100, int),
+}
+
+
+def _alert_rules(hub) -> dict:
+    from .notify import DEFAULT_ALERT_RULES
+    saved = hub.settings.get("alert_rules") or {}
+    return {**DEFAULT_ALERT_RULES, **{k: v for k, v in saved.items() if k in DEFAULT_ALERT_RULES}}
 
 
 def _gpu_state() -> dict:
@@ -104,6 +120,37 @@ def change(hub, key: str, value) -> dict:
         save_settings(hub.settings)
         return {"ok": True, "why": "the HUD's own spill heal is " + ("on (the watcher heals too: two may reload)"
                                                                      if _bool(value) else "off (the watcher heals)")}
+    if key == "alert_rules:reset":
+        from .hub import save_settings
+        from .notify import DEFAULT_ALERT_RULES
+        hub.settings["alert_rules"] = dict(DEFAULT_ALERT_RULES)
+        if getattr(hub, "notifier", None) is not None:
+            hub.notifier.rules = dict(DEFAULT_ALERT_RULES)
+        save_settings(hub.settings)
+        return {"ok": True, "why": "Alert rules reset to defaults."}
+    if key.startswith("alert_rule:"):
+        from .hub import save_settings
+        field = key.split(":", 1)[1]
+        rules = _alert_rules(hub)
+        if field == "watched_containers":
+            items = value if isinstance(value, list) else [x.strip() for x in str(value or "").split(",") if x.strip()]
+            rules["watched_containers"] = [str(x)[:80] for x in items[:20]]
+        elif field in ALERT_RULE_BOUNDS:
+            lo, hi, cast = ALERT_RULE_BOUNDS[field]
+            try:
+                num = cast(value)
+            except (TypeError, ValueError) as e:
+                raise SettingError(f"{field} must be a number") from e
+            if not lo <= num <= hi:
+                raise SettingError(f"{field} must be between {lo} and {hi}")
+            rules[field] = num
+        else:
+            raise SettingError(f"unknown alert rule {field!r}")
+        hub.settings["alert_rules"] = rules
+        if getattr(hub, "notifier", None) is not None:
+            hub.notifier.rules = rules
+        save_settings(hub.settings)
+        return {"ok": True, "why": f"Alert rule {field} updated"}
     if key.startswith("appearance:"):
         from .hub import save_settings
         target = key.split(":", 1)[1]

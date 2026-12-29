@@ -19,6 +19,7 @@ import httpx
 import psutil
 
 from ..away import screen as away_screen
+from ..paths import DATA_DIR
 from . import gitcache
 from .collectors import engines, gpu, system, vram
 from .collectors.adl import get_gpu_sensors
@@ -449,16 +450,55 @@ def read_daily_note_status(vault_dir: Path | None = None) -> tuple[bool, int, st
         return True, 0, None, note_path
 
 
-def repo_porcelain(d: Path) -> str | None:
-    """`git status --porcelain` text for a repo, or None if git failed. Cached until the repo changes (gitcache.py), so
-    the dirty check and the age lookup after it share one git run, and an idle workspace costs no git processes."""
+_LITE_IGNORE_CACHE: dict[str, object] = {"path": "", "mtime": -1.0, "repos": set()}
+
+
+def _status_lite_override(d: Path) -> bool:
+    """Optional `status_lite_repos` list in data/hygiene-ignore.json for giant repos like portal-2."""
+    p = Path(DATA_DIR) / "hygiene-ignore.json"
+    p_str = str(p)
+    try:
+        mt = p.stat().st_mtime
+    except OSError:
+        return False
+    if p_str != _LITE_IGNORE_CACHE.get("path") or mt != _LITE_IGNORE_CACHE["mtime"]:
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8-sig"))
+            items = raw.get("status_lite_repos") if isinstance(raw, dict) else []
+            repos = {str(x).strip().lower() for x in (items or []) if str(x).strip()}
+        except (OSError, ValueError):
+            repos = set()
+        _LITE_IGNORE_CACHE["path"] = p_str
+        _LITE_IGNORE_CACHE["mtime"] = mt
+        _LITE_IGNORE_CACHE["repos"] = repos
+    repos = _LITE_IGNORE_CACHE["repos"]  # type: ignore[assignment]
+    return d.name.lower() in repos or str(d).lower() in repos
+
+
+def repo_porcelain_info(d: Path) -> tuple[str | None, bool]:
+    """`git status --porcelain` text and whether it ran in status-lite mode (`--untracked-files=no`).
+    Shared through `gitcache.PORCELAIN` so `check_workspace_git` and callers never poll the same repo twice.
+    After 2 consecutive timeouts on a repo, automatically falls back to `--untracked-files=no`."""
+    lite = _status_lite_override(d) or gitcache.PORCELAIN.is_status_lite(d)
+
     def run() -> str | None:
         # --no-optional-locks: a plain `git status` may take .git/index.lock to refresh the index, and then a
         # commit you (or Gemini) make at that moment fails with "index.lock exists"
-        res = subprocess.run(["git", "--no-optional-locks", "-C", str(d), "status", "--porcelain"],
-                             capture_output=True, text=True, timeout=15, creationflags=NO_WINDOW)
+        cmd = ["git", "--no-optional-locks", "-C", str(d), "status", "--porcelain"]
+        if lite or gitcache.PORCELAIN.is_status_lite(d):
+            cmd.append("--untracked-files=no")
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=15, creationflags=NO_WINDOW)
         return res.stdout if res.returncode == 0 else None
-    return gitcache.PORCELAIN.get(d, run, paths=gitcache.porcelain_paths, keep=lambda v: v is not None)
+
+    out = gitcache.PORCELAIN.get(d, run, paths=gitcache.porcelain_paths, keep=lambda v: v is not None)
+    return out, (lite or gitcache.PORCELAIN.is_status_lite(d))
+
+
+def repo_porcelain(d: Path) -> str | None:
+    """`git status --porcelain` text for a repo, or None if git failed. Cached until the repo changes (gitcache.py), so
+    the dirty check and the age lookup after it share one git run, and an idle workspace costs no git processes."""
+    out, _ = repo_porcelain_info(d)
+    return out
 
 
 def check_workspace_git(workspace_dir: Path | None = None) -> tuple[int, list[str], int]:

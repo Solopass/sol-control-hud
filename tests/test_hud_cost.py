@@ -315,3 +315,49 @@ def test_repo_cache_failure_backoff_and_reset(tmp_path):
     assert cache.get(r, compute) == "ok"
     assert len(calls) == 4
     assert str(r).lower() not in cache._fail_counts
+
+
+def test_repo_porcelain_switches_to_status_lite_after_two_timeouts(tmp_path, monkeypatch):
+    import json
+    import subprocess
+    from unittest.mock import MagicMock, patch
+    from sol_control_hud.data import snapshot
+
+    r = _repo(tmp_path, "giant")
+    cache = gitcache.RepoCache(300, lambda: 0.0, fail_cooldown=1.0, max_fail_cooldown=2.0)
+    monkeypatch.setattr(snapshot.gitcache, "PORCELAIN", cache)
+    monkeypatch.setattr(snapshot, "DATA_DIR", tmp_path)
+    snapshot._LITE_IGNORE_CACHE["mtime"] = -1.0
+    snapshot._LITE_IGNORE_CACHE["repos"] = set()
+    clock = [0.0]
+    cache._clock = lambda: clock[0]
+
+    cmds = []
+    def fake_run(cmd, **kw):
+        cmds.append(list(cmd))
+        if len(cmds) <= 2:
+            raise subprocess.TimeoutExpired(cmd, 15)
+        return MagicMock(returncode=0, stdout=" M tracked.py\n")
+
+    with patch("subprocess.run", side_effect=fake_run):
+        import pytest
+        with pytest.raises(subprocess.TimeoutExpired):
+            snapshot.repo_porcelain_info(r)
+        assert not cache.is_status_lite(r)
+        clock[0] = 5.0
+        with pytest.raises(subprocess.TimeoutExpired):
+            snapshot.repo_porcelain_info(r)
+        assert cache.is_status_lite(r)
+        clock[0] = 15.0
+        out, is_lite = snapshot.repo_porcelain_info(r)
+        assert out == " M tracked.py\n" and is_lite is True
+        assert "--untracked-files=no" in cmds[-1]
+
+    # Also test status_lite_repos override from hygiene-ignore.json
+    r2 = _repo(tmp_path, "portal-2")
+    (tmp_path / "hygiene-ignore.json").write_text(json.dumps({"status_lite_repos": ["portal-2"]}))
+    snapshot._LITE_IGNORE_CACHE["mtime"] = -1.0
+    with patch("subprocess.run", side_effect=lambda cmd, **kw: (cmds.append(list(cmd)) or MagicMock(returncode=0, stdout=""))):
+        _, is_lite2 = snapshot.repo_porcelain_info(r2)
+        assert is_lite2 is True
+        assert "--untracked-files=no" in cmds[-1]

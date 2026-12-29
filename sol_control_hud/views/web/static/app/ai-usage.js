@@ -20,6 +20,7 @@ async function loadAiUsage() {
   const t = res.today || {};
   const c = t.claude || {};
   const ag = t.antigravity || {};
+  const g = t.gemini_app || {};
   const w = res.weekly || {};
 
   // Real usage is output + fresh input (input and cache writes); cache reads are cheap re-reads, shown apart.
@@ -45,9 +46,34 @@ async function loadAiUsage() {
     stat(fmtTokens(fresh), 'Today Claude fresh input', 'var(--text)'),
     stat(fmtTokens(c.cache_read_tokens || 0), 'Claude cache reads', c.cache_read_tokens ? 'var(--green)' : 'var(--dim)'),
     stat(win ? `${win.replies}` : '–', win ? `5-h window: ${fmtTokens(win.output_tokens)} out · ${Math.floor(win.minutes_left / 60)}h${String(win.minutes_left % 60).padStart(2, '0')} left` : '5-h window: none open', win ? 'var(--cyan)' : 'var(--dim)'),
-    stat(fmtTokens(thisWeek), `Week Claude output${vsAvg == null ? '' : ` · ${vsAvg >= 0 ? '+' : ''}${vsAvg}% vs 4-wk avg`}`, vsAvg != null && vsAvg > 25 ? 'var(--amber, #f5a524)' : 'var(--text)'),
+    stat(fmtTokens(thisWeek), `Week Claude output${vsAvg == null ? '' : ` · ${vsAvg >= 0 ? '+' : ''}${vsAvg}% vs 4-wk avg`}${w.claude_fresh_tokens ? ` · ${fmtTokens(w.claude_fresh_tokens)} fresh in` : ''}${w.claude_estimated_cost_usd ? ` · ~$${Number(w.claude_estimated_cost_usd).toFixed(2)}` : ''}`, vsAvg != null && vsAvg > 25 ? 'var(--amber, #f5a524)' : 'var(--text)'),
     stat(fmtTokens(ag.is_estimated ? agTok : (ag.output_tokens || 0)), ag.is_estimated ? `Today Antigravity (${ag.turns || 0} steps, est.)` : `Today Antigravity output (${ag.turns || 0} calls · ${fmtTokens(ag.input_tokens || 0)} fresh in)`, 'var(--cyan)'),
   ].join(''));
+
+  // Inner Gemini Desktop App mini-card (turn & local connector tool counts; no local token logs)
+  const gemEl = $('aiUsageGemini');
+  if (gemEl) {
+    const gHas = (g.turns || 0) || (g.tool_calls || 0) || (w.gemini_app_turns || 0) || (w.gemini_app_tool_calls || 0);
+    if (gHas) {
+      const topTools = Object.entries(w.gemini_app_tools_by_name || {})
+        .sort((a, b) => (Number(b[1]) || 0) - (Number(a[1]) || 0))
+        .slice(0, 4)
+        .map(([k, v]) => `${esc(k)} ${v}`).join(' · ');
+      gemEl.hidden = false;
+      setHTML(gemEl, [
+        `<div class="dim small ai-gemini-head"><span>Gemini Desktop App</span><span class="dim">turn-only · no token logs</span></div>`,
+        `<div class="stats ai-gemini-stats">`,
+        stat(g.turns || 0, 'Today turns', 'var(--cyan)'),
+        stat(g.tool_calls || 0, 'Today tool calls', 'var(--text)'),
+        stat(w.gemini_app_turns || 0, 'Week turns', 'var(--text)'),
+        stat(w.gemini_app_tool_calls || 0, topTools || 'Week tool calls', 'var(--green)'),
+        `</div>`,
+      ].join(''));
+    } else {
+      gemEl.hidden = true;
+      setHTML(gemEl, '');
+    }
+  }
 
   // 12-week bars: Claude output per week (the newest is the week so far)
   const max = Math.max(1, ...weeks.map(outOf));

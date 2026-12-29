@@ -11,7 +11,7 @@ const segHtml = (segs) => (segs || []).map(([t, c]) => `<span style="color:${col
 const slide = (p, tag) => (p.slides || []).find((s) => s.tag === tag);
 const REDUCE = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const CARD_FOR = { SYS: 'c-stab', HW: 'c-gpu', DISK: 'c-disks', RUN: 'c-chains', AI: 'c-ai', NIGHT: 'c-awayq', GIT: 'c-work', NOTE: 'c-work' };
-const hist = { t: [], gpu: [], vram: [], ram: [], cpu: [], temp: [], hotspot: [], down: [], up: [] };
+const hist = { t: [], gpu: [], vram: [], ram: [], cpu: [], temp: [], hotspot: [], down: [], up: [], spilled: [], tps: [] };
 let range = '1h';
 const SPAN = { '1h': 3600, '24h': 86400, '7d': 604800 };
 let last = 0, es = null, themes = {}, themeName = null, payload = null, seenFeed = new Set(), firstFeed = true;

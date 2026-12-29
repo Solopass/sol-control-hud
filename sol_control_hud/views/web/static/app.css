@@ -488,7 +488,10 @@ dialog.hud-dialog::backdrop { background:rgba(5,8,15,.65); overflow:hidden; over
 .ai-lists { display:grid; grid-template-columns:1fr 1fr; gap:12px; margin:6px 0; font-size:12px; }
 .ai-lists .row { display:flex; justify-content:space-between; gap:8px; padding:2px 0; border-bottom:1px solid var(--badge); }
 .ai-lists .row span:first-child { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-@media (max-width: 700px) { .ai-lists { grid-template-columns:1fr; } }
+.ai-gemini { margin:10px 0; padding:10px 12px; border:1px solid var(--border, rgba(255,255,255,.1)); border-radius:10px; background:rgba(255,255,255,.025); }
+.ai-gemini-head { margin-bottom:6px; display:flex; justify-content:space-between; gap:8px; }
+.ai-gemini-stats { margin:0; grid-template-columns:repeat(4, 1fr); }
+@media (max-width: 700px) { .ai-lists { grid-template-columns:1fr; } .ai-gemini-stats { grid-template-columns:repeat(2, 1fr); } }
 .stats span { color:var(--dim); font-size:11px; }
 
 /* model controls (Local AI card) */
@@ -724,8 +727,9 @@ button.mini.on { border-color:var(--cyan); color:var(--cyan); background:color-m
   background:var(--badge); margin-bottom:4px; }
 .srow > span { display:flex; flex-direction:column; gap:2px; min-width:0; }
 .srow.col { flex-direction:column; align-items:stretch; }
-.srow select, .srow .snum { background:var(--card); color:var(--text); border:1px solid var(--line); border-radius:7px; padding:4px 8px; font-size:12px; }
+.srow select, .srow .snum, .srow .stext { background:var(--card); color:var(--text); border:1px solid var(--line); border-radius:7px; padding:4px 8px; font-size:12px; }
 .srow .snum { width:70px; }
+.srow .stext { width:180px; }
 .srow.warnrow { border:1px solid color-mix(in srgb, var(--amber) 45%, var(--line)); }
 .srow.warnrow b { color:var(--amber); }
 .schips { display:flex; flex-wrap:wrap; gap:6px 14px; font-size:12px; }
@@ -1657,3 +1661,23 @@ body.view-wide main.grid { grid-template-columns:repeat(auto-fill, minmax(330px,
 #c-torlink .torlink-bar { height:6px; border-radius:99px; background:rgba(255,255,255,.08); overflow:hidden; }
 #c-torlink .torlink-bar-fill { height:100%; border-radius:99px; background:linear-gradient(90deg, var(--cyan), var(--green)); transition:width 1s linear; }
 #c-torlink .torlink-dl-meta { display:flex; justify-content:space-between; gap:8px; font-size:11px; margin-top:4px; }
+
+/* Phase 2: Persistent Notification Center Drawer, Bell Badge, Playground Thread & Shortcuts Modal */
+.alert-bell-btn { position:relative; }
+.alert-badge { position:absolute; top:-4px; right:-5px; min-width:16px; height:16px; padding:0 4px; border-radius:99px; font-size:10px; font-weight:700; line-height:16px; text-align:center; color:#0b1017; }
+.alert-badge.ok { background:var(--green); }
+.alert-badge.warn { background:var(--amber); }
+.alert-badge.bad { background:var(--red); color:#fff; }
+.alert-drawer { position:fixed; top:0; right:0; width:min(420px, 92vw); height:100vh; z-index:90; display:flex; flex-direction:column; background:color-mix(in srgb, var(--card) 94%, #000); border-left:1px solid var(--line); box-shadow:-12px 0 36px rgba(0,0,0,.45); backdrop-filter:blur(12px); }
+.alert-drawer[hidden] { display:none; }
+.alert-drawer-head { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:12px 14px; border-bottom:1px solid var(--line); }
+.alert-drawer-list { flex:1; overflow-y:auto; padding:10px 12px; display:flex; flex-direction:column; gap:8px; }
+.alert-item { border:1px solid var(--line); border-radius:8px; padding:8px 10px; background:rgba(255,255,255,.025); cursor:pointer; display:flex; flex-direction:column; gap:4px; }
+.alert-item.read { opacity:.68; }
+.alert-item:hover { border-color:var(--cyan); }
+.alert-item-head { display:flex; align-items:center; gap:6px; flex-wrap:wrap; font-size:12.5px; }
+.alert-item-acts { display:flex; justify-content:flex-end; gap:6px; }
+.pg-thread { display:flex; flex-direction:column; gap:4px; padding:6px 8px; border-radius:6px; background:rgba(255,255,255,.03); border:1px solid var(--line); max-height:110px; overflow-y:auto; margin-bottom:6px; }
+.pg-turn { font-size:11.5px; line-height:1.35; }
+.shortcuts-list { padding:10px 14px 14px; display:flex; flex-direction:column; gap:8px; }
+.shortcuts-list kbd { background:var(--badge); border:1px solid var(--line); border-radius:5px; padding:2px 7px; font-size:11px; font-family:ui-monospace,Consolas,monospace; }

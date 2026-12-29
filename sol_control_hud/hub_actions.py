@@ -71,6 +71,10 @@ def do_action(self, action: str, target: str = "", body: dict | None = None) -> 
     """The dashboard's buttons. Machine changes go through the same safe paths as the ticker and the Away panel."""
     import os
     import subprocess
+    from .action_registry import REGISTRY
+    dispatched = REGISTRY.dispatch(action, self, target=target, body=body)
+    if dispatched is not None:
+        return dispatched
     llm = _hub.Path(os.environ.get("SOL_LLM_DIR", r"D:\AI\Cache\llm"))
     if action == "restart":
         from .paths import ROOT
@@ -86,6 +90,50 @@ def do_action(self, action: str, target: str = "", body: dict | None = None) -> 
         import threading
         threading.Thread(target=restart_chain_runner, name="restart-chains", daemon=True).start()
         return {"ok": True, "why": "Restarting the chain runner… (a running chain picks up where it stopped)"}
+    if action == "alerts_mark_read":
+        notifier = getattr(self, "notifier", None)
+        if notifier is None:
+            return {"ok": False, "why": "notifier unavailable"}
+        aid = (body or {}).get("id")
+        try:
+            alert_id = int(aid) if aid not in (None, "") else None
+        except (TypeError, ValueError):
+            return {"ok": False, "why": "invalid alert id"}
+        changed = notifier.mark_read(alert_id)
+        return {"ok": True, "why": f"Marked {changed} alert(s) read", **notifier.alerts_payload()}
+    if action == "alerts_clear":
+        notifier = getattr(self, "notifier", None)
+        if notifier is None:
+            return {"ok": False, "why": "notifier unavailable"}
+        notifier.clear_history()
+        return {"ok": True, "why": "Cleared alert history", **notifier.alerts_payload()}
+    if action == "alerts_snooze":
+        notifier = getattr(self, "notifier", None)
+        if notifier is None:
+            return {"ok": False, "why": "notifier unavailable"}
+        kind = str((body or {}).get("kind") or target or "").strip()
+        try:
+            minutes = int((body or {}).get("minutes", 60))
+        except (TypeError, ValueError):
+            minutes = 60
+        res = notifier.snooze(kind, minutes)
+        return {**res, **notifier.alerts_payload()}
+    if action == "chain_rerun_step":
+        from .chains.store import Store
+        db_path = llm / "runs.sqlite"
+        if not db_path.exists():
+            return {"ok": False, "why": "runs.sqlite not found"}
+        try:
+            run_id = int((body or {}).get("run_id") or target)
+            step_idx = int((body or {}).get("step_idx", 0))
+        except (TypeError, ValueError):
+            return {"ok": False, "why": "invalid run_id or step_idx"}
+        st = Store(db_path, auto_prune=False)
+        try:
+            res = st.prepare_rerun_from_step(run_id, step_idx)
+            return {**res, "why": res.get("why") or f"Re-queued run #{run_id} from step {step_idx}"}
+        finally:
+            st.close()
     if action == "stop_ai":
         state_file = llm / "state.json"
         try:

@@ -266,6 +266,8 @@ class Hub:
         self._last_health = 0.0
         self._last_media_check = 0.0
         self._media_stuck_seen: set[str] = set()
+        self._claude_usage_seen: set[str] = set()
+        self._container_down_seen: set[str] = set()
         self.autostart_results: dict[str, dict] = {}      # name -> {ok, why, at}: what the HUD's start-up autostart did
         self._hud_started = time.monotonic()
         self._deck_watch = deck_services.DownWatch()      # warns once per down period of an autostart project
@@ -467,8 +469,14 @@ class Hub:
         if not isinstance(self.settings.get("notify"), dict):
             self.settings["notify"] = json.loads(json.dumps(notify.DEFAULTS))
         llm = Path(r"D:\AI\Cache\llm")
-        self.notifier = notify.Notifier(self.settings["notify"], llm / "away.jsonl", llm / "chains.log",
-                                        session_fn=night_summary)
+        self.notifier = notify.Notifier(
+            self.settings["notify"],
+            llm / "away.jsonl",
+            llm / "chains.log",
+            session_fn=night_summary,
+            history_path=DATA_DIR / "alerts-history.json",
+            rules={**notify.DEFAULT_ALERT_RULES, **(self.settings.get("alert_rules") or {})},
+        )
 
     def notify_now(self, title: str, text: str, level: str = "info") -> bool:
         ok = bool(self.tray and self.tray.notify(title, text, level))
@@ -895,6 +903,13 @@ class Hub:
                     self._last_digest_check = time.monotonic()
                     extra += self._ai_inbox_notices()
                     extra += self._weekly_digest(snap)
+                    cols = getattr(self, "collectors", None) or {}
+                    if "ai_usage" in cols:
+                        from .notify import from_ai_usage
+                        extra += from_ai_usage(cols["ai_usage"].get(), rules=self.notifier.rules, seen=self._claude_usage_seen)
+                    if "linux_servers" in cols:
+                        from .notify import from_containers
+                        extra += from_containers(cols["linux_servers"].get(), rules=self.notifier.rules, seen=self._container_down_seen)
                 for n in self.notifier.check(self._prev_snap, snap, busy, extra):
                     self.notify_now(n.title, n.text, n.level)
                 self._prev_snap = snap

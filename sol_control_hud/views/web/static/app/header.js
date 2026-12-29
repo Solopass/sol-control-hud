@@ -71,8 +71,25 @@ async function openDoctorModal() {
   }
 }
 
+async function copyDiagnosticSnapshot(btn) {
+  const prev = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = 'Copying…'; }
+  try {
+    const res = await (await fetch('/api/diagnostic-bundle', { cache: 'no-store' })).json();
+    if (!res?.ok || !res.markdown) throw new Error('bundle failed');
+    await navigator.clipboard.writeText(res.markdown);
+    toast(`Copied diagnostic snapshot (${Math.round(res.markdown.length / 1024 * 10) / 10} KB)`);
+  } catch (err) {
+    toast('Could not copy diagnostic snapshot');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = prev; }
+  }
+}
+window.copyDiagnosticSnapshot = copyDiagnosticSnapshot;
+
 if ($('qbDoctorBtn')) $('qbDoctorBtn').onclick = openDoctorModal;
 if ($('doctorRefreshBtn')) $('doctorRefreshBtn').onclick = openDoctorModal;
+if ($('doctorCopySnapBtn')) $('doctorCopySnapBtn').onclick = () => copyDiagnosticSnapshot($('doctorCopySnapBtn'));
 if ($('doctorModalClose')) $('doctorModalClose').onclick = () => { $('doctorModal').hidden = true; };
 if ($('doctorModal')) {
   $('doctorModal').addEventListener('click', (e) => { if (e.target.id === 'doctorModal') $('doctorModal').hidden = true; });

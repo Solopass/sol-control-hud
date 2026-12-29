@@ -98,6 +98,7 @@
       <button class="qb-btn ghost" id="qbScratchBtn" title="Quick scratchpad / new note"><svg class="ui-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6M8 13h8M8 17h5"/></svg> Scratch</button>
       <button class="qb-btn ghost" id="qbHygieneBtn" title="Open Workspace Hygiene Python GUI menu (Shift+click for CLI)"><svg class="ui-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v18"/><path d="m5 8 7-5 7 5"/><path d="M5 16h14"/><path d="M8 21h8"/></svg> Hygiene</button>
       <button class="qb-btn ghost" id="qbDoctorBtn" title="Run live SOL Doctor system check"><svg class="ui-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg> Doctor</button>
+      <button class="qb-btn ghost alert-bell-btn" id="qbAlertBell" title="Alert history &amp; snoozes (Alt+N)">🔔<span class="alert-badge ok" id="qbAlertBadge" hidden>0</span></button>
     </div>
   </div>
 </nav>
@@ -151,6 +152,8 @@
     <div class="note" id="vramHeadroom"></div>
     <div class="note chipline" id="vramIntel" hidden></div>
     <canvas class="chart" id="chVram" data-series="vram" data-max="16"></canvas>
+    <canvas class="chart short" id="chAiSpeed" data-series="tps,spilled" data-max="auto,8" title="AI generation speed (tok/s) and VRAM spill (GB) — visible on 24h / 7d"></canvas>
+    <div class="legend"><span style="--c:var(--green)">tok/s</span><span style="--c:var(--red)">spilled GB</span></div>
     <div class="vram-procs-box" id="vramProcsBox"></div>
   </article>
 
@@ -181,12 +184,16 @@
           <option value="sol-long">📜 sol-long (64k context)</option>
           <option value="gemini-3.8-flash">✨ Gemini 3.8 Flash</option>
         </select>
+        <button class="mini ghost" id="pgNewChatBtn" title="Start a new multi-turn conversation">New chat</button>
+        <button class="mini ghost" id="pgSaveNoteBtn" title="Save conversation to 1Notebook/Answers">Save note</button>
         <button class="mini ghost" id="pgClear" title="Clear console">Clear</button>
       </div>
     </h2>
     <div class="pg-body">
+      <div class="pg-thread" id="pgThread" hidden></div>
       <div class="pg-input-row">
         <textarea id="pgPrompt" rows="2" placeholder="Ask local AI or Gemini anything... (Ctrl+Enter to send)"></textarea>
+        <button id="pgAbortBtn" class="mini danger" hidden title="Abort streaming generation">⏹ Abort</button>
         <button id="pgSend" class="go">Send</button>
       </div>
       <div class="pg-options-row">
@@ -774,7 +781,7 @@
   </article>
 
   <article class="card tier-quiet" id="c-health">
-    <h2>HUD health <span class="pill" id="healthPill">…</span></h2>
+    <h2><span>HUD health <span class="pill" id="healthPill">…</span></span><button class="mini ghost" id="healthCopySnapBtn" title="Copy secret-scrubbed Markdown diagnostic snapshot">📋 Copy Snapshot</button></h2>
     <div class="row"><span>Up since</span><span id="healthUp">–</span></div>
     <div class="row"><span>Ended without Exit</span><b id="healthRestarts">–</b></div>
     <div class="row"><span>Its own cost</span><span id="healthCost">–</span></div>
@@ -840,8 +847,9 @@
   </article>
 
   <article class="card wide" id="c-ai-usage">
-    <h2>AI Usage <span class="dim" id="aiUsageWeek"></span> <span class="pill ok" id="aiUsagePill">Claude &amp; Antigravity</span></h2>
+    <h2>AI Usage <span class="dim" id="aiUsageWeek"></span> <span class="pill ok" id="aiUsagePill">Claude, Antigravity &amp; Gemini App</span></h2>
     <div class="stats" id="aiUsageStats"></div>
+    <div class="ai-gemini" id="aiUsageGemini" hidden></div>
     <div class="ai-trend" id="aiUsageTrend" title="Claude output tokens per week (last 12 weeks)"></div>
     <div class="ai-heat" id="aiUsageHeat" title="AI output per day, last year (Claude + Antigravity)"></div>
     <div class="ai-lists">
@@ -949,6 +957,7 @@
     <header>
       <b><svg class="ui-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg> SOL System Doctor</b>
       <div class="modal-acts">
+        <button id="doctorCopySnapBtn" class="mini ghost" title="Copy secret-scrubbed Markdown diagnostic snapshot">📋 Copy Snapshot</button>
         <button id="doctorRefreshBtn" class="mini ghost" title="Re-run checks">⟳ Re-check</button>
         <button id="doctorModalClose" class="ghost">✕</button>
       </div>
@@ -956,6 +965,44 @@
     <div class="doctor-body" id="doctorModalBody"><div class="empty">Running checks…</div></div>
   </div>
 </div>
+<!-- Persistent Notification Center Drawer (Alt+N) -->
+<aside class="alert-drawer" id="alertDrawer" hidden aria-label="Alert history">
+  <div class="alert-drawer-head">
+    <b>Alerts</b>
+    <div class="modal-acts">
+      <select id="alertLevelFilter" class="mini-select" aria-label="Filter alert severity">
+        <option value="all">All</option>
+        <option value="error">Errors</option>
+        <option value="warning">Warnings</option>
+        <option value="info">Info</option>
+      </select>
+      <button class="mini ghost" id="alertMarkReadBtn" title="Mark all read">Read all</button>
+      <button class="mini ghost" id="alertClearBtn" title="Clear alert history">Clear</button>
+      <button class="mini ghost" id="alertDrawerClose">✕</button>
+    </div>
+  </div>
+  <div class="alert-drawer-list" id="alertDrawerList"><div class="empty">loading alerts…</div></div>
+</aside>
+
+<!-- Keyboard Shortcuts Cheat Sheet Modal (?) -->
+<div class="modal" id="shortcutsModal" hidden>
+  <div class="sheet sheet-sm">
+    <header>
+      <b>Keyboard Shortcuts</b>
+      <button id="shortcutsModalClose" class="ghost">✕</button>
+    </header>
+    <div class="shortcuts-list">
+      <div class="srow"><span>Command palette &amp; sol-search</span><kbd>Ctrl+K</kbd></div>
+      <div class="srow"><span>Switch layout presets 1–6</span><kbd>Alt+1 … Alt+6</kbd></div>
+      <div class="srow"><span>Toggle half-screen / full-screen</span><kbd>Alt+F</kbd></div>
+      <div class="srow"><span>Focus Quick AI Console prompt</span><kbd>Alt+A</kbd></div>
+      <div class="srow"><span>Open / close Alert Center drawer</span><kbd>Alt+N</kbd></div>
+      <div class="srow"><span>Close active modal or drawer</span><kbd>Esc</kbd></div>
+      <div class="srow"><span>Show this cheat sheet</span><kbd>?</kbd></div>
+    </div>
+  </div>
+</div>
+
 <script src="/static/app.js"></script>
 <script src="/static/app/charts.js"></script>
 <script src="/static/app/render.js"></script>
@@ -983,6 +1030,7 @@
 <script src="/static/app/ports.js"></script>
 <script src="/static/app/overnight.js"></script>
 <script src="/static/app/playground.js"></script>
+<script src="/static/app/shortcuts.js"></script>
 <script src="/static/app/procs.js"></script>
 <script src="/static/app/git-history.js"></script>
 <script src="/static/app/media-deck.js"></script>

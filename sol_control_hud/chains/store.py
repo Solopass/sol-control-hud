@@ -234,3 +234,121 @@ class Store:
         with self._lock:
             rows = self._db.execute("SELECT * FROM events WHERE run_id=? AND id>? ORDER BY id", (run_id, after_id)).fetchall()
         return [{**dict(r), "data": json.loads(r["data"] or "{}")} for r in rows]
+
+    def _build_run_with_steps(self, rd: dict) -> dict:
+        rid = rd["id"]
+        evs = self.events(rid)
+        saved = self.saved_outputs(rid)
+        step_order: list[str] = []
+        step_map: dict[str, dict] = {}
+
+        def _ensure(step_name: str) -> dict:
+            if step_name not in step_map:
+                step_order.append(step_name)
+                step_map[step_name] = {
+                    "step_idx": len(step_order) - 1,
+                    "name": step_name,
+                    "model": None,
+                    "started_at": None,
+                    "duration_s": None,
+                    "prompt_tokens": None,
+                    "completion_tokens": None,
+                    "check_ok": None,
+                    "error": None,
+                    "output_preview": "",
+                    "status": "pending",
+                }
+            return step_map[step_name]
+
+        for e in evs:
+            sname = e.get("step")
+            if not sname:
+                continue
+            d = e.get("data") or {}
+            st = _ensure(sname)
+            kind = e.get("kind")
+            if kind == "step_started":
+                st["started_at"] = e.get("at")
+                st["status"] = "running"
+                if d.get("model"):
+                    st["model"] = d["model"]
+            elif kind == "attempt":
+                if d.get("model"):
+                    st["model"] = d["model"]
+                if d.get("prompt_tokens") is not None:
+                    st["prompt_tokens"] = d["prompt_tokens"]
+                if d.get("completion_tokens") is not None:
+                    st["completion_tokens"] = d["completion_tokens"]
+            elif kind == "step_succeeded":
+                st["status"] = "succeeded"
+                st["check_ok"] = True
+                if st["started_at"] is not None:
+                    st["duration_s"] = round(max(0.0, e["at"] - st["started_at"]), 2)
+            elif kind == "step_failed":
+                st["status"] = "failed"
+                st["check_ok"] = False
+                st["error"] = str(d.get("error") or d.get("reason") or "")[:300]
+                if st["started_at"] is not None:
+                    st["duration_s"] = round(max(0.0, e["at"] - st["started_at"]), 2)
+
+        for sname, items in saved.items():
+            st = _ensure(sname)
+            val = items.get(WHOLE)
+            if val is None and items:
+                val = next(iter(items.values()))
+            if val is not None:
+                txt = val if isinstance(val, str) else json.dumps(val, ensure_ascii=False)
+                st["output_preview"] = txt[:240]
+                if st["status"] == "pending":
+                    st["status"] = "succeeded"
+
+        dur = None
+        if rd.get("started_at") and rd.get("finished_at"):
+            dur = round(max(0.0, rd["finished_at"] - rd["started_at"]), 2)
+        return {
+            "id": rid,
+            "workflow": rd.get("workflow"),
+            "source": rd.get("source"),
+            "status": rd.get("status"),
+            "error": rd.get("error"),
+            "created_at": rd.get("created_at"),
+            "started_at": rd.get("started_at"),
+            "finished_at": rd.get("finished_at"),
+            "duration_s": dur,
+            "steps": [step_map[n] for n in step_order],
+        }
+
+    def recent_runs_with_steps(self, workflow: str | None = None, limit: int = 15) -> list[dict]:
+        """Return recent runs enriched with per-step timeline telemetry derived from events + step_outputs."""
+        lim = max(1, min(100, int(limit)))
+        with self._lock:
+            if workflow:
+                runs = self._db.execute(
+                    "SELECT * FROM runs WHERE workflow=? OR source LIKE ? ORDER BY id DESC LIMIT ?",
+                    (workflow, f"%{workflow}%", lim),
+                ).fetchall()
+            else:
+                runs = self._db.execute("SELECT * FROM runs ORDER BY id DESC LIMIT ?", (lim,)).fetchall()
+        return [self._build_run_with_steps(dict(r)) for r in runs]
+
+    def prepare_rerun_from_step(self, run_id: int, step_idx: int) -> dict:
+        """Keep outputs for steps < step_idx, drop outputs for steps >= step_idx, and re-queue the run."""
+        rid = int(run_id)
+        with self._lock:
+            row = self._db.execute("SELECT * FROM runs WHERE id=?", (rid,)).fetchone()
+        if row is None:
+            return {"ok": False, "why": f"run {rid} not found"}
+        rd = dict(row)
+        if rd.get("status") == "running":
+            return {"ok": False, "why": f"run {rid} is currently running"}
+        target = self._build_run_with_steps(rd)
+        ordered = [s["name"] for s in target["steps"]]
+        if not ordered:
+            return {"ok": False, "why": f"run {rid} has no recorded steps"}
+        idx = max(0, min(int(step_idx), len(ordered) - 1))
+        kept = ordered[:idx]
+        dropped = ordered[idx:]
+        self.forget_outputs(rid, dropped)
+        self.set_status(rid, "queued")
+        self.event(rid, "note", dropped[0], note=f"rerun requested from step {idx} ({dropped[0]})")
+        return {"ok": True, "run_id": rid, "kept_steps": kept, "dropped_steps": dropped}

@@ -380,52 +380,62 @@ function renderAi(p) {
       const why = s.ai_reason ? ` (${esc(s.ai_reason)})` : '';
       setHTML(guardBox, `<div class="guard-why">⏸ Local AI is off${why}</div><div class="guard-acts"><button class="mini go" data-act="ai_power" data-target="on">▶ Resume Desk AI</button></div>`);
       guardBox.dataset.source = 'ai';
+      delete guardBox.dataset.spillKey;
       guardBox.hidden = false;
     } else if (p.router?.up === false) {
       setHTML(guardBox, '<div class="guard-why">⚠ Router (:11440) is down</div><div class="guard-acts"><button class="mini go" data-act="ai_restart">↻ Restart Router</button></div>');
       guardBox.dataset.source = 'ai';
+      delete guardBox.dataset.spillKey;
       guardBox.hidden = false;
     } else if (s.vram_spill_impact === 'slow' || (s.vram_spilled_gb || 0) >= 1.0) {
-      const top = (s.vram_processes || []).slice(0, 3)
-        .map((pr) => `${esc(pr.name || pr.exe || '?')} ${Math.round((pr.mb || pr.vram_mb || 0))}M`)
+      const topList = (s.vram_processes || []).slice(0, 3)
+        .map((pr) => `${esc(pr.name || pr.exe || '?')} ${Number(pr.dedicated_gb || 0).toFixed(1)}G`)
         .join(', ');
       const spillGb = Number(s.vram_spilled_gb || 0).toFixed(1);
       const tpsTxt = s.ai_tps ? ` (${Math.round(s.ai_tps)} tok/s)` : '';
       const mod = s.ai_model || '';
-      const topHtml = top ? `<div class="dim small" style="margin-top:2px">Top VRAM: ${top}</div>` : '';
-      setHTML(guardBox,
-        `<div class="guard-why">⚠ ${esc(mod || 'Model')} spilled ${spillGb} GB to RAM${tpsTxt}</div>${topHtml}`
-        + `<div class="guard-acts">`
-        + `<button class="mini go" id="vramFreeReloadBtn" data-model="${esc(mod)}">Free VRAM &amp; Reload</button>`
-        + (mod ? `<button class="mini ghost" data-act="model" data-target="${esc(mod)}" data-op="unload">Unload</button>` : '')
-        + `</div>`
-      );
-      const frBtn = $('vramFreeReloadBtn');
-      if (frBtn) {
-        frBtn.onclick = async () => {
-          frBtn.disabled = true;
-          frBtn.textContent = 'Freeing…';
-          try {
-            const c = await post('/api/action', { action: 'vram_close_apps' });
-            if (typeof toast === 'function' && c?.why) toast(c.why);
-            const targetMod = frBtn.dataset.model;
-            if (targetMod) {
-              frBtn.textContent = 'Reloading…';
-              await new Promise((res) => setTimeout(res, 1500));
-              const u = await post('/api/action', { action: 'model', target: targetMod, op: 'unload' });
-              const l = await post('/api/action', { action: 'model', target: targetMod, op: 'load' });
-              if (typeof toast === 'function') toast(l?.why || u?.why || `Reloaded ${targetMod}`);
+      const spillKey = `${mod}|${spillGb}|${tpsTxt}|${topList}`;
+      if (!window._vramFreeBusy && (guardBox.dataset.source !== 'spill' || guardBox.dataset.spillKey !== spillKey)) {
+        const topHtml = topList ? `<div class="dim small" style="margin-top:2px">Top VRAM: ${topList}</div>` : '';
+        setHTML(guardBox,
+          `<div class="guard-why">⚠ ${esc(mod || 'Model')} spilled ${spillGb} GB to RAM${tpsTxt}</div>${topHtml}`
+          + `<div class="guard-acts">`
+          + `<button class="mini go" id="vramFreeReloadBtn" data-model="${esc(mod)}">Free VRAM &amp; Reload</button>`
+          + (mod ? `<button class="mini ghost" data-act="model" data-target="${esc(mod)}" data-op="unload">Unload</button>` : '')
+          + `</div>`
+        );
+        const frBtn = $('vramFreeReloadBtn');
+        if (frBtn) {
+          frBtn.onclick = async () => {
+            window._vramFreeBusy = true;
+            frBtn.disabled = true;
+            frBtn.textContent = 'Freeing…';
+            try {
+              const c = await post('/api/action', { action: 'vram_close_apps' });
+              if (typeof toast === 'function' && c?.why) toast(c.why);
+              const targetMod = frBtn.dataset.model;
+              if (targetMod) {
+                frBtn.textContent = 'Reloading…';
+                await new Promise((res) => setTimeout(res, 1500));
+                const u = await post('/api/action', { action: 'model', target: targetMod, op: 'unload' });
+                const l = await post('/api/action', { action: 'model', target: targetMod, op: 'load' });
+                if (typeof toast === 'function') toast(l?.why || u?.why || `Reloaded ${targetMod}`);
+              }
+            } finally {
+              window._vramFreeBusy = false;
+              delete guardBox.dataset.spillKey;
+              if (frBtn.isConnected) { frBtn.disabled = false; frBtn.textContent = 'Free VRAM & Reload'; }
             }
-          } finally {
-            if (frBtn.isConnected) { frBtn.disabled = false; frBtn.textContent = 'Free VRAM & Reload'; }
-          }
-        };
+          };
+        }
+        guardBox.dataset.source = 'spill';
+        guardBox.dataset.spillKey = spillKey;
+        guardBox.hidden = false;
       }
-      guardBox.dataset.source = 'spill';
-      guardBox.hidden = false;
-    } else if (guardBox.dataset.source === 'ai' || guardBox.dataset.source === 'spill') {
+    } else if (!window._vramFreeBusy && (guardBox.dataset.source === 'ai' || guardBox.dataset.source === 'spill')) {
       guardBox.hidden = true;
       delete guardBox.dataset.source;
+      delete guardBox.dataset.spillKey;
     }
   }
   const qbPw = $('qbAiPowerBtn');

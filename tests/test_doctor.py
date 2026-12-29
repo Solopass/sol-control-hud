@@ -36,8 +36,39 @@ def test_spilled_model_and_stale_backup_warn():
 
 
 def test_wrong_backend_fails_and_unknown_warns():
-    assert levels({**HEALTHY, "backend": {**HEALTHY["backend"], "library": "ROCm"}})["GPU backend"] == FAIL
+    assert levels({**HEALTHY, "backend": {**HEALTHY["backend"], "library": "ROCm"}})["GPU backend"] == OK
+    assert levels({**HEALTHY, "backend": {**HEALTHY["backend"], "library": "Vulkan"}})["GPU backend"] == OK
+    assert levels({**HEALTHY, "backend": {**HEALTHY["backend"], "library": "CPU"}})["GPU backend"] == FAIL
     assert levels({**HEALTHY, "backend": {"known": False}})["GPU backend"] == WARN
+
+
+def test_chain_daemon_and_semantic_index_checks():
+    ok = {
+        **HEALTHY,
+        "chain_daemon": {"age_s": 12.0},
+        "semantic_index": {"exists": True, "age_hours": 4.0, "embed_up": True},
+    }
+    lv = levels(ok)
+    assert lv["Chain daemon"] == OK
+    assert lv["Semantic index (sol-search)"] == OK
+
+    stale = {
+        **HEALTHY,
+        "chain_daemon": {"age_s": 300.0},
+        "semantic_index": {"exists": True, "age_hours": 72.0, "embed_up": False},
+    }
+    lv2 = levels(stale)
+    assert lv2["Chain daemon"] == WARN
+    assert lv2["Semantic index (sol-search)"] == WARN
+
+    missing = {
+        **HEALTHY,
+        "chain_daemon": {"age_s": None},
+        "semantic_index": {"exists": False, "age_hours": None, "embed_up": False},
+    }
+    lv3 = levels(missing)
+    assert lv3["Chain daemon"] == WARN
+    assert lv3["Semantic index (sol-search)"] == WARN
 
 
 def test_answer_speed_warns_when_slow():

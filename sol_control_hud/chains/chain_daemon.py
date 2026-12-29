@@ -116,6 +116,13 @@ def parse_schedule(text: str) -> dict:
     t = " ".join(str(text).lower().split())
     if t == "on away":
         return {"kind": "away"}
+    if t == "on wake":
+        return {"kind": "event", "event": "wake", "target": ""}
+    if t == "on after-game":
+        return {"kind": "event", "event": "after-game", "target": ""}
+    m = re.fullmatch(r"on repo-ship\s+([a-z0-9._\-]+)", t)
+    if m:
+        return {"kind": "event", "event": "repo-ship", "target": m.group(1)}
     m = re.fullmatch(r"daily (\d{1,2}):(\d{2})", t)
     if m:
         return {"kind": "at", "days": list(range(7)), "h": int(m.group(1)), "m": int(m.group(2))}
@@ -161,6 +168,8 @@ def _months_from(now: datetime, step: int):
 
 def last_occurrence(sched: dict, now: datetime) -> datetime | None:
     """The most recent scheduled time at or before now (within the last 8 days; monthly: this month or last)."""
+    if sched.get("kind") in ("away", "event"):
+        return None
     if "mday" in sched:
         for (y, mo), _ in zip(_months_from(now, -1), range(2)):
             if (at := _month_at(sched, y, mo)) <= now:
@@ -177,6 +186,8 @@ def last_occurrence(sched: dict, now: datetime) -> datetime | None:
 
 def next_occurrence(sched: dict, now: datetime) -> datetime | None:
     """The next scheduled time after now (for the ticker: "next: Weekly digest Sun 20:00")."""
+    if sched.get("kind") in ("away", "event"):
+        return None
     if "mday" in sched:
         for (y, mo), _ in zip(_months_from(now, 1), range(2)):
             if (at := _month_at(sched, y, mo)) > now:
@@ -432,12 +443,39 @@ class Daemon:
             return
         info.pop("schedule_error", None)
         nxt = next_occurrence(sched, now) if sched["kind"] == "at" else None
-        self._scheduled.append({"chain": path.stem, "next": nxt.strftime("%Y-%m-%dT%H:%M") if nxt else "on away"})
+        label = nxt.strftime("%Y-%m-%dT%H:%M") if nxt else (f"on {sched['event']}" + (f" {sched['target']}" if sched.get("target") else "") if sched["kind"] == "event" else "on away")
+        self._scheduled.append({"chain": path.stem, "next": label})
         if sched["kind"] == "away":
             since = engine_since()
             if self.mode() == "away" and since > max(info.get("last_fired", 0), info["first_seen"]):
                 info["last_fired"] = now.timestamp()
                 self._enqueue(path, "schedule: on away", new=True)
+            return
+        if sched["kind"] == "event":
+            from . import events_trigger
+            tfile = events_trigger.DEFAULT_TRIGGER_FILE
+            if not tfile.exists():
+                return
+            floor = max(info.get("last_fired", 0), info["first_seen"])
+            try:
+                raw_lines = tfile.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                return
+            for ln in reversed(raw_lines[-50:]):
+                try:
+                    ev = json.loads(ln)
+                    if not isinstance(ev, dict):
+                        continue
+                    ev_at = float(ev.get("at") or 0)
+                except (ValueError, TypeError):
+                    continue
+                if ev_at <= floor:
+                    continue
+                if events_trigger.match_trigger(sched, ev):
+                    if now.timestamp() - info.get("last_fired", 0) >= events_trigger.DEFAULT_COOLDOWN_S:
+                        info["last_fired"] = now.timestamp()
+                        self._enqueue(path, f"trigger: {meta['schedule']}", new=True)
+                    break
             return
         at = last_occurrence(sched, now)
         if at and at.timestamp() > max(info.get("last_fired", 0), info["first_seen"]):

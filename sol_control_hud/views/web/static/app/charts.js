@@ -1,7 +1,7 @@
 // charts (canvas, last hour) (split from app.js)
 'use strict';
 // ---------- charts (canvas, last hour)
-const SERIES_COLOR = { gpu: '--cyan', temp: '--amber', vram: '--cyan', ram: '--green', cpu: '--cyan', down: '--cyan', up: '--amber' };
+const SERIES_COLOR = { gpu: '--cyan', temp: '--amber', vram: '--cyan', ram: '--green', cpu: '--cyan', down: '--cyan', up: '--amber', spilled: '--red', tps: '--green' };
 function css(v) { return getComputedStyle(document.documentElement).getPropertyValue(v).trim(); }
 
 const chartVisibility = new WeakMap();
@@ -30,10 +30,12 @@ function drawChart(cv) {
   const span = SPAN[range], now = Date.now() / 1000, t0 = now - span, ts = hist.t;
   if (ts.length < 2) { g.fillStyle = css('--dim'); g.font = '11px Segoe UI'; g.fillText('collecting the last hour…', 6, h / 2); return; }
   names.forEach((name, si) => {
-    const ys = hist[name]; let max = parseFloat(maxes[si] ?? maxes[0]);
+    const ys = hist[name];
+    if (!Array.isArray(ys)) return;
+    let max = parseFloat(maxes[si] ?? maxes[0]);
     if (name === 'vram' && payload?.snapshot?.vram_total_gb) max = payload.snapshot.vram_total_gb;
     if (name === 'ram' && payload?.snapshot?.ram_total_gb) max = payload.snapshot.ram_total_gb;
-    if (Number.isNaN(max)) max = Math.max(64, ...names.flatMap((n) => hist[n].filter((v) => v != null))) * 1.15;
+    if (Number.isNaN(max)) max = Math.max(64, ...names.flatMap((n) => (hist[n] || []).filter((v) => v != null))) * 1.15;
     const color = css(SERIES_COLOR[name] || '--cyan');
     g.beginPath(); let started = false, lastX = 0;
     for (let i = 0; i < ts.length; i++) {
@@ -83,7 +85,11 @@ function initChartCrosshair(cv) {
     const names = cv.dataset.series.split(',');
     const lines = names.map((n) => {
       const val = hist[n]?.[closestIdx];
-      const unit = n.includes('kb') || n === 'down' || n === 'up' ? ' KB/s' : n.includes('temp') ? '°C' : (n === 'ram' || n === 'vram') ? ' GB' : '%';
+      const unit = n.includes('kb') || n === 'down' || n === 'up' ? ' KB/s'
+        : n.includes('temp') ? '°C'
+        : n === 'tps' ? ' tok/s'
+        : (n === 'ram' || n === 'vram' || n === 'spilled') ? ' GB'
+        : '%';
       return `${n}: <b>${val != null ? (typeof val === 'number' ? val.toFixed(1) : val) : '–'}${unit}</b>`;
     });
     const timeStr = new Date(ts[closestIdx] * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });

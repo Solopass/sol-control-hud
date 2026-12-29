@@ -99,11 +99,34 @@ function getPaletteItems(query) {
     { label: 'Inspect & Acknowledge Crashes', cat: 'Action', run: () => { closePalette(); post('/api/action', { action: 'ack_crashes' }).then((r) => toast(r.why)); } },
     { label: 'Unload All Local AI Models', cat: 'AI', run: () => { closePalette(); post('/api/action', { action: 'models_unload_all' }).then((r) => toast(r.why)); } },
     { label: 'Start Away Mode + Sleep', cat: 'System', run: () => { closePalette(); post('/api/action', { action: 'away-sleep' }).then((r) => toast(r.why)); } },
-    { label: 'Load sol-fast (Gemma 4 12B, fast, 16k context)', cat: 'Model', run: () => { closePalette(); post('/api/action', { action: 'model', target: 'sol-fast', op: 'load' }).then((r) => toast(r.why)); } },
-    { label: 'Load sol-vision (Gemma 4 12B with images)', cat: 'Model', run: () => { closePalette(); post('/api/action', { action: 'model', target: 'sol-vision', op: 'load' }).then((r) => toast(r.why)); } },
-    { label: 'Load sol-smart (Qwen4 35B reasoning, 64k)', cat: 'Model', run: () => { closePalette(); post('/api/action', { action: 'model', target: 'sol-smart', op: 'load' }).then((r) => toast(r.why)); } },
-    { label: 'Load sol-long (Qwen4 35B, same as sol-smart)', cat: 'Model', run: () => { closePalette(); post('/api/action', { action: 'model', target: 'sol-long', op: 'load' }).then((r) => toast(r.why)); } },
   ];
+
+  // Build model load items dynamically from live control.desk_models (no hardcoded model names/descriptions)
+  const deskModels = Array.isArray(control?.desk_models) ? control.desk_models : [];
+  if (deskModels.length) {
+    for (const m of deskModels) {
+      const id = typeof m === 'string' ? m : (m.id || m.name || '');
+      if (!id) continue;
+      const desc = typeof m === 'object' ? (m.note || m.description || m.label || '') : '';
+      const label = desc ? `Load ${id} (${desc})` : `Load ${id}`;
+      items.push({
+        label,
+        cat: 'Model',
+        run: () => { closePalette(); post('/api/action', { action: 'model', target: id, op: 'load' }).then((r) => toast(r.why)); }
+      });
+    }
+  } else {
+    const liveModels = Array.isArray(control?.models) ? control.models : [];
+    for (const m of liveModels) {
+      const id = typeof m === 'string' ? m : (m.id || m.name || '');
+      if (!id) continue;
+      items.push({
+        label: `Load ${id}`,
+        cat: 'Model',
+        run: () => { closePalette(); post('/api/action', { action: 'model', target: id, op: 'load' }).then((r) => toast(r.why)); }
+      });
+    }
+  }
 
   if (control?.chains) {
     for (const c of control.chains) {

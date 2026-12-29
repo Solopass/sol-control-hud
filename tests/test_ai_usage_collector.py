@@ -22,8 +22,14 @@ def test_ai_usage_collector_with_data(monkeypatch, tmp_path):
         "last_updated": f"{today_str} 17:30",
         "weekly_totals": {
             "total_turns": 500,
-            "claude": {"exact_tokens": 1200000, "turns": 150},
+            "claude": {"exact_tokens": 1200000, "fresh_tokens": 200000, "estimated_cost_usd": 4.5, "turns": 150},
             "antigravity": {"estimated_tokens": 800000, "turns": 350},
+            "gemini_app": {
+                "turns": 42,
+                "tool_calls": 310,
+                "tools_by_name": {"view_file": 120, "run_command": 80},
+                "tokens_available": False,
+            },
         },
         "daily": {
             today_str: {
@@ -43,6 +49,10 @@ def test_ai_usage_collector_with_data(monkeypatch, tmp_path):
                         "output_tokens": 15000,
                         "tool_calls": 25,
                     },
+                    "gemini_app": {
+                        "turn_count": 9,
+                        "tool_calls": 64,
+                    },
                 },
                 "models": [{"model": "Gemini 3.8 Flash", "turns": 80}],
                 "projects": ["sol-control-hud"],
@@ -56,9 +66,16 @@ def test_ai_usage_collector_with_data(monkeypatch, tmp_path):
     assert res["available"] is True
     assert res["week_id"] == "2026-W45"
     assert res["weekly"]["claude_tokens"] == 1200000
+    assert res["weekly"]["claude_fresh_tokens"] == 200000
+    assert res["weekly"]["claude_estimated_cost_usd"] == 4.5
+    assert res["weekly"]["gemini_app_turns"] == 42
+    assert res["weekly"]["gemini_app_tool_calls"] == 310
+    assert res["weekly"]["gemini_app_tools_by_name"] == {"view_file": 120, "run_command": 80}
     assert res["today"]["claude"]["turns"] == 40
     assert res["today"]["claude"]["cache_read_tokens"] == 20000
     assert res["today"]["antigravity"]["turns"] == 80
+    assert res["today"]["gemini_app"]["turns"] == 9
+    assert res["today"]["gemini_app"]["tool_calls"] == 64
 
 
 def test_ai_usage_api_endpoint(monkeypatch, tmp_path):

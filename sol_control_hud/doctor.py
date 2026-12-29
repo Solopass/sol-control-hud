@@ -5,12 +5,18 @@
 from __future__ import annotations
 
 import json
+import socket
 import sys
 import time
+from pathlib import Path
 
 from .data.collectors import displays, engines, gpu, speed, system, vram
+from .paths import DATA_DIR
 
 OK, WARN, FAIL = "OK", "WARN", "FAIL"
+VALID_BACKENDS = {"ROCm", "Vulkan"}
+SOL_INDEX_DB = Path(r"D:\AI\Cache\index\sol.db")
+CHAINS_STATE_FILE = DATA_DIR / "chains.json"
 
 
 def checks(status: dict) -> list[tuple[str, str, str]]:
@@ -46,10 +52,11 @@ def checks(status: dict) -> list[tuple[str, str, str]]:
         out.append(("  GPU backend", WARN, "unknown (no backend logs found)"))
     elif be.get("known") and be.get("library"):
         lib = be.get("library")
-        out.append(("  GPU backend", OK if lib == "Vulkan" else FAIL,
-                    f"library={lib} ({be.get('device', 'AMD Radeon RX 9070 XT')})" + ("" if lib == "Vulkan" else " - expected Vulkan; check sol-llm.ps1")))
+        ok_be = lib in VALID_BACKENDS
+        out.append(("  GPU backend", OK if ok_be else FAIL,
+                    f"library={lib} ({be.get('device', 'AMD Radeon RX 9070 XT')})" + ("" if ok_be else " - expected ROCm or Vulkan; check sol-llm.ps1")))
     elif router_up:
-        out.append(("  GPU backend", OK, "Vulkan (llama.cpp router on AMD Radeon RX 9070 XT)"))
+        out.append(("  GPU backend", OK, "ROCm/Vulkan (llama.cpp router on AMD Radeon RX 9070 XT)"))
     else:
         out.append(("  GPU backend", WARN, "no GPU backend information available"))
 
@@ -133,7 +140,63 @@ def checks(status: dict) -> list[tuple[str, str, str]]:
                     + (" - run D:\\OBVLT\\tools\\crash-watch.ps1" if bad else "")))
     else:
         out.append(("Stability since baseline", WARN, "event log query failed"))
+
+    cd = status.get("chain_daemon")
+    if isinstance(cd, dict):
+        age = cd.get("age_s")
+        if age is None:
+            out.append(("Chain daemon", WARN, "chains.json missing (daemon not reporting)"))
+        elif age < 120:
+            out.append(("Chain daemon", OK, f"heartbeat {int(age)} s ago"))
+        else:
+            out.append(("Chain daemon", WARN, f"stale heartbeat ({int(age)} s old; expected < 120 s)"))
+
+    si = status.get("semantic_index")
+    if isinstance(si, dict):
+        exists = bool(si.get("exists"))
+        age_h = si.get("age_hours")
+        embed_up = si.get("embed_up")
+        if not exists:
+            out.append(("Semantic index (sol-search)", WARN, "D:\\AI\\Cache\\index\\sol.db not found"))
+        elif age_h is not None and age_h > 48:
+            emb_txt = ", sol-embed :11443 up" if embed_up else ", sol-embed :11443 down" if embed_up is False else ""
+            out.append(("Semantic index (sol-search)", WARN, f"index is {age_h:.1f} h old (> 48 h){emb_txt}"))
+        elif embed_up is False:
+            out.append(("Semantic index (sol-search)", WARN, f"index {age_h:.1f} h old, but sol-embed :11443 unreachable"))
+        else:
+            emb_txt = ", sol-embed :11443 up" if embed_up else ""
+            age_txt = f"{age_h:.1f} h old" if age_h is not None else "present"
+            out.append(("Semantic index (sol-search)", OK, f"sol.db {age_txt}{emb_txt}"))
     return out
+
+
+def _tcp_up(host: str, port: int, timeout: float = 0.25) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def extra_health() -> dict:
+    """Lightweight non-intrusive checks for chain daemon heartbeat and sol-search index / embedder."""
+    now = time.time()
+    cd: dict = {"age_s": None}
+    try:
+        if CHAINS_STATE_FILE.exists():
+            cd["age_s"] = max(0.0, now - CHAINS_STATE_FILE.stat().st_mtime)
+    except OSError:
+        from .swallow import note
+        note("doctor.extra_health.chains")
+    si: dict = {"exists": False, "age_hours": None, "embed_up": _tcp_up("127.0.0.1", 11443)}
+    try:
+        if SOL_INDEX_DB.exists():
+            si["exists"] = True
+            si["age_hours"] = max(0.0, (now - SOL_INDEX_DB.stat().st_mtime) / 3600.0)
+    except OSError:
+        from .swallow import note
+        note("doctor.extra_health.index")
+    return {"chain_daemon": cd, "semantic_index": si}
 
 
 def collect() -> dict:
@@ -152,6 +215,7 @@ def collect() -> dict:
         "speed": speed.answer_speed(),
         "memory": system.memory(), "disks": system.disks(), "backups": system.backups(),
         "wsl": system.wsl(), "stability": system.stability(),
+        **extra_health(),
     }
     sampler.stop()
     return status

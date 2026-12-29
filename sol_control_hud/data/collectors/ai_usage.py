@@ -38,6 +38,10 @@ def get_ai_usage() -> dict:
     today_providers = today_data.get("providers", {})
     claude_today = today_providers.get("claude", {})
     ag_today = today_providers.get("antigravity", {})
+    gem_today = today_providers.get("gemini_app", {})
+    claude_weekly = weekly_totals.get("claude", {})
+    ag_weekly = weekly_totals.get("antigravity", {})
+    gem_weekly = weekly_totals.get("gemini_app", {})
 
     return {
         "available": True,
@@ -46,10 +50,15 @@ def get_ai_usage() -> dict:
         "last_updated": data.get("last_updated", ""),
         "weekly": {
             "total_turns": weekly_totals.get("total_turns", 0),
-            "claude_tokens": weekly_totals.get("claude", {}).get("exact_tokens", 0),
-            "claude_turns": weekly_totals.get("claude", {}).get("turns", 0),
-            "antigravity_tokens": weekly_totals.get("antigravity", {}).get("estimated_tokens", 0),
-            "antigravity_turns": weekly_totals.get("antigravity", {}).get("turns", 0),
+            "claude_tokens": claude_weekly.get("exact_tokens", 0),
+            "claude_fresh_tokens": claude_weekly.get("fresh_tokens", 0),
+            "claude_estimated_cost_usd": claude_weekly.get("estimated_cost_usd", 0.0),
+            "claude_turns": claude_weekly.get("turns", 0),
+            "antigravity_tokens": ag_weekly.get("estimated_tokens", 0),
+            "antigravity_turns": ag_weekly.get("turns", 0),
+            "gemini_app_turns": gem_weekly.get("turns", 0),
+            "gemini_app_tool_calls": gem_weekly.get("tool_calls", 0),
+            "gemini_app_tools_by_name": gem_weekly.get("tools_by_name", {}),
         },
         "today": {
             "date": today_str,
@@ -72,6 +81,11 @@ def get_ai_usage() -> dict:
                 "cache_read_tokens": ag_today.get("cache_read_tokens", 0),
                 "is_estimated": bool(ag_today.get("is_estimated", True)),
                 "tool_calls": ag_today.get("tool_calls", 0),
+            },
+            "gemini_app": {
+                "turns": gem_today.get("turn_count", 0),
+                "tool_calls": gem_today.get("tool_calls", 0),
+                "tokens_available": False,
             },
             "models": today_data.get("models", []),
             "projects": today_data.get("projects", []),

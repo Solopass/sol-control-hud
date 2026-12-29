@@ -73,6 +73,13 @@ $('healthTempLinks')?.addEventListener('click', async (e) => {
   }
   setTimeout(loadHealth, 1200);
 });
+if ($('healthCopySnapBtn')) {
+  $('healthCopySnapBtn').onclick = () => {
+    if (typeof window.copyDiagnosticSnapshot === 'function') {
+      window.copyDiagnosticSnapshot($('healthCopySnapBtn'));
+    }
+  };
+}
 loadHealth();
 setInterval(loadHealth, 15000);
 

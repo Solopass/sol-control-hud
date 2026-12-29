@@ -131,3 +131,18 @@ def test_old_database_gets_the_new_columns(tmp_path):
     assert cols[-2:] == ["spilled", "tps"]
     assert m.db.execute("SELECT gpu, spilled FROM minutes").fetchall() == [(5.0, None)]
     m.close()
+
+
+def test_series_includes_spilled_and_tps_null_safe(tmp_path):
+    path = tmp_path / "m.sqlite"
+    m = metrics.Metrics(path, clock=lambda: T0)
+    start = T0 // 60 * 60
+    m.add(snap(start, vram_spilled_gb=None, ai_tps=None))
+    m.add(snap(start + 60, vram_spilled_gb=1.5, ai_tps=80.0))
+    m.add(snap(start + 120, vram_spilled_gb=2.5, ai_tps=40.0))
+    m.add(snap(start + 180))
+    m.close()
+    res = metrics.series(path, 24, now=start + 240)
+    assert "spilled" in res and "tps" in res
+    assert any(v == 2.5 for v in res["spilled"])
+    assert any(v == 60.0 for v in res["tps"])

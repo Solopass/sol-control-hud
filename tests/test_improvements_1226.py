@@ -76,8 +76,10 @@ def test_top_recent_dirs_finds_recent_and_skips_system(tmp_path: Path):
 def test_hygiene_summary_endpoint(tmp_path: Path, monkeypatch):
     from fastapi.testclient import TestClient
     from sol_control_hud import hub_web
+    from sol_control_hud.data.collectors import network as net_mod
 
     monkeypatch.setattr(hub, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(net_mod, "start_network_monitor", lambda: None)
     h = hub.Hub.__new__(hub.Hub)
     h.url = "http://127.0.0.1:7900"
     h.port = 7900
@@ -107,3 +109,23 @@ def test_hygiene_summary_endpoint(tmp_path: Path, monkeypatch):
     assert r["grade"] == "A"
     assert r["score"] == 96
     assert r["dirty"] == [{"repo": "demo", "count": 2}]
+
+
+def test_index_keyword_search_skips_embedding_matrix_load(tmp_path: Path):
+    import sqlite3
+    from sol_control_hud.chains import index_tools
+
+    db = tmp_path / "mini.db"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE chunks (id INTEGER PRIMARY KEY, path TEXT, start_line INT, end_line INT, text TEXT, vec BLOB)")
+    con.execute("CREATE VIRTUAL TABLE chunks_fts USING fts5(text, content='chunks', content_rowid='id')")
+    con.execute("INSERT INTO chunks (id, path, start_line, end_line, text, vec) VALUES (1, 'D:\\Workspace\\demo\\a.py', 1, 5, 'hello ticker world', X'00000000')")
+    con.execute("INSERT INTO chunks_fts (rowid, text) VALUES (1, 'hello ticker world')")
+    con.commit()
+    con.close()
+
+    with patch.object(index_tools, "_load", side_effect=AssertionError("should not load embeddings for keyword search")):
+        hits = index_tools.search("ticker", k=3, db=db, force_keyword=True)
+    assert len(hits) == 1
+    assert hits[0]["mode"] == "keyword_only"
+    assert hits[0]["path"].endswith("a.py")

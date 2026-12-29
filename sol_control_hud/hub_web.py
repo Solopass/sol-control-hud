@@ -357,6 +357,7 @@ def build_app(self):
             "backups": c["backups"].get() if "backups" in c else {},
             "wsl": c["wsl"].get() or {},
             "stability": c["stability"].get() or {},
+            **doctor.extra_health(),
         }
         if not status["memory"] or not status["disks"]:
             from .data.collectors import system
@@ -370,6 +371,43 @@ def build_app(self):
             "exit": worst,
             "checks": [{"name": n.strip(), "indent": n.startswith("  "), "level": l, "detail": d} for n, l, d in results],
         }
+
+    @app.get("/api/diagnostic-bundle")
+    def diagnostic_bundle() -> dict:
+        """Secret-scrubbed Markdown troubleshooting snapshot (< 12 KB) for pasting into an AI chat."""
+        import time as _time
+        from . import diagnostics
+        md = diagnostics.build_diagnostic_bundle(self)
+        return {"ok": True, "markdown": md, "generated_at": _time.time()}
+
+    @app.get("/api/alerts")
+    def alerts_list() -> dict:
+        """Persistent notification center history, unread count, and active per-kind snoozes."""
+        notifier = getattr(self, "notifier", None)
+        if notifier is None:
+            return {"ok": True, "items": [], "unread": 0, "snoozed_until": {}}
+        return {"ok": True, **notifier.alerts_payload()}
+
+    @app.get("/api/chain-runs")
+    def chain_runs_list(name: str = "", limit: int = 15) -> dict:
+        """Recent chain runs with per-step timeline telemetry from runs.sqlite."""
+        import os as _os
+        from pathlib import Path as _Path
+        from .chains.store import Store
+        db_path = _Path(_os.environ.get("SOL_LLM_DIR", r"D:\AI\Cache\llm")) / "runs.sqlite"
+        if not db_path.exists():
+            return {"ok": True, "runs": []}
+        st = Store(db_path, auto_prune=False)
+        try:
+            return {"ok": True, "runs": st.recent_runs_with_steps(workflow=name.strip() or None, limit=limit)}
+        finally:
+            st.close()
+
+    @app.get("/api/actions")
+    def actions_catalog() -> dict:
+        """Catalog of typed hub actions registered in action_registry.py."""
+        from .action_registry import REGISTRY
+        return {"ok": True, "actions": REGISTRY.catalog()}
 
     @app.get("/api/guard")
     def guard_state() -> dict:
@@ -572,6 +610,143 @@ def build_app(self):
                 }
             except Exception as e:
                 return {"ok": False, "why": f"Router error: {e}"}
+
+    @app.post("/api/playground/stream")
+    def playground_stream(body: dict = Body(default={})):
+        """SSE streaming multi-turn Quick AI Console endpoint."""
+        from fastapi.responses import StreamingResponse
+        b = body or {}
+        model = str(b.get("model", "sol-fast")).strip()
+        raw_msgs = b.get("messages")
+        system = str(b.get("system", "")).strip()
+        use_context = bool(b.get("use_context", False))
+        messages: list[dict] = []
+        if system:
+            messages.append({"role": "system", "content": system})
+        if isinstance(raw_msgs, list) and raw_msgs:
+            for m in raw_msgs:
+                if isinstance(m, dict) and m.get("role") in ("user", "assistant", "system") and str(m.get("content", "")).strip():
+                    messages.append({"role": m["role"], "content": str(m["content"])})
+        else:
+            p = str(b.get("prompt", "")).strip()
+            if p:
+                messages.append({"role": "user", "content": p})
+
+        user_prompt = next((m["content"] for m in reversed(messages) if m["role"] == "user"), "")
+        if not user_prompt:
+            def _empty():
+                yield f"data: {_hub.json.dumps({'type': 'error', 'why': 'Prompt cannot be empty'})}\n\n"
+            return StreamingResponse(_empty(), media_type="text/event-stream")
+
+        try:
+            temp = float(b["temperature"]) if b.get("temperature") not in (None, "") else None
+            max_tok = int(b.get("max_tokens", 2048)) if b.get("max_tokens") not in (None, "") else 2048
+        except (TypeError, ValueError):
+            def _bad():
+                yield f"data: {_hub.json.dumps({'type': 'error', 'why': 'Invalid temperature or max_tokens'})}\n\n"
+            return StreamingResponse(_bad(), media_type="text/event-stream")
+
+        def sse(payload: dict) -> str:
+            return f"data: {_hub.json.dumps(payload)}\n\n"
+
+        def event_gen():
+            t0 = _hub.time.monotonic()
+            citations: list[dict] = []
+            context_str = ""
+            if use_context and _hub._is_cloud_model(model):
+                yield sse({"type": "context", "citations": [], "context_skipped": True, "context_note": "Local context isn't sent to cloud models."})
+            elif use_context:
+                import sqlite3
+                from .chains import index_tools
+                try:
+                    hits = index_tools.search(user_prompt, k=3)
+                    if hits:
+                        parts = []
+                        for h in hits:
+                            citations.append({"path": h["path"], "lines": f"{h['start']}-{h['end']}", "snippet": h["snippet"]})
+                            parts.append(f"File: {h['path']} (lines {h['start']}-{h['end']})\nSnippet: {h['snippet']}")
+                        context_str = "\n\nRelevant Local Context:\n" + "\n---\n".join(parts)
+                    yield sse({"type": "context", "citations": citations, "context_skipped": False, "context_note": ""})
+                except (index_tools.IndexError_, OSError, sqlite3.Error):
+                    _hub._swallowed("hub.playground_stream")
+                    yield sse({"type": "context", "citations": [], "context_skipped": False, "context_note": "Local index unavailable."})
+            else:
+                yield sse({"type": "context", "citations": [], "context_skipped": False, "context_note": ""})
+
+            if context_str:
+                # Attach context to the final user turn
+                for idx in range(len(messages) - 1, -1, -1):
+                    if messages[idx]["role"] == "user":
+                        messages[idx] = {
+                            "role": "user",
+                            "content": messages[idx]["content"] + f"\n\n[Context from local codebase/notes]:\n{context_str}",
+                        }
+                        break
+
+            if _hub._is_cloud_model(model):
+                from . import gemini_solver
+                key = gemini_solver.get_api_key()
+                if not key:
+                    yield sse({"type": "error", "why": "no Gemini API key set"})
+                    return
+                try:
+                    last_user = next((m["content"] for m in reversed(messages) if m["role"] == "user"), user_prompt)
+                    text, used = gemini_solver.chat_text_model(last_user, system=system, model=model, api_key=key)
+                    dt = _hub.time.monotonic() - t0
+                    yield sse({"type": "token", "delta": text})
+                    yield sse({
+                        "type": "done",
+                        "model": used,
+                        "elapsed_s": round(dt, 2),
+                        "tok_s": round(len(text) / 4.0 / max(dt, 0.001), 1),
+                        "usage": {},
+                    })
+                except gemini_solver.GeminiError as e:
+                    yield sse({"type": "error", "why": f"Gemini error: {gemini_solver._scrub(str(e), key)}"})
+                return
+
+            from .chains.gpulock import gpu_lock
+            from .chains.router import RouterClient
+            full_text: list[str] = []
+            try:
+                with gpu_lock(f"playground: {model}", timeout=300.0):
+                    with RouterClient(timeout=300.0) as rc:
+                        stream_fn = getattr(rc, "chat_stream", None)
+                        if callable(stream_fn):
+                            for kind, delta in stream_fn(model, messages, max_tokens=max_tok, temperature=temp, task=f"AI console · {model}"):
+                                if kind == "thinking":
+                                    yield sse({"type": "thought", "delta": delta})
+                                elif kind == "content":
+                                    full_text.append(delta)
+                                    yield sse({"type": "token", "delta": delta})
+                            dt = _hub.time.monotonic() - t0
+                            toks = max(1, len("".join(full_text)) // 4) if full_text else 0
+                            yield sse({"type": "done", "model": model, "elapsed_s": round(dt, 2), "tok_s": round(toks / max(dt, 0.001), 1), "usage": {}})
+                        else:
+                            res = rc.chat(model, messages, max_tokens=max_tok, temperature=temp, task=f"AI console · {model}")
+                            dt = _hub.time.monotonic() - t0
+                            if res.thinking:
+                                yield sse({"type": "thought", "delta": res.thinking})
+                            if res.content:
+                                yield sse({"type": "token", "delta": res.content})
+                            usage = {k: v for k, v in (("prompt_tokens", res.prompt_tokens),
+                                                       ("completion_tokens", res.completion_tokens)) if v is not None}
+                            out_tokens = usage.get("completion_tokens") or (len(res.content or "") // 4)
+                            yield sse({
+                                "type": "done",
+                                "model": model,
+                                "elapsed_s": round(dt, 2),
+                                "tok_s": round(out_tokens / max(dt, 0.001), 1),
+                                "usage": usage,
+                            })
+            except Exception as e:
+                yield sse({"type": "error", "why": f"Router error: {e}"})
+
+        return StreamingResponse(
+            event_gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     @app.get("/api/snapshot")
     def snapshot() -> dict:
