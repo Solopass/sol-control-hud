@@ -5,7 +5,7 @@ attrs==26.1.0
 certifi==2026.11.20
 click==8.5.0
 colorama==0.4.6
-fastapi==0.143.0
+fastapi==0.168.3
 h11==0.16.0
 httpcore==1.0.9
 httpcore2==2.13.1
