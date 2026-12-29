@@ -76,9 +76,30 @@ function _ndSparkline(history) {
   `;
 }
 
+function _ndFmtAge(ageS, running) {
+  if (ageS == null) return '';
+  const txt = ageS < 60 ? `${ageS.toFixed(ageS < 10 ? 1 : 0)}s ago` : `${Math.round(ageS / 60)}m ago`;
+  if (!running) return `<span class="nd-fresh dim">${txt}</span>`;
+  const cls = ageS > 15 ? 'bad' : ageS > 5 ? 'warn' : 'ok';
+  return `<span class="nd-fresh ${cls}">wrote ${txt}</span>`;
+}
+
+function _ndClockBadge(clk) {
+  if (!clk) return '';
+  if (!clk.ok) {
+    return `<span class="nd-clock bad" title="${esc(clk.error || 'clock check failed')}">clock err</span>`;
+  }
+  const off = Number(clk.offset_s || 0);
+  const sign = off >= 0 ? '+' : '';
+  const cls = clk.tone === 'bad' ? 'bad' : clk.tone === 'warn' ? 'warn' : 'ok';
+  return `<span class="nd-clock ${cls}" title="Remote - SOL offset (RTT ${esc(String(clk.rtt_ms ?? 0))} ms, checked ${esc(clk.checked_at || '')})">clock Δ ${sign}${off.toFixed(2)}s</span>`;
+}
+
 function _ndBuildSummary(d) {
   const v = d.verdict || {};
   const rc = d.root_cause || {};
+  const rem = d.remote || {};
+  const fl = d.flight || {};
   const latest = rc.latest || {};
   const causes = Object.entries(rc.causes || {}).slice(0, 6).map(([k, n]) => `${k}=${n}`).join(', ') || 'none';
   const bm = (rc.bookmarks || []).slice(-1)[0];
@@ -87,14 +108,26 @@ function _ndBuildSummary(d) {
     `Network Diagnostics Summary`,
     `Verdict: ${v.label || '–'} — ${v.detail || ''}`,
   ];
+  if (d.clock_skew && d.clock_skew.ok) {
+    const off = Number(d.clock_skew.offset_s || 0);
+    lines.push(`Clock offset (remote - SOL): ${off >= 0 ? '+' : ''}${off.toFixed(2)}s (RTT ${d.clock_skew.rtt_ms ?? 0} ms)`);
+  }
   if (latest.ts) {
     const rx = latest.rx_mbps ?? 0;
     const tx = latest.tx_mbps ?? 0;
     lines.push(`Latest (${latest.ts}): GW=${_ndFmtMsPlain(latest.router_ms)} PH=${_ndFmtMsPlain(latest.pihole_ms)} DNS=${_ndFmtMsPlain(latest.dns_ms)} CF=${_ndFmtMsPlain(latest.cf_ms)} G=${_ndFmtMsPlain(latest.google_ms)} Rx/Tx=${rx}/${tx}Mbps [${latest.cause || 'OK'}]`);
   }
+  if (rem.latest) {
+    const rl = rem.latest;
+    lines.push(`Remote latest (${rl.ts}): gw=${rl.gw} 8.8.8.8=${rl.wan} rx_dropped=${rl.rx_dropped ?? '–'} (delta +${rem.rx_dropped_delta || 0})`);
+  }
   lines.push(`Top causes: ${causes}`);
   if (bm) lines.push(`Last bookmark (${bm.ts}): ${bm.snapshot || 'no snapshot'}`);
   if (lastAnom) lines.push(`Last anomaly (${lastAnom.ts}): ${lastAnom.cause}`);
+  if (rc.path) lines.push(`SOL CSV: ${rc.path}`);
+  if (fl.path) lines.push(`Flight log: ${fl.path}`);
+  if (rem.path) lines.push(`Remote mirror: ${rem.path}`);
+  if (d.has_ssh && d.remote_log) lines.push(`Remote host log: ${d.remote_log}`);
   return lines.join('\n');
 }
 
@@ -152,7 +185,7 @@ function renderNetDiag(p) {
   if (hacts) hacts.hidden = false;
   if (quickBar) {
     quickBar.hidden = false;
-    quickBar.querySelectorAll('[data-nd-term]').forEach((el) => {
+    quickBar.querySelectorAll('[data-nd-term], [data-nd-ssh]').forEach((el) => {
       el.hidden = !d.has_ssh;
     });
   }
@@ -197,18 +230,28 @@ function renderNetDiag(p) {
 
   const dot = (on, err) => `<span class="nd-dot" style="background:${on ? 'var(--cyan)' : err ? 'var(--red)' : 'var(--dim)'}"></span>`;
   const rcMark = d.last_mark_at ? ` · mark ${esc(d.last_mark_at)}` : '';
+  const rcFresh = _ndFmtAge(rc.age_s, Boolean(run.root_cause));
   const rcMeta = run.root_cause && meta.root_cause
-    ? `running since ${esc(meta.root_cause.started_at || '')} · ${meta.root_cause.interval_ms || 1000} ms${rcMark}`
+    ? `running since ${esc(meta.root_cause.started_at || '')} · ${meta.root_cause.interval_ms || 1000} ms${rcMark} ${rcFresh}`
     : errs.root_cause ? `<span style="color:var(--red)">${esc(errs.root_cause)}</span>`
-    : (rc.samples ? `last: ${rc.samples} samples${rcMark}` : 'stopped');
+    : (rc.samples ? `last: ${rc.samples} samples${rcMark} ${rcFresh}` : 'stopped');
+  const flFresh = _ndFmtAge(fl.age_s, Boolean(run.flight));
   const flMeta = run.flight && meta.flight
-    ? `running since ${esc(meta.flight.started_at || '')} · ${(fl.events || []).length} events`
+    ? `running since ${esc(meta.flight.started_at || '')} · ${(fl.events || []).length} events ${flFresh}`
     : errs.flight ? `<span style="color:var(--red)">${esc(errs.flight)}</span>`
-    : ((fl.events || []).length ? `last: ${(fl.events || []).length} events` : 'stopped');
+    : ((fl.events || []).length ? `last: ${(fl.events || []).length} events ${flFresh}` : 'stopped');
+  const remFresh = _ndFmtAge(rem.age_s, Boolean(run.remote));
+  const remRxDelta = Number(rem.rx_dropped_delta || 0);
+  const remRxTxt = rem.rx_dropped_last != null
+    ? ` · rx_drop <span style="color:${remRxDelta > 0 ? 'var(--red)' : 'inherit'}">+${remRxDelta}</span>`
+    : '';
+  const remLiveTxt = rem.latest
+    ? ` · gw=${esc(rem.latest.gw)} wan=${esc(rem.latest.wan)}${remRxTxt}`
+    : '';
   const remMeta = run.remote && meta.remote
-    ? `running since ${esc(meta.remote.started_at || '')} · ${rem.count || 0} drops`
+    ? `running since ${esc(meta.remote.started_at || '')} · ${rem.samples || 0} ticks · ${rem.count || 0} drops${remLiveTxt} ${remFresh}`
     : errs.remote ? `<span style="color:var(--red)">${esc(errs.remote)}</span>`
-    : (rem.file ? `last: ${rem.count || 0} drops` : (d.has_ssh ? 'stopped' : 'no ssh_target'));
+    : (rem.file ? `last: ${rem.samples || 0} ticks · ${rem.count || 0} drops${remRxTxt} ${remFresh}` : (d.has_ssh ? 'stopped' : 'no ssh_target'));
 
   const watchersHtml = `
     <div class="nd-watchers">
@@ -299,11 +342,20 @@ function renderNetDiag(p) {
       }).join('')}</div>`
     : '<div class="dim small">No logs in folder yet.</div>';
 
+  const clockBadge = _ndClockBadge(d.clock_skew);
+  const pathsHtml = (rc.path || rem.path || d.remote_log) ? `
+    <div class="nd-paths dim small">
+      ${rc.path ? `<div title="${esc(rc.path)}"><span>SOL:</span> <code>${esc(rc.path)}</code></div>` : ''}
+      ${rem.path ? `<div title="${esc(rem.path)}"><span>Mirror:</span> <code>${esc(rem.path)}</code></div>` : ''}
+      ${d.has_ssh && d.remote_log ? `<div title="${esc(d.remote_log)}"><span>${esc(d.remote_label || 'Remote')}:</span> <code>${esc(d.remote_log)}</code></div>` : ''}
+    </div>
+  ` : '';
+
   setHTML(body, `
     <div class="nd-verdict ${vCls}">
       <div class="nd-verdict-top">
-        <b>${esc(v.label)}</b>
-        <button class="mini ghost" data-nd-copy="1" title="Copy verdict, latest stats, causes, and last snapshot">📋 Copy summary</button>
+        <div class="nd-verdict-lbl"><b>${esc(v.label)}</b> ${clockBadge}</div>
+        <button class="mini ghost" data-nd-copy="1" title="Copy verdict, clock offset, latest stats, causes, snapshot, and paths">📋 Copy summary</button>
       </div>
       <span class="small">${esc(v.detail)}</span>
     </div>
@@ -314,6 +366,7 @@ function renderNetDiag(p) {
     <div class="nd-sub">Recent anomalies</div>
     ${evHtml}
     <div class="nd-sub">Logs &amp; Markdown reports <button class="mini ghost" data-nd-act="netdiag_open_logs" title="Open logs folder in Explorer" style="margin-left:auto">Folder ↗</button></div>
+    ${pathsHtml}
     ${filesHtml}
   `);
 }

@@ -11,6 +11,7 @@ private IPs or usernames are committed to this public repository.
 from __future__ import annotations
 
 import csv
+import ipaddress
 import json
 import math
 import os
@@ -29,18 +30,27 @@ from ...swallow import note as _swallowed
 CONFIG_FILE = DATA_DIR / "net-diag.json"
 _CREATE_NO_WINDOW = 0x08000000
 _REMOTE_PING_RE = re.compile(r"^\[(\d+(?:\.\d+)?)\]\s*(.+)$")
+_REMOTE_LOOP_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})(?:\.(\d{1,3}))?\s+gw=(ok|FAIL)\s+8\.8\.8\.8=(ok|FAIL)(?:\s+rx_dropped=(\d+))?(?:\s+nic=([A-Za-z0-9._-]+))?",
+    re.IGNORECASE,
+)
 _TIME_PREFIX_RE = re.compile(r"^(\d{2}:\d{2}:\d{2})(?:\.(\d{1,3}))?$")
 _FLIGHT_LINE_RE = re.compile(r"^\[(\d{2}:\d{2}:\d{2})\]\s+([A-Z_]+)\s*(.*)$")
 _CSV_DATE_RE = re.compile(r"root_cause_log_(\d{8})_\d{6}\.csv$", re.IGNORECASE)
 _SSH_TARGET_RE = re.compile(r"^[A-Za-z0-9._@:\[\]-]+$")
+_NIC_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_REMOTE_LOG_RE = re.compile(r"^~?/?[A-Za-z0-9._/-]+$")
+_REMOTE_PID_FILE = "$HOME/.sol_droptest.pid"
 
 _lock = threading.Lock()
 _cache_lock = threading.Lock()
 _procs: dict[str, dict] = {}
 _last_errors: dict[str, str] = {}
 _csv_cache: dict[str, tuple[int, int, dict]] = {}
+_remote_rx_baseline_cache: dict[str, int] = {}
 _mark_count_session = 0
 _last_mark_at = ""
+_clock_skew: dict | None = None
 
 
 def load_config() -> dict:
@@ -71,6 +81,216 @@ def _control_path(cfg: dict, name: str) -> Path:
 
 def _valid_ssh_target(target: str) -> bool:
     return bool(target) and not target.startswith("-") and bool(_SSH_TARGET_RE.fullmatch(target))
+
+
+def _remote_log_path(cfg: dict) -> str:
+    raw = str(cfg.get("remote_log") or "~/droptest.log").strip()
+    if raw and raw != "~" and ".." not in raw and _REMOTE_LOG_RE.fullmatch(raw) and (raw.startswith("~/") or raw.startswith("/")):
+        return raw
+    return "~/droptest.log"
+
+
+def _remote_nic_name(cfg: dict) -> str:
+    raw = str(cfg.get("remote_nic") or "").strip()
+    if raw and _NIC_NAME_RE.fullmatch(raw):
+        return raw
+    return ""
+
+
+def _valid_router_ip(cfg: dict) -> str:
+    raw = str(cfg.get("router_ip") or "192.168.0.1").strip()
+    try:
+        return str(ipaddress.ip_address(raw))
+    except ValueError:
+        return "192.168.0.1"
+
+
+def _file_age_s(path: Path | None) -> float | None:
+    if not path or not path.is_file():
+        return None
+    try:
+        return round(max(0.0, time.time() - path.stat().st_mtime), 1)
+    except OSError:
+        return None
+
+
+def _build_remote_start_cmd(router_ip: str, remote_log: str, remote_nic: str = "") -> str:
+    """Build a strictly read-only remote probe loop that persists to remote_log and streams live."""
+    # Expand leading ~/ safely inside single/double quotes using $HOME
+    if remote_log.startswith("~/"):
+        log_expr = f'"$HOME/{remote_log[2:]}"'
+    else:
+        log_expr = f'"{remote_log}"'
+    if remote_nic:
+        nic_init = f'NIC="{remote_nic}"'
+    else:
+        nic_init = "NIC=$(ip -4 route show default 2>/dev/null | awk '/default/ {print $5; exit}')"
+    loop_body = (
+        f'{nic_init}; '
+        f'while true; do '
+        f't=$(date "+%F %T.%3N"); '
+        f'ping -c1 -W1 {router_ip} >/dev/null 2>&1 && gw=ok || gw=FAIL; '
+        f'ping -c1 -W1 8.8.8.8 >/dev/null 2>&1 && w=ok || w=FAIL; '
+        f'if [ -n "$NIC" ] && [ -r "/sys/class/net/$NIC/statistics/rx_dropped" ]; then '
+        f'd=$(cat "/sys/class/net/$NIC/statistics/rx_dropped"); '
+        f'else d=0; fi; '
+        f'echo "$t gw=$gw 8.8.8.8=$w rx_dropped=$d nic=${{NIC:-auto}}"; '
+        f'sleep 0.5; '
+        f'done'
+    )
+    # Stop any prior instance tracked by pidfile, start detached so SSH blips don't drop samples,
+    # then tail live so the HUD sees every line in real time.
+    return (
+        f'LOG={log_expr}; '
+        f'if [ -f "{_REMOTE_PID_FILE}" ]; then '
+        f'old=$(cat "{_REMOTE_PID_FILE}" 2>/dev/null); '
+        f'[ -n "$old" ] && pkill -P "$old" 2>/dev/null || true; '
+        f'[ -n "$old" ] && kill "$old" 2>/dev/null || true; '
+        f'rm -f "{_REMOTE_PID_FILE}"; fi; '
+        f'touch "$LOG"; '
+        f'echo "# droptest started $(date "+%F %T") log=$LOG router={router_ip}" >> "$LOG"; '
+        f'nohup sh -c \'{loop_body}\' >> "$LOG" 2>&1 </dev/null & '
+        f'echo $! > "{_REMOTE_PID_FILE}"; '
+        f'echo "# droptest started $(date "+%F %T") log=$LOG router={router_ip}"; '
+        f'exec tail -n 0 -F "$LOG"'
+    )
+
+
+def _stop_remote_loop(ssh_target: str) -> None:
+    if not _valid_ssh_target(ssh_target):
+        return
+    cmd = [
+        "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3",
+        ssh_target,
+        f'if [ -f "{_REMOTE_PID_FILE}" ]; then '
+        f'pid=$(cat "{_REMOTE_PID_FILE}" 2>/dev/null); '
+        f'[ -n "$pid" ] && pkill -P "$pid" 2>/dev/null || true; '
+        f'[ -n "$pid" ] && kill "$pid" 2>/dev/null || true; '
+        f'rm -f "{_REMOTE_PID_FILE}"; fi',
+    ]
+    try:
+        subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+    except Exception:
+        _swallowed("net_diag._stop_remote_loop")
+
+
+def check_clock_skew() -> dict:
+    """Compare SOL local clock against the remote host epoch (accounting for half-RTT)."""
+    global _clock_skew
+    cfg = load_config()
+    ssh_target = str(cfg.get("ssh_target") or "").strip()
+    checked_at = datetime.now().strftime("%H:%M:%S")
+    if not ssh_target or not _valid_ssh_target(ssh_target):
+        res = {"ok": False, "error": "ssh_target not configured", "checked_at": checked_at, "tone": "dim"}
+        with _lock:
+            _clock_skew = res
+        return {**res, "why": res["error"]}
+
+    cmd = [
+        "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4",
+        ssh_target,
+        "date +%s.%3N",
+    ]
+    t0 = time.time()
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=6,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+        t1 = time.time()
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        res = {"ok": False, "error": f"clock check failed: {exc}", "checked_at": checked_at, "tone": "bad"}
+        with _lock:
+            _clock_skew = res
+        return {**res, "why": res["error"]}
+
+    if proc.returncode != 0:
+        err_lines = (proc.stderr or proc.stdout or "").strip().splitlines()
+        err = (err_lines[0] if err_lines else f"exit {proc.returncode}")[:120]
+        res = {"ok": False, "error": err, "checked_at": checked_at, "tone": "bad"}
+        with _lock:
+            _clock_skew = res
+        return {**res, "why": f"clock check failed: {err}"}
+
+    raw = (proc.stdout or "").strip().splitlines()
+    try:
+        remote_epoch = float(raw[-1].strip())
+        if not math.isfinite(remote_epoch):
+            raise ValueError("non-finite")
+    except (IndexError, ValueError):
+        res = {"ok": False, "error": "unexpected date output", "checked_at": checked_at, "tone": "bad"}
+        with _lock:
+            _clock_skew = res
+        return {**res, "why": res["error"]}
+
+    rtt_ms = (t1 - t0) * 1000.0
+    sol_mid = (t0 + t1) / 2.0
+    offset_s = remote_epoch - sol_mid
+    abs_off = abs(offset_s)
+    tone = "ok" if abs_off <= 1.0 else ("warn" if abs_off <= 2.5 else "bad")
+    res = {
+        "ok": True,
+        "offset_s": round(offset_s, 3),
+        "rtt_ms": round(rtt_ms, 1),
+        "checked_at": checked_at,
+        "tone": tone,
+    }
+    with _lock:
+        _clock_skew = res
+    sign = "+" if offset_s >= 0 else ""
+    why = f"clock Δ {sign}{offset_s:.2f}s (RTT {rtt_ms:.0f} ms)"
+    if tone != "ok":
+        why += " — consider syncing clocks before gaming"
+    return {**res, "why": why}
+
+
+def _fetch_pihole_context(cfg: dict, timestamps: list[str], max_lines: int = 24) -> list[str]:
+    """Best-effort read-only slice of Pi-hole's log around drop/bookmark HH:MM minutes."""
+    ssh_target = str(cfg.get("ssh_target") or "").strip()
+    if not ssh_target or not _valid_ssh_target(ssh_target) or not timestamps:
+        return []
+    minutes: list[str] = []
+    for ts in timestamps:
+        m = _TIME_PREFIX_RE.match(str(ts or "").strip())
+        if not m:
+            continue
+        hhmm = m.group(1)[:5]
+        if hhmm not in minutes:
+            minutes.append(hhmm)
+    minutes = minutes[-3:]
+    if not minutes:
+        return []
+    pattern = "|".join(re.escape(mm) + ":" for mm in minutes)
+    cmd = [
+        "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3",
+        ssh_target,
+        f"grep -E '({pattern})' /var/log/pihole/pihole.log 2>/dev/null | tail -n {int(max_lines)}",
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            return [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()][-max_lines:]
+    except Exception:
+        _swallowed("net_diag._fetch_pihole_context")
+    return []
 
 
 def _write_text_atomic(path: Path, text: str) -> None:
@@ -330,14 +550,85 @@ def parse_flight_log(path: Path | None, max_events: int = 20) -> dict:
     return {"file": path.name, "events": events[-max_events:]}
 
 
+def _read_first_rx_dropped(path: Path, max_lines: int = 200) -> int | None:
+    """Read and cache the first `rx_dropped=` value from the start of a remote drop log."""
+    key = str(path)
+    with _cache_lock:
+        if key in _remote_rx_baseline_cache:
+            return _remote_rx_baseline_cache[key]
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as f:
+            for idx, line in enumerate(f):
+                if idx >= max_lines:
+                    break
+                s = line.strip()
+                if not s or s.startswith("#"):
+                    continue
+                ml = _REMOTE_LOOP_RE.match(s)
+                if ml:
+                    val = _safe_int(ml.group(6))
+                    if val is not None:
+                        with _cache_lock:
+                            if len(_remote_rx_baseline_cache) > 32:
+                                _remote_rx_baseline_cache.clear()
+                            _remote_rx_baseline_cache[key] = val
+                        return val
+    except OSError:
+        _swallowed("net_diag._read_first_rx_dropped")
+    return None
+
+
 def parse_remote_drops(path: Path | None, max_events: int = 20) -> dict:
-    """Parse `ping -D` non-reply lines written to remote_wan_drops_*.log."""
+    """Parse both structured `droptest` lines (gw/8.8.8.8/rx_dropped) and legacy `ping -D` lines."""
+    empty = {
+        "file": None, "events": [], "total": 0, "samples": 0,
+        "latest": None, "rx_dropped_first": None, "rx_dropped_last": None,
+        "rx_dropped_delta": 0, "nic": "",
+    }
     if not path or not path.is_file():
-        return {"file": None, "events": [], "total": 0}
+        return empty
     events: list[dict] = []
-    for line in _read_tail_lines(path, max_lines=300):
+    samples = 0
+    latest: dict | None = None
+    rx_first: int | None = None
+    rx_last: int | None = None
+    nic = ""
+    for line in _read_tail_lines(path, max_lines=600):
         s = line.strip()
-        if not s or s.startswith("PING ") or "bytes from" in s:
+        if not s or s.startswith("#") or s.startswith("PING ") or "bytes from" in s:
+            continue
+        ml = _REMOTE_LOOP_RE.match(s)
+        if ml:
+            samples += 1
+            date_compact = ml.group(1).replace("-", "")
+            hms = ml.group(2)
+            ms_str = (ml.group(3) or "0").ljust(3, "0")[:3]
+            gw = ml.group(4).lower()
+            wan = ml.group(5).lower()
+            rx_d = _safe_int(ml.group(6))
+            if ml.group(7):
+                nic = ml.group(7)
+            if rx_d is not None:
+                if rx_first is None:
+                    rx_first = rx_d
+                rx_last = rx_d
+            parts = hms.split(":")
+            day_s = int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2]) + int(ms_str) / 1000.0
+            ts_fmt = f"{hms}.{ms_str}" if ml.group(3) is not None else hms
+            latest = {
+                "date": date_compact,
+                "ts": ts_fmt,
+                "day_s": day_s,
+                "gw": "FAIL" if gw == "fail" else "ok",
+                "wan": "FAIL" if wan == "fail" else "ok",
+                "rx_dropped": rx_d,
+                "nic": nic,
+            }
+            if latest["gw"] == "FAIL" or latest["wan"] == "FAIL":
+                events.append({
+                    **latest,
+                    "detail": f"gw={latest['gw']} 8.8.8.8={latest['wan']}" + (f" rx_dropped={rx_d}" if rx_d is not None else ""),
+                })
             continue
         m = _REMOTE_PING_RE.match(s)
         if not m:
@@ -354,11 +645,26 @@ def parse_remote_drops(path: Path | None, max_events: int = 20) -> dict:
             })
         except (ValueError, OSError):
             continue
-    return {"file": path.name, "events": events[-max_events:], "total": len(events)}
+    if rx_last is not None:
+        session_first = _read_first_rx_dropped(path)
+        if session_first is not None:
+            rx_first = session_first
+    rx_delta = max(0, rx_last - rx_first) if (rx_first is not None and rx_last is not None) else 0
+    return {
+        "file": path.name,
+        "events": events[-max_events:],
+        "total": len(events),
+        "samples": samples,
+        "latest": latest,
+        "rx_dropped_first": rx_first,
+        "rx_dropped_last": rx_last,
+        "rx_dropped_delta": rx_delta,
+        "nic": nic,
+    }
 
 
 def compute_verdict(rc_data: dict, remote_data: dict, window_s: float = 2.5) -> dict:
-    """Correlate SOL drop rows with remote ping drops to assign a plain-English verdict."""
+    """Correlate SOL drop rows with remote gw/WAN/rx_dropped data to assign a 4-way verdict."""
     drops = rc_data.get("drop_rows") or []
     rem_events = remote_data.get("events") or []
     sol_date = rc_data.get("date")
@@ -366,8 +672,16 @@ def compute_verdict(rc_data: dict, remote_data: dict, window_s: float = 2.5) -> 
         rem_events = [e for e in rem_events if not e.get("date") or e.get("date") == sol_date]
     rem_file = remote_data.get("file") or ""
     rem_same_session = bool(rem_file) and (not sol_date or sol_date in rem_file)
+    rx_delta = int(remote_data.get("rx_dropped_delta") or 0)
 
     if not drops:
+        if rem_same_session and rx_delta > 0:
+            return {
+                "code": "remote_nic",
+                "tone": "warn",
+                "label": "Remote host / NIC drops",
+                "detail": f"Remote rx_dropped climbed by +{rx_delta} while SOL stayed clean.",
+            }
         if rem_events:
             return {
                 "code": "remote_only",
@@ -390,15 +704,37 @@ def compute_verdict(rc_data: dict, remote_data: dict, window_s: float = 2.5) -> 
         and (r.get("cf_ms") == -1 or r.get("google_ms") == -1)
     ]
 
-    # Compare drop timestamps against remote ping -D events (same session date + day-second window)
+    # Compare drop timestamps against remote events (same session date + day-second window)
     both_hits = 0
+    both_gw_hits = 0
+    isp_hits = 0
     for r in drops:
         t_sol = _parse_hhmmss_to_day_s(r.get("ts") or "")
         if t_sol is None:
             continue
-        if any(abs(t_sol - e["day_s"]) <= window_s for e in rem_events):
-            both_hits += 1
+        matched = [e for e in rem_events if abs(t_sol - e["day_s"]) <= window_s]
+        if not matched:
+            continue
+        both_hits += 1
+        if any(e.get("gw") == "FAIL" for e in matched):
+            both_gw_hits += 1
+        elif any(e.get("gw") == "ok" and e.get("wan") == "FAIL" for e in matched):
+            isp_hits += 1
 
+    if both_gw_hits > 0:
+        return {
+            "code": "both_gw_drop",
+            "tone": "bad",
+            "label": "Router / switch / modem",
+            "detail": f"{both_gw_hits} SOL drop(s) matched remote gw=FAIL within ±{window_s:.1f}s.",
+        }
+    if isp_hits > 0:
+        return {
+            "code": "isp_drop",
+            "tone": "bad",
+            "label": "ISP / modem (upstream)",
+            "detail": f"{isp_hits} SOL drop(s) matched remote gw=ok & 8.8.8.8=FAIL within ±{window_s:.1f}s.",
+        }
     if both_hits > 0:
         return {
             "code": "both_drop",
@@ -437,11 +773,23 @@ def _build_markdown_report(path: Path, cfg: dict, log_dir: Path) -> str:
     if path.name.startswith("root_cause_log_") and path.suffix.lower() == ".csv":
         rc = parse_root_cause_csv(path, max_events=50)
         rem_path = (_latest_file(log_dir, f"remote_wan_drops_{rc['date']}_*.log") if rc.get("date") else None) or _latest_file(log_dir, "remote_wan_drops_*.log")
-        rem = parse_remote_drops(rem_path, max_events=50) if rem_path else {"file": None, "events": []}
+        rem = parse_remote_drops(rem_path, max_events=50) if rem_path else {"file": None, "events": [], "rx_dropped_delta": 0, "rx_dropped_last": None}
         verdict = compute_verdict(rc, rem)
+        with _lock:
+            clk = dict(_clock_skew) if _clock_skew else None
+        clk_line = "not checked"
+        if clk and clk.get("ok"):
+            off = float(clk.get("offset_s") or 0.0)
+            clk_line = f"{'+' if off >= 0 else ''}{off:.2f}s (RTT {clk.get('rtt_ms', 0):.0f} ms)"
+        elif clk and clk.get("error"):
+            clk_line = f"error ({clk['error']})"
         lines += [
             f"- **Source CSV:** `{path}`",
+            f"- **Remote Mirror:** `{rem_path}`" if rem_path else "- **Remote Mirror:** none",
+            f"- **Remote Host Log:** `{_remote_log_path(cfg)}`",
+            f"- **Clock Offset (remote - SOL):** {clk_line}",
             f"- **Samples:** {rc['samples']}",
+            f"- **Remote `rx_dropped` delta:** +{int(rem.get('rx_dropped_delta') or 0)}" + (f" (last={rem['rx_dropped_last']})" if rem.get("rx_dropped_last") is not None else ""),
             f"- **Router / Pi-hole:** `{cfg.get('router_ip', '–')}` / `{cfg.get('pihole_ip', '–')}`",
             f"- **Verdict:** **{verdict['label']}** — {verdict['detail']}",
             "",
@@ -480,6 +828,12 @@ def _build_markdown_report(path: Path, cfg: dict, log_dir: Path) -> str:
                 )
         else:
             lines.append("No drops or spikes logged.")
+
+        ctx_ts = [str(r.get("ts") or "") for r in rc.get("drop_rows", [])[-3:]] + [str(bm.get("ts") or "") for bm in rc.get("bookmarks", [])[-3:]]
+        if ctx_ts and cfg.get("ssh_target"):
+            ph_lines = _fetch_pihole_context(cfg, ctx_ts, max_lines=24)
+            if ph_lines:
+                lines += ["", "## Pi-hole Log Context (around drops/bookmarks)", "", "```text", *ph_lines, "```"]
     elif path.name.startswith("flight_recorder_"):
         fl = parse_flight_log(path, max_events=120)
         lines += [f"- **Source Log:** `{path}`", f"- **Events Shown:** {len(fl['events'])}", "", "## Events", ""]
@@ -533,6 +887,7 @@ def get_status() -> dict:
         }
         errors = dict(_last_errors)
         last_mark_at = _last_mark_at
+        clock_skew = dict(_clock_skew) if _clock_skew else None
 
     rc_file = _latest_file(log_dir, "root_cause_log_*.csv")
     fl_file = _latest_file(log_dir, "flight_recorder_*.log")
@@ -542,20 +897,26 @@ def get_status() -> dict:
     fl_data = parse_flight_log(fl_file, max_events=14)
     rem_data = parse_remote_drops(rem_file, max_events=14)
     verdict = compute_verdict(rc_data, rem_data)
+    has_ssh = bool(cfg.get("ssh_target"))
+    rem_host_log = _remote_log_path(cfg) if has_ssh else ""
 
     return {
         "configured": True,
         "router_ip": str(cfg.get("router_ip") or ""),
         "pihole_ip": str(cfg.get("pihole_ip") or ""),
         "remote_label": str(cfg.get("remote_label") or cfg.get("ssh_target") or ""),
-        "has_ssh": bool(cfg.get("ssh_target")),
+        "remote_log": rem_host_log,
+        "has_ssh": has_ssh,
         "log_dir": str(log_dir),
+        "clock_skew": clock_skew,
         "running": running,
         "any_running": any(running.values()),
         "meta": proc_meta,
         "errors": errors,
         "root_cause": {
             "file": rc_data["file"],
+            "path": str(rc_file) if rc_file else "",
+            "age_s": _file_age_s(rc_file),
             "samples": rc_data["samples"],
             "latest": rc_data["latest"],
             "causes": rc_data["causes"],
@@ -563,9 +924,21 @@ def get_status() -> dict:
             "anomalies": rc_data["anomalies"][-10:],
             "history": rc_data.get("history", [])[-40:],
         },
-        "flight": fl_data,
+        "flight": {
+            **fl_data,
+            "path": str(fl_file) if fl_file else "",
+            "age_s": _file_age_s(fl_file),
+        },
         "remote": {
             "file": rem_data["file"],
+            "path": str(rem_file) if rem_file else "",
+            "remote_log": rem_host_log,
+            "age_s": _file_age_s(rem_file),
+            "samples": rem_data.get("samples", 0),
+            "latest": rem_data.get("latest"),
+            "rx_dropped_last": rem_data.get("rx_dropped_last"),
+            "rx_dropped_delta": rem_data.get("rx_dropped_delta", 0),
+            "nic": rem_data.get("nic", ""),
             "events": rem_data["events"][-10:],
             "count": rem_data.get("total", len(rem_data["events"])),
         },
@@ -717,11 +1090,16 @@ def start_remote() -> dict:
         try:
             f = out_file.open("a", encoding="utf-8", buffering=1)
             f.write(f"# remote_wan_drops started {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
+            remote_cmd = _build_remote_start_cmd(
+                router_ip=_valid_router_ip(cfg),
+                remote_log=_remote_log_path(cfg),
+                remote_nic=_remote_nic_name(cfg),
+            )
             cmd = [
                 "ssh", "-tt", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4",
                 "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
                 ssh_target,
-                "ping -D -i 0.5 8.8.8.8 | grep --line-buffered -v 'bytes from'",
+                remote_cmd,
             ]
             proc = subprocess.Popen(
                 cmd,
@@ -737,7 +1115,7 @@ def start_remote() -> dict:
                 "file": out_file.name,
                 "started_at": datetime.now().strftime("%H:%M:%S"),
             }
-            return {"ok": True, "why": f"started remote WAN ping ({cfg.get('remote_label') or ssh_target})"}
+            return {"ok": True, "why": f"started remote droptest ({cfg.get('remote_label') or ssh_target} → {_remote_log_path(cfg)})"}
         except OSError as exc:
             if f is not None:
                 try:
@@ -823,6 +1201,10 @@ def shutdown() -> None:
         elif cfg and key == "flight":
             stop_file = _control_path(cfg, ".hud_fr.stop")
         _stop_one(key, stop_file, wait_s=1.0 if stop_file else 0.0)
+        if key == "remote" and cfg:
+            ssh_target = str(cfg.get("ssh_target") or "").strip()
+            if ssh_target:
+                _stop_remote_loop(ssh_target)
 
 
 def stop_target(target: str) -> dict:
@@ -840,6 +1222,9 @@ def stop_target(target: str) -> dict:
     if t in ("remote", "all"):
         if _stop_one("remote", None, wait_s=0.0):
             stopped.append("remote")
+            ssh_target = str(cfg.get("ssh_target") or "").strip()
+            if ssh_target:
+                _stop_remote_loop(ssh_target)
     if not stopped:
         return {"ok": True, "why": f"{t} was not running"}
     msg = f"stopped {', '.join(stopped)}"
@@ -865,17 +1250,19 @@ def stop_target(target: str) -> dict:
 def start_all(interval_ms: int = 1000, skip_pihole: bool = False) -> dict:
     msgs = []
     ok = True
+    cfg = load_config()
     r1 = start_root_cause(interval_ms=interval_ms, skip_pihole=skip_pihole)
     msgs.append(r1.get("why", ""))
     ok = ok and bool(r1.get("ok"))
     r2 = start_flight()
     msgs.append(r2.get("why", ""))
     ok = ok and bool(r2.get("ok"))
-    cfg = load_config()
     if cfg.get("ssh_target"):
         r3 = start_remote()
         msgs.append(r3.get("why", ""))
         ok = ok and bool(r3.get("ok"))
+        threading.Thread(target=check_clock_skew, name="netdiag-clock", daemon=True).start()
+        msgs.append("clock check queued")
     return {"ok": ok, "why": " · ".join(m for m in msgs if m)}
 
 

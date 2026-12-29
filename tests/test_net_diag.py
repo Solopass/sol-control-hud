@@ -333,8 +333,196 @@ def test_start_remote_uses_pty_flag(tmp_path: Path, monkeypatch):
         res = net_diag.start_remote()
         assert res["ok"] is True
         assert captured and captured[0][:2] == ["ssh", "-tt"]
+        assert "rx_dropped" in captured[0][-1]
+        assert "droptest.log" in captured[0][-1]
     finally:
         with net_diag._lock:
             entry = net_diag._procs.pop("remote", None)
             if entry:
                 net_diag._close_entry_fh(entry)
+
+
+def test_parse_structured_remote_loop_and_rx_dropped_delta(tmp_path: Path):
+    rem = tmp_path / "remote_wan_drops_20261229_090000.log"
+    rem.write_text(
+        "# droptest started 2026-12-29 09:00:00 log=/home/j/droptest.log router=192.0.2.1\n"
+        "2026-12-29 09:00:01.100 gw=ok 8.8.8.8=ok rx_dropped=10 nic=eth0\n"
+        "2026-12-29 09:00:01.600 gw=ok 8.8.8.8=FAIL rx_dropped=12 nic=eth0\n"
+        "2026-12-29 09:00:02.100 gw=FAIL 8.8.8.8=FAIL rx_dropped=15 nic=eth0\n",
+        encoding="utf-8",
+    )
+    parsed = net_diag.parse_remote_drops(rem)
+    assert parsed["samples"] == 3
+    assert parsed["total"] == 2
+    assert parsed["nic"] == "eth0"
+    assert parsed["rx_dropped_first"] == 10
+    assert parsed["rx_dropped_last"] == 15
+    assert parsed["rx_dropped_delta"] == 5
+    assert parsed["latest"]["gw"] == "FAIL"
+    assert parsed["events"][0]["wan"] == "FAIL"
+    assert parsed["events"][0]["gw"] == "ok"
+
+
+def test_verdict_four_way_split():
+    sol_drop = {"ts": "09:00:01.600", "router_ms": -1, "pihole_ms": -1, "cf_ms": -1, "google_ms": -1}
+    day_s = 9 * 3600 + 1.6
+
+    # ISP / modem (remote kept gw=ok, dropped 8.8.8.8)
+    rem_isp = {
+        "file": "remote_wan_drops_20261229_090000.log",
+        "events": [{"date": "20261229", "day_s": day_s, "gw": "ok", "wan": "FAIL", "detail": "gw=ok 8.8.8.8=FAIL"}],
+    }
+    assert net_diag.compute_verdict({"date": "20261229", "drop_rows": [sol_drop]}, rem_isp)["code"] == "isp_drop"
+
+    # Router / switch / modem (remote also lost gw)
+    rem_gw = {
+        "file": "remote_wan_drops_20261229_090000.log",
+        "events": [{"date": "20261229", "day_s": day_s, "gw": "FAIL", "wan": "FAIL", "detail": "gw=FAIL 8.8.8.8=FAIL"}],
+    }
+    assert net_diag.compute_verdict({"date": "20261229", "drop_rows": [sol_drop]}, rem_gw)["code"] == "both_gw_drop"
+
+    # Remote host NIC rx_dropped climbed while SOL stayed clean
+    rem_nic = {"file": "remote_wan_drops_20261229_090000.log", "events": [], "rx_dropped_delta": 3}
+    assert net_diag.compute_verdict({"date": "20261229", "drop_rows": []}, rem_nic)["code"] == "remote_nic"
+
+
+def test_check_clock_skew_and_stop_remote_cleanup(tmp_path: Path, monkeypatch):
+    _write_cfg(tmp_path, monkeypatch, ssh_target="user@192.0.2.2")
+    monkeypatch.setattr(net_diag.time, "time", lambda: 1700000000.0)
+
+    class _FakeCompleted:
+        returncode = 0
+        stdout = "1700000000.250\n"
+        stderr = ""
+
+    monkeypatch.setattr(net_diag.subprocess, "run", lambda *a, **kw: _FakeCompleted())
+    res = net_diag.check_clock_skew()
+    assert res["ok"] is True
+    assert res["tone"] == "ok"
+    assert abs(res["offset_s"] - 0.25) < 0.01
+
+    stopped_remote = []
+    monkeypatch.setattr(net_diag, "_stop_remote_loop", lambda target: stopped_remote.append(target))
+
+    class _FakeProc:
+        def poll(self):
+            return 0
+
+    with net_diag._lock:
+        net_diag._procs["remote"] = {"proc": _FakeProc()}
+    res_stop = net_diag.stop_target("remote")
+    assert res_stop["ok"] is True
+    assert stopped_remote == ["user@192.0.2.2"]
+
+
+def test_open_md_report_includes_pihole_context_and_clock(tmp_path: Path, monkeypatch):
+    log_dir = _write_cfg(tmp_path, monkeypatch, ssh_target="user@192.0.2.2")
+    monkeypatch.setattr(
+        net_diag,
+        "_clock_skew",
+        {"ok": True, "offset_s": 0.12, "rtt_ms": 4.0, "checked_at": "09:00:00", "tone": "ok"},
+    )
+    monkeypatch.setattr(
+        net_diag,
+        "_fetch_pihole_context",
+        lambda cfg, ts, max_lines=24: ["Dec 29 09:00:02 dnsmasq: query[A] example.com from 192.0.2.10"],
+    )
+    csv_path = log_dir / "root_cause_log_20261229_090000.csv"
+    csv_path.write_text(
+        "Timestamp,Router_ms,Pihole_ms,Dns_ms,Cloudflare_ms,Google_ms,Rx_Mbps,Tx_Mbps,Cause\n"
+        "09:00:02.100,-1,-1,-1,-1,-1,0.0,0.0,WAN_BOTH_LOSS\n",
+        encoding="utf-8",
+    )
+    res = net_diag.open_md_report(csv_path.name)
+    assert res["ok"] is True
+    assert "Clock Offset (remote - SOL):** +0.12s" in res["markdown"]
+    assert "Pi-hole Log Context" in res["markdown"]
+    assert "example.com" in res["markdown"]
+
+
+def test_remote_config_validation_and_build_cmd(tmp_path: Path, monkeypatch):
+    assert net_diag._remote_nic_name({"remote_nic": "enp4s0f0"}) == "enp4s0f0"
+    assert net_diag._remote_nic_name({"remote_nic": "eth0; rm -rf /"}) == ""
+    assert net_diag._remote_log_path({"remote_log": "~/custom.log"}) == "~/custom.log"
+    assert net_diag._remote_log_path({"remote_log": "/var/log/droptest.log"}) == "/var/log/droptest.log"
+    assert net_diag._remote_log_path({"remote_log": "~"}) == "~/droptest.log"
+    assert net_diag._remote_log_path({"remote_log": "relative.log"}) == "~/droptest.log"
+    assert net_diag._remote_log_path({"remote_log": "../evil"}) == "~/droptest.log"
+    cmd = net_diag._build_remote_start_cmd("192.0.2.1", "~/droptest.log", "enp4s0f0")
+    assert 'NIC="enp4s0f0"' in cmd
+    assert "ping -c1 -W1 192.0.2.1" in cmd
+    assert "exec tail -n 0 -F" in cmd
+
+
+def test_shutdown_stops_remote_loop_and_empty_clock_stderr(tmp_path: Path, monkeypatch):
+    _write_cfg(tmp_path, monkeypatch, ssh_target="user@192.0.2.2")
+    stopped_remote = []
+    monkeypatch.setattr(net_diag, "_stop_remote_loop", lambda target: stopped_remote.append(target))
+
+    class _FakeProc:
+        def poll(self):
+            return 0
+
+    with net_diag._lock:
+        net_diag._procs["remote"] = {"proc": _FakeProc()}
+    net_diag.shutdown()
+    assert stopped_remote == ["user@192.0.2.2"]
+
+    class _BlankErr:
+        returncode = 255
+        stdout = "   \n"
+        stderr = "\n"
+
+    monkeypatch.setattr(net_diag.subprocess, "run", lambda *a, **kw: _BlankErr())
+    res = net_diag.check_clock_skew()
+    assert res["ok"] is False
+    assert "exit 255" in res["error"]
+
+    # Without ssh_target, get_status should clear remote_log
+    _write_cfg(tmp_path, monkeypatch, ssh_target="")
+    st = net_diag.get_status()
+    assert st["has_ssh"] is False
+    assert st["remote_log"] == ""
+
+
+def test_parse_remote_drops_full_session_rx_dropped_delta(tmp_path: Path):
+    rem = tmp_path / "remote_wan_drops_20261229_090000.log"
+    lines = [
+        "# droptest started 2026-12-29 09:00:00",
+        "2026-12-29 09:00:01.000 gw=ok 8.8.8.8=ok rx_dropped=10 nic=eth0",
+    ]
+    # Add >600 lines after the baseline so the tail window alone would miss rx_dropped=10
+    for i in range(650):
+        val = 15 if i < 649 else 22
+        lines.append(f"2026-12-29 09:01:{i % 60:02d}.000 gw=ok 8.8.8.8=ok rx_dropped={val} nic=eth0")
+    rem.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    parsed = net_diag.parse_remote_drops(rem)
+    assert parsed["rx_dropped_first"] == 10
+    assert parsed["rx_dropped_last"] == 22
+    assert parsed["rx_dropped_delta"] == 12
+
+
+def test_start_all_queues_clock_check_in_background(tmp_path: Path, monkeypatch):
+    _write_cfg(tmp_path, monkeypatch, ssh_target="user@192.0.2.2")
+    order = []
+    monkeypatch.setattr(net_diag, "start_root_cause", lambda **kw: order.append("rc") or {"ok": True, "why": "rc ok"})
+    monkeypatch.setattr(net_diag, "start_flight", lambda: order.append("fl") or {"ok": True, "why": "fl ok"})
+    monkeypatch.setattr(net_diag, "start_remote", lambda: order.append("rem") or {"ok": True, "why": "rem ok"})
+    done = []
+    monkeypatch.setattr(net_diag, "check_clock_skew", lambda: done.append(True) or {"ok": True, "why": "clock ok"})
+
+    class _ImmediateThread:
+        def __init__(self, target, name=None, daemon=None):
+            self.target = target
+            self.daemon = daemon
+        def start(self):
+            order.append("clk_bg")
+            self.target()
+
+    monkeypatch.setattr(net_diag.threading, "Thread", _ImmediateThread)
+    res = net_diag.start_all()
+    assert res["ok"] is True
+    assert order == ["rc", "fl", "rem", "clk_bg"]
+    assert done == [True]
+    assert "clock check queued" in res["why"]

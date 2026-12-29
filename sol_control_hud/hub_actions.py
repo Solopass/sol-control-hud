@@ -315,6 +315,7 @@ def do_action(self, action: str, target: str = "", body: dict | None = None) -> 
         "netdiag_start_flight", "netdiag_stop_flight",
         "netdiag_start_remote", "netdiag_stop_remote",
         "netdiag_mark", "netdiag_open_md", "netdiag_open_logs", "netdiag_terminal",
+        "netdiag_check_clock",
     ):
         from .data.collectors import net_diag
         b = body or {}
@@ -339,6 +340,8 @@ def do_action(self, action: str, target: str = "", body: dict | None = None) -> 
             res = net_diag.start_remote()
         elif action == "netdiag_stop_remote":
             res = net_diag.stop_target("remote")
+        elif action == "netdiag_check_clock":
+            res = net_diag.check_clock_skew()
         elif action == "netdiag_mark":
             res = net_diag.bookmark()
         elif action == "netdiag_open_md":

@@ -1637,6 +1637,18 @@ body.view-wide main.grid { grid-template-columns:repeat(auto-fill, minmax(330px,
 #c-netdiag .nd-quick { display:flex; gap:5px; flex-wrap:wrap; margin-bottom:8px; }
 #c-netdiag .nd-verdict { display:flex; flex-direction:column; gap:2px; padding:7px 10px; border-radius:8px; border:1px solid var(--line); background:rgba(255,255,255,.02); margin-bottom:8px; }
 #c-netdiag .nd-verdict-top { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
+#c-netdiag .nd-verdict-lbl { display:inline-flex; align-items:center; gap:7px; flex-wrap:wrap; }
+#c-netdiag .nd-clock { font-size:10px; font-weight:700; padding:1px 6px; border-radius:999px; border:1px solid var(--line); font-variant-numeric:tabular-nums; }
+#c-netdiag .nd-clock.ok { color:var(--green); border-color:color-mix(in srgb, var(--green) 45%, transparent); }
+#c-netdiag .nd-clock.warn { color:var(--amber); border-color:color-mix(in srgb, var(--amber) 45%, transparent); }
+#c-netdiag .nd-clock.bad { color:var(--red); border-color:color-mix(in srgb, var(--red) 50%, transparent); }
+#c-netdiag .nd-fresh { font-size:10px; padding:0 5px; border-radius:4px; border:1px solid transparent; font-variant-numeric:tabular-nums; }
+#c-netdiag .nd-fresh.ok { color:var(--green); }
+#c-netdiag .nd-fresh.warn { color:var(--amber); border-color:color-mix(in srgb, var(--amber) 35%, transparent); }
+#c-netdiag .nd-fresh.bad { color:var(--red); border-color:color-mix(in srgb, var(--red) 45%, transparent); }
+#c-netdiag .nd-paths { display:flex; flex-direction:column; gap:2px; padding:5px 7px; border-radius:6px; border:1px solid var(--hair); background:var(--well); margin-bottom:6px; font-size:10px; }
+#c-netdiag .nd-paths > div { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#c-netdiag .nd-paths code { font-family:ui-monospace,Consolas,monospace; font-size:10px; color:var(--muted); }
 #c-netdiag .nd-spark-wrap { margin:-2px 0 8px; padding:5px 8px; border-radius:8px; border:1px solid var(--hair); background:var(--well); }
 #c-netdiag .nd-spark { width:100%; height:42px; display:block; }
 #c-netdiag .nd-legend { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-top:3px; font-size:10px; }
