@@ -272,6 +272,15 @@ def test_start_all_propagates_flight_and_remote_failures(tmp_path: Path, monkeyp
     monkeypatch.setattr(net_diag, "start_root_cause", lambda **kw: {"ok": True, "why": "rc ok"})
     monkeypatch.setattr(net_diag, "start_flight", lambda: {"ok": False, "why": "flight missing"})
     monkeypatch.setattr(net_diag, "start_remote", lambda: {"ok": True, "why": "remote ok"})
+    monkeypatch.setattr(net_diag, "check_clock_skew", lambda: {"ok": True, "why": "clock ok"})
+
+    class _ImmediateThread:
+        def __init__(self, target, name=None, daemon=None):
+            self.target = target
+        def start(self):
+            self.target()
+
+    monkeypatch.setattr(net_diag.threading, "Thread", _ImmediateThread)
     res = net_diag.start_all()
     assert res["ok"] is False
     assert "flight missing" in res["why"]
@@ -526,3 +535,66 @@ def test_start_all_queues_clock_check_in_background(tmp_path: Path, monkeypatch)
     assert order == ["rc", "fl", "rem", "clk_bg"]
     assert done == [True]
     assert "clock check queued" in res["why"]
+
+
+def test_md_report_omits_remote_host_log_without_ssh(tmp_path: Path, monkeypatch):
+    _write_cfg(tmp_path, monkeypatch, ssh_target="")
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir(exist_ok=True)
+    csv_path = log_dir / "root_cause_log_20261229_100000.csv"
+    csv_path.write_text(
+        "Timestamp,Router_ms,Pihole_ms,Dns_ms,Cloudflare_ms,Google_ms,Rx_Mbps,Tx_Mbps,Cause\n"
+        "10:00:01.000,1,2,10,12,14,1.0,0.5,OK\n",
+        encoding="utf-8",
+    )
+    res = net_diag.open_md_report(csv_path.name)
+    assert res["ok"] is True
+    assert "Remote Host Log:" not in res["markdown"]
+
+
+def test_compute_verdict_handles_sol_drops_plus_remote_rx_dropped():
+    rc = {
+        "date": "20261229",
+        "drop_rows": [{"ts": "10:05:00.000", "router_ms": 1, "pihole_ms": 1, "cf_ms": -1, "google_ms": -1}],
+    }
+    rem = {
+        "file": "remote_wan_drops_20261229_100000.log",
+        "events": [],
+        "rx_dropped_delta": 5,
+    }
+    v = net_diag.compute_verdict(rc, rem)
+    assert v["code"] == "both_nic_drop"
+    assert v["tone"] == "bad"
+    assert "+5" in v["detail"]
+
+
+def test_check_clock_skew_dedupes_inflight(tmp_path: Path, monkeypatch):
+    _write_cfg(tmp_path, monkeypatch, ssh_target="user@192.0.2.2")
+    assert net_diag._clock_check_lock.acquire(blocking=False)
+    try:
+        res = net_diag.check_clock_skew()
+        assert res["ok"] is True
+        assert res.get("in_progress") is True
+        assert "already running" in res["why"]
+        # start_all should also report already running instead of spawning another thread
+        monkeypatch.setattr(net_diag, "start_root_cause", lambda **kw: {"ok": True, "why": "rc ok"})
+        monkeypatch.setattr(net_diag, "start_flight", lambda: {"ok": True, "why": "fl ok"})
+        monkeypatch.setattr(net_diag, "start_remote", lambda: {"ok": True, "why": "rem ok"})
+        sa = net_diag.start_all()
+        assert "clock check already running" in sa["why"]
+    finally:
+        net_diag._clock_check_lock.release()
+
+
+def test_parse_remote_drops_keeps_older_events_within_2400_lines(tmp_path: Path):
+    rem = tmp_path / "remote_wan_drops_20261229_090000.log"
+    lines = [
+        "2026-12-29 09:00:01.000 gw=FAIL 8.8.8.8=FAIL rx_dropped=1 nic=eth0",
+    ]
+    for i in range(700):
+        lines.append(f"2026-12-29 09:{(i // 60) + 1:02d}:{i % 60:02d}.000 gw=ok 8.8.8.8=ok rx_dropped=1 nic=eth0")
+    rem.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    parsed = net_diag.parse_remote_drops(rem, max_events=100)
+    assert parsed["total"] == 1
+    assert parsed["events"][0]["gw"] == "FAIL"
+

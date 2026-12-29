@@ -44,6 +44,7 @@ _REMOTE_PID_FILE = "$HOME/.sol_droptest.pid"
 
 _lock = threading.Lock()
 _cache_lock = threading.Lock()
+_clock_check_lock = threading.Lock()
 _procs: dict[str, dict] = {}
 _last_errors: dict[str, str] = {}
 _csv_cache: dict[str, tuple[int, int, dict]] = {}
@@ -184,75 +185,80 @@ def _stop_remote_loop(ssh_target: str) -> None:
 def check_clock_skew() -> dict:
     """Compare SOL local clock against the remote host epoch (accounting for half-RTT)."""
     global _clock_skew
-    cfg = load_config()
-    ssh_target = str(cfg.get("ssh_target") or "").strip()
-    checked_at = datetime.now().strftime("%H:%M:%S")
-    if not ssh_target or not _valid_ssh_target(ssh_target):
-        res = {"ok": False, "error": "ssh_target not configured", "checked_at": checked_at, "tone": "dim"}
-        with _lock:
-            _clock_skew = res
-        return {**res, "why": res["error"]}
-
-    cmd = [
-        "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4",
-        ssh_target,
-        "date +%s.%3N",
-    ]
-    t0 = time.time()
+    if not _clock_check_lock.acquire(blocking=False):
+        return {"ok": True, "in_progress": True, "why": "clock check already running"}
     try:
-        proc = subprocess.run(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=6,
-            creationflags=_CREATE_NO_WINDOW,
-        )
-        t1 = time.time()
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        res = {"ok": False, "error": f"clock check failed: {exc}", "checked_at": checked_at, "tone": "bad"}
+        cfg = load_config()
+        ssh_target = str(cfg.get("ssh_target") or "").strip()
+        checked_at = datetime.now().strftime("%H:%M:%S")
+        if not ssh_target or not _valid_ssh_target(ssh_target):
+            res = {"ok": False, "error": "ssh_target not configured", "checked_at": checked_at, "tone": "dim"}
+            with _lock:
+                _clock_skew = res
+            return {**res, "why": res["error"]}
+
+        cmd = [
+            "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4",
+            ssh_target,
+            "date +%s.%3N",
+        ]
+        t0 = time.time()
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=6,
+                creationflags=_CREATE_NO_WINDOW,
+            )
+            t1 = time.time()
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            res = {"ok": False, "error": f"clock check failed: {exc}", "checked_at": checked_at, "tone": "bad"}
+            with _lock:
+                _clock_skew = res
+            return {**res, "why": res["error"]}
+
+        if proc.returncode != 0:
+            err_lines = (proc.stderr or proc.stdout or "").strip().splitlines()
+            err = (err_lines[0] if err_lines else f"exit {proc.returncode}")[:120]
+            res = {"ok": False, "error": err, "checked_at": checked_at, "tone": "bad"}
+            with _lock:
+                _clock_skew = res
+            return {**res, "why": f"clock check failed: {err}"}
+
+        raw = (proc.stdout or "").strip().splitlines()
+        try:
+            remote_epoch = float(raw[-1].strip())
+            if not math.isfinite(remote_epoch):
+                raise ValueError("non-finite")
+        except (IndexError, ValueError):
+            res = {"ok": False, "error": "unexpected date output", "checked_at": checked_at, "tone": "bad"}
+            with _lock:
+                _clock_skew = res
+            return {**res, "why": res["error"]}
+
+        rtt_ms = (t1 - t0) * 1000.0
+        sol_mid = (t0 + t1) / 2.0
+        offset_s = remote_epoch - sol_mid
+        abs_off = abs(offset_s)
+        tone = "ok" if abs_off <= 1.0 else ("warn" if abs_off <= 2.5 else "bad")
+        res = {
+            "ok": True,
+            "offset_s": round(offset_s, 3),
+            "rtt_ms": round(rtt_ms, 1),
+            "checked_at": checked_at,
+            "tone": tone,
+        }
         with _lock:
             _clock_skew = res
-        return {**res, "why": res["error"]}
-
-    if proc.returncode != 0:
-        err_lines = (proc.stderr or proc.stdout or "").strip().splitlines()
-        err = (err_lines[0] if err_lines else f"exit {proc.returncode}")[:120]
-        res = {"ok": False, "error": err, "checked_at": checked_at, "tone": "bad"}
-        with _lock:
-            _clock_skew = res
-        return {**res, "why": f"clock check failed: {err}"}
-
-    raw = (proc.stdout or "").strip().splitlines()
-    try:
-        remote_epoch = float(raw[-1].strip())
-        if not math.isfinite(remote_epoch):
-            raise ValueError("non-finite")
-    except (IndexError, ValueError):
-        res = {"ok": False, "error": "unexpected date output", "checked_at": checked_at, "tone": "bad"}
-        with _lock:
-            _clock_skew = res
-        return {**res, "why": res["error"]}
-
-    rtt_ms = (t1 - t0) * 1000.0
-    sol_mid = (t0 + t1) / 2.0
-    offset_s = remote_epoch - sol_mid
-    abs_off = abs(offset_s)
-    tone = "ok" if abs_off <= 1.0 else ("warn" if abs_off <= 2.5 else "bad")
-    res = {
-        "ok": True,
-        "offset_s": round(offset_s, 3),
-        "rtt_ms": round(rtt_ms, 1),
-        "checked_at": checked_at,
-        "tone": tone,
-    }
-    with _lock:
-        _clock_skew = res
-    sign = "+" if offset_s >= 0 else ""
-    why = f"clock Δ {sign}{offset_s:.2f}s (RTT {rtt_ms:.0f} ms)"
-    if tone != "ok":
-        why += " — consider syncing clocks before gaming"
-    return {**res, "why": why}
+        sign = "+" if offset_s >= 0 else ""
+        why = f"clock Δ {sign}{offset_s:.2f}s (RTT {rtt_ms:.0f} ms)"
+        if tone != "ok":
+            why += " — consider syncing clocks before gaming"
+        return {**res, "why": why}
+    finally:
+        _clock_check_lock.release()
 
 
 def _fetch_pihole_context(cfg: dict, timestamps: list[str], max_lines: int = 24) -> list[str]:
@@ -593,7 +599,7 @@ def parse_remote_drops(path: Path | None, max_events: int = 20) -> dict:
     rx_first: int | None = None
     rx_last: int | None = None
     nic = ""
-    for line in _read_tail_lines(path, max_lines=600):
+    for line in _read_tail_lines(path, max_bytes=256_000, max_lines=2400):
         s = line.strip()
         if not s or s.startswith("#") or s.startswith("PING ") or "bytes from" in s:
             continue
@@ -750,6 +756,13 @@ def compute_verdict(rc_data: dict, remote_data: dict, window_s: float = 2.5) -> 
             "label": "Router / switch port hiccup",
             "detail": f"At {last_ts} SOL reached router (≤5 ms) while dropping Pi-hole and WAN.",
         }
+    if rem_same_session and rx_delta > 0:
+        return {
+            "code": "both_nic_drop",
+            "tone": "bad",
+            "label": "Shared LAN / remote NIC drops",
+            "detail": f"SOL logged {len(drops)} drop row(s) while remote rx_dropped climbed by +{rx_delta}.",
+        }
     if rem_same_session:
         return {
             "code": "sol_only",
@@ -783,10 +796,11 @@ def _build_markdown_report(path: Path, cfg: dict, log_dir: Path) -> str:
             clk_line = f"{'+' if off >= 0 else ''}{off:.2f}s (RTT {clk.get('rtt_ms', 0):.0f} ms)"
         elif clk and clk.get("error"):
             clk_line = f"error ({clk['error']})"
+        has_ssh = bool(str(cfg.get("ssh_target") or "").strip())
         lines += [
             f"- **Source CSV:** `{path}`",
             f"- **Remote Mirror:** `{rem_path}`" if rem_path else "- **Remote Mirror:** none",
-            f"- **Remote Host Log:** `{_remote_log_path(cfg)}`",
+            *([f"- **Remote Host Log:** `{_remote_log_path(cfg)}`"] if has_ssh else []),
             f"- **Clock Offset (remote - SOL):** {clk_line}",
             f"- **Samples:** {rc['samples']}",
             f"- **Remote `rx_dropped` delta:** +{int(rem.get('rx_dropped_delta') or 0)}" + (f" (last={rem['rx_dropped_last']})" if rem.get("rx_dropped_last") is not None else ""),
@@ -895,7 +909,7 @@ def get_status() -> dict:
 
     rc_data = parse_root_cause_csv(rc_file, max_events=14)
     fl_data = parse_flight_log(fl_file, max_events=14)
-    rem_data = parse_remote_drops(rem_file, max_events=14)
+    rem_data = parse_remote_drops(rem_file, max_events=100)
     verdict = compute_verdict(rc_data, rem_data)
     has_ssh = bool(cfg.get("ssh_target"))
     rem_host_log = _remote_log_path(cfg) if has_ssh else ""
@@ -1261,8 +1275,11 @@ def start_all(interval_ms: int = 1000, skip_pihole: bool = False) -> dict:
         r3 = start_remote()
         msgs.append(r3.get("why", ""))
         ok = ok and bool(r3.get("ok"))
-        threading.Thread(target=check_clock_skew, name="netdiag-clock", daemon=True).start()
-        msgs.append("clock check queued")
+        if not _clock_check_lock.locked():
+            threading.Thread(target=check_clock_skew, name="netdiag-clock", daemon=True).start()
+            msgs.append("clock check queued")
+        else:
+            msgs.append("clock check already running")
     return {"ok": ok, "why": " · ".join(m for m in msgs if m)}
 
 
